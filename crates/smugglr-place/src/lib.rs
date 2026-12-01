@@ -169,6 +169,84 @@ pub trait Place {
     /// When the place cannot be read.
     fn hashes(&mut self, table: &Table) -> Result<Vec<(Key, [u8; 16])>, Error>;
 
+    /// Runs one statement that reads, its parameters given as `quote()`
+    /// text, and returns each row's columns as the text selected. Every
+    /// question the 2jz-gte engine asks is one of these, so every place
+    /// answers the same questions the same way and all hashing is done by
+    /// the engine. A proof: a place not yet given this says so.
+    ///
+    /// # Errors
+    /// When the place cannot be read.
+    fn select(&mut self, sql: &str, params: &[String]) -> Result<Vec<Vec<String>>, Error> {
+        let _ = (sql, params);
+        Err(Error::Adapter(format!(
+            "{} cannot be asked a statement yet",
+            self.address()
+        )))
+    }
+
+    /// [`Place::hashes`] for only the rows whose furthest of `columns` is at
+    /// or past `from`, a value's `quote()` text, each with that furthest
+    /// value.
+    ///
+    /// # Errors
+    /// When the place cannot be read.
+    fn hashes_from(
+        &mut self,
+        table: &Table,
+        columns: &[String],
+        from: &str,
+    ) -> Result<Vec<(Key, [u8; 16], String)>, Error> {
+        let width = table.key.len();
+        let sql = queries::quoted_rows_from(table, self.value_limit(), columns);
+        Ok(self
+            .select(&sql, &[from.to_owned()])?
+            .into_iter()
+            .map(|mut key| {
+                let furthest = key.pop().unwrap_or_default();
+                let columns = key.split_off(width.min(key.len()));
+                let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+                (key, smugglr_core::row_hash::row_hash(&columns), furthest)
+            })
+            .collect())
+    }
+
+    /// The `quote()` text of the furthest value `columns` hold in the table;
+    /// `None` when the table is empty.
+    ///
+    /// # Errors
+    /// When the place cannot be read.
+    fn furthest(&mut self, table: &Table, columns: &[String]) -> Result<Option<String>, Error> {
+        let rows = self.select(&queries::furthest(table, columns), &[])?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .and_then(|mut row| row.pop())
+            .filter(|text| text != "NULL"))
+    }
+
+    /// How many rows the table holds.
+    ///
+    /// # Errors
+    /// When the place cannot be read.
+    fn count(&mut self, table: &Table) -> Result<u64, Error> {
+        let rows = self.select(&queries::count(table), &[])?;
+        let text = rows
+            .into_iter()
+            .next()
+            .and_then(|mut row| row.pop())
+            .unwrap_or_default();
+        text.parse().map_err(|_| Error::Value(text))
+    }
+
+    /// Each row's key, without its hash.
+    ///
+    /// # Errors
+    /// When the place cannot be read.
+    fn keys(&mut self, table: &Table) -> Result<Vec<Key>, Error> {
+        self.select(&queries::keys(table), &[])
+    }
+
     /// The columns of each row whose key is asked for, in column order; a key
     /// with no row is left out.
     ///

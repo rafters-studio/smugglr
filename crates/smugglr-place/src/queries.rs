@@ -113,6 +113,59 @@ pub(crate) fn hashed(table: &Table, streamed: u64) -> String {
     )
 }
 
+/// The furthest of `columns` in a row, a NULL one passed over: SQLite's
+/// `max(a, b)` is NULL when either is, so each place in it falls back to the
+/// columns after it. A row marked in one column and not moved in another is
+/// then as far on as its mark.
+fn furthest_of(columns: &[String]) -> String {
+    if let [one] = columns {
+        return ident(one);
+    }
+    let turns: Vec<String> = (0..columns.len())
+        .map(|i| {
+            let turned: Vec<String> = columns[i..]
+                .iter()
+                .chain(&columns[..i])
+                .map(|column| ident(column))
+                .collect();
+            format!("coalesce({})", turned.join(", "))
+        })
+        .collect();
+    format!("max({})", turns.join(", "))
+}
+
+/// [`quoted_rows`], for only the rows whose furthest of `columns` is at or
+/// past the value bound as `?1`, each followed by that furthest value's
+/// `quote()` text.
+pub(crate) fn quoted_rows_from(table: &Table, limit: u64, columns: &[String]) -> String {
+    format!(
+        "SELECT {}, {}, quote({furthest}) FROM {} WHERE {furthest} >= ?1",
+        quoted(&table.key),
+        quoted_within(table, limit),
+        ident(&table.name),
+        furthest = furthest_of(columns)
+    )
+}
+
+/// The `quote()` text of the furthest value `columns` hold in the table.
+pub(crate) fn furthest(table: &Table, columns: &[String]) -> String {
+    format!(
+        "SELECT quote(max({})) FROM {}",
+        furthest_of(columns),
+        ident(&table.name)
+    )
+}
+
+/// Each row's key columns' `quote()` text, and nothing else.
+pub(crate) fn keys(table: &Table) -> String {
+    format!("SELECT {} FROM {}", quoted(&table.key), ident(&table.name))
+}
+
+/// How many rows the table holds, as `quote()` text.
+pub(crate) fn count(table: &Table) -> String {
+    format!("SELECT quote(count(*)) FROM {}", ident(&table.name))
+}
+
 /// One column's `quote()` text, by key, as [`quoted_within`] gives it.
 pub(crate) fn value(table: &Table, column: &str, limit: u64) -> String {
     let one = Table {

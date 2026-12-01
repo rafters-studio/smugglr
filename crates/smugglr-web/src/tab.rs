@@ -134,6 +134,9 @@ impl Tab {
             memory: Some(Self::store()),
             ignore: self.ignore.clone(),
             max_wire: self.max_wire,
+            // The proof: the browser's places cannot answer 2jz-gte's
+            // statements yet, so the browser stays on b48.
+            engine: smugglr_sync::Engine::B48,
             ..Options::default()
         };
         let mut endpoint = Fetcher::new(&self.endpoint);

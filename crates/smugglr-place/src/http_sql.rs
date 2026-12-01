@@ -391,6 +391,13 @@ impl Place for HttpSql {
             .collect()
     }
 
+    fn select(&mut self, sql: &str, texts: &[String]) -> Result<Vec<Vec<String>>, Error> {
+        self.query(sql, &params(texts)?)?
+            .iter()
+            .map(|row| self.texts(row))
+            .collect()
+    }
+
     fn rows(&mut self, table: &Table, keys: &[Key]) -> Result<Vec<Vec<String>>, Error> {
         let keys: Vec<&Key> = keys.iter().collect();
         Ok(self.read(table, &keys)?.into_iter().flatten().collect())

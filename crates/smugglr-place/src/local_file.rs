@@ -114,6 +114,62 @@ impl LocalFile {
             self_keyed,
         })
     }
+
+    /// Each row's key and hash that `sql`, a [`queries::hashed`] statement
+    /// with `params` bound, reads: hashed here column by column.
+    fn hashed(
+        &mut self,
+        table: &Table,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Vec<(Key, [u8; 16])>, Error> {
+        // Hashed here column by column, the same hash the SQL function
+        // gives; a large value is read alone, and one too large to quote is
+        // hashed as its unquotable text, so its row reads as changed and is
+        // refused when it is read to move.
+        let width = table.key.len();
+        let address = self.address.clone();
+        let sqlite = |source| Error::Sqlite {
+            address: address.clone(),
+            source,
+        };
+        let mut statement = self
+            .connection
+            .prepare(sql)
+            .map_err(sqlite)?;
+        let mut rows = statement.query(params_from_iter(params.iter())).map_err(sqlite)?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite)? {
+            let key = (0..width)
+                .map(|i| row.get::<_, String>(i))
+                .collect::<rusqlite::Result<Key>>()
+                .map_err(sqlite)?;
+            let mut hasher = RowHasher::new();
+            for (i, column) in table.columns.iter().enumerate() {
+                let quoted = if let Some(quoted) =
+                    row.get::<_, Option<String>>(width + i).map_err(sqlite)?
+                {
+                    quoted
+                } else {
+                    let params = key
+                        .iter()
+                        .map(|text| unquote(text))
+                        .collect::<Result<Vec<_>, Error>>()?;
+                    self.connection
+                        .query_row(
+                            &queries::value(table, column, LOCAL_LIMIT),
+                            params_from_iter(params),
+                            |row| row.get::<_, String>(0),
+                        )
+                        .map_err(sqlite)?
+                };
+                hasher.length(quoted.len() as u64);
+                hasher.piece(quoted.as_bytes());
+            }
+            found.push((key, hasher.finish()));
+        }
+        Ok(found)
+    }
 }
 
 impl Place for LocalFile {
@@ -149,52 +205,26 @@ impl Place for LocalFile {
     }
 
     fn hashes(&mut self, table: &Table) -> Result<Vec<(Key, [u8; 16])>, Error> {
-        // Hashed here column by column, the same hash the SQL function
-        // gives; a large value is read alone, and one too large to quote is
-        // hashed as its unquotable text, so its row reads as changed and is
-        // refused when it is read to move.
-        let width = table.key.len();
+        self.hashed(table, &queries::hashed(table, STREAMED), &[])
+    }
+
+    fn select(&mut self, sql: &str, params: &[String]) -> Result<Vec<Vec<String>>, Error> {
         let address = self.address.clone();
-        let sqlite = |source| Error::Sqlite {
-            address: address.clone(),
-            source,
-        };
-        let mut statement = self
-            .connection
-            .prepare(&queries::hashed(table, STREAMED))
-            .map_err(sqlite)?;
-        let mut rows = statement.query([]).map_err(sqlite)?;
-        let mut found = Vec::new();
-        while let Some(row) = rows.next().map_err(sqlite)? {
-            let key = (0..width)
-                .map(|i| row.get::<_, String>(i))
-                .collect::<rusqlite::Result<Key>>()
-                .map_err(sqlite)?;
-            let mut hasher = RowHasher::new();
-            for (i, column) in table.columns.iter().enumerate() {
-                let quoted = if let Some(quoted) =
-                    row.get::<_, Option<String>>(width + i).map_err(sqlite)?
-                {
-                    quoted
-                } else {
-                    let params = key
-                        .iter()
-                        .map(|text| unquote(text))
-                        .collect::<Result<Vec<_>, Error>>()?;
-                    self.connection
-                        .query_row(
-                            &queries::value(table, column, LOCAL_LIMIT),
-                            params_from_iter(params),
-                            |row| row.get::<_, String>(0),
-                        )
-                        .map_err(sqlite)?
-                };
-                hasher.length(quoted.len() as u64);
-                hasher.piece(quoted.as_bytes());
-            }
-            found.push((key, hasher.finish()));
-        }
-        Ok(found)
+        let values = params
+            .iter()
+            .map(|text| unquote(text))
+            .collect::<Result<Vec<Value>, Error>>()?;
+        self.connection
+            .prepare(sql)
+            .and_then(|mut statement| {
+                let width = statement.column_count();
+                statement
+                    .query_map(params_from_iter(values.iter()), |row| {
+                        (0..width).map(|i| row.get::<_, String>(i)).collect()
+                    })?
+                    .collect()
+            })
+            .map_err(|source| Error::Sqlite { address, source })
     }
 
     fn weights(&mut self, table: &Table) -> Result<Vec<(Key, u64)>, Error> {

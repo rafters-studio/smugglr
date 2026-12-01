@@ -57,6 +57,10 @@ pub struct Config {
     pub stash_max: Option<u64>,
     /// What `--migratr` reads.
     pub migratr: Migratr,
+    /// The engine a sync runs on; `None` when not set, 2jz-gte.
+    pub engine: Option<smugglr_sync::Engine>,
+    /// Whether a sync hunts for rows a place lacks; `None` when not set, off.
+    pub hunt_deletes: Option<bool>,
 }
 
 /// The `[migratr]` section.
@@ -88,6 +92,8 @@ struct File {
     tables: BTreeMap<String, TableFile>,
     #[serde(default)]
     migratr: Migratr,
+    engine: Option<String>,
+    hunt_deletes: Option<bool>,
 }
 
 /// One table's settings as the file holds them.
@@ -163,6 +169,14 @@ fn parse(text: &str) -> Result<Config, Problem> {
     let max_value = size("max_value", file.max_value)?;
     let mesh_wire = size("mesh_wire", file.mesh_wire)?;
     let stash_max = size("stash_max", file.stash_max)?;
+    let engine = file
+        .engine
+        .map(|name| {
+            smugglr_sync::Engine::named(&name).ok_or_else(|| {
+                Problem::Setting(format!("engine is {name:?}; the engines are 2jz-gte and b48"))
+            })
+        })
+        .transpose()?;
     let tables = file
         .tables
         .into_iter()
@@ -183,6 +197,8 @@ fn parse(text: &str) -> Result<Config, Problem> {
         mesh_wire,
         stash_max,
         migratr: file.migratr,
+        engine,
+        hunt_deletes: file.hunt_deletes,
     })
 }
 

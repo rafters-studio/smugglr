@@ -3,6 +3,7 @@
 //! memory. The command line and a browser tab run this same run
 //! (FR-SMUGGLR-058).
 
+mod engine_2jz_gte;
 mod shape;
 
 use std::collections::{BTreeMap, HashSet};
@@ -32,6 +33,30 @@ pub enum SyncType {
     /// The two places, source and target, synced with each other.
     #[default]
     Direct,
+}
+
+/// Which engine a sync runs on: one for the whole sync, never one per table.
+/// A proof's names, not yet the setting's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Engine {
+    /// The check in `engine_2jz_gte`: fast, one cursor per table kept.
+    #[default]
+    TwoJzGte,
+    /// The memory engine: every row read on every sync, each key's last
+    /// hash kept.
+    B48,
+}
+
+impl Engine {
+    /// The engine `name` names, as the config writes it.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "2jz-gte" => Some(Self::TwoJzGte),
+            "b48" => Some(Self::B48),
+            _ => None,
+        }
+    }
 }
 
 /// How a sync runs: the options the flags give, as `--dryrun`,
@@ -68,6 +93,11 @@ pub struct Options {
     /// The steering columns the config names; only `--sync-mode last` reads
     /// them.
     pub steering: Steering,
+    /// The engine the config names.
+    pub engine: Engine,
+    /// Hunt for rows a place lacks once new and changed rows are in step;
+    /// off unless the config turns it on. Read by 2jz-gte only.
+    pub hunt_deletes: bool,
 }
 
 /// Why a sync could not run.
@@ -123,6 +153,20 @@ pub fn sync(
     target: &mut dyn Place,
     options: &Options,
 ) -> Result<Record, Error> {
+    // The engine is a setting, in the config or a program's options, so a
+    // browser can set it too. The environment variable is the proof's own
+    // override, kept so the suite written for b48 can still be run on it.
+    let engine = match std::env::var("SMUGGLR_ENGINE") {
+        Ok(name) => Engine::named(&name).ok_or_else(|| {
+            Error::Shape(format!(
+                "SMUGGLR_ENGINE={name}: the engines are 2jz-gte and b48"
+            ))
+        })?,
+        Err(_) => options.engine,
+    };
+    if engine == Engine::TwoJzGte {
+        return engine_2jz_gte::sync(source, target, options);
+    }
     // An ignored table is set aside before anything else, so it is never
     // compared, hashed, read or written.
     let ignore = ignore(source, target, options);
