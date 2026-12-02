@@ -258,6 +258,7 @@ fn sync_run(command: &Sync) -> ExitCode {
                 options.max_wire = config.max_wire;
                 options.max_value = config.max_value;
                 options.steering = config.steering;
+                options.engine = config.engine.unwrap_or_default();
             }
             Err(err) => {
                 eprintln!("{err}");
@@ -307,7 +308,9 @@ fn sync_run(command: &Sync) -> ExitCode {
             eprintln!("{cause}");
             ExitCode::from(NOT_DONE)
         }
-        // Every other error comes before a row is journaled or written.
+        // On b48 every other error comes before a row is journaled or
+        // written. On 2jz-gte one can follow rows already written; what the
+        // run exits with then is #696 (FR-SMUGGLR-060).
         Err(err) => {
             eprintln!("{err}");
             ExitCode::from(STOPPED)

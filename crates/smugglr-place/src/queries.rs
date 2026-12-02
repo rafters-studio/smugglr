@@ -113,6 +113,49 @@ pub(crate) fn hashed(table: &Table, streamed: u64) -> String {
     )
 }
 
+/// The furthest of `columns` in a row, a NULL one passed over: SQLite's
+/// `max(a, b)` is NULL when either is, so each place in it falls back to the
+/// columns after it. A row marked in one column and not moved in another is
+/// then as far on as its mark.
+fn furthest_of(columns: &[String]) -> String {
+    if let [one] = columns {
+        return ident(one);
+    }
+    let turns: Vec<String> = (0..columns.len())
+        .map(|i| {
+            let turned: Vec<String> = columns[i..]
+                .iter()
+                .chain(&columns[..i])
+                .map(|column| ident(column))
+                .collect();
+            format!("coalesce({})", turned.join(", "))
+        })
+        .collect();
+    format!("max({})", turns.join(", "))
+}
+
+/// [`quoted_rows`], for only the rows whose furthest of `columns` is at or
+/// past the value bound as `?1`, each followed by that furthest value's
+/// `quote()` text.
+pub(crate) fn quoted_rows_from(table: &Table, limit: u64, columns: &[String]) -> String {
+    format!(
+        "SELECT {}, {}, quote({furthest}) FROM {} WHERE {furthest} >= ?1",
+        quoted(&table.key),
+        quoted_within(table, limit),
+        ident(&table.name),
+        furthest = furthest_of(columns)
+    )
+}
+
+/// The `quote()` text of the furthest value `columns` hold in the table.
+pub(crate) fn furthest(table: &Table, columns: &[String]) -> String {
+    format!(
+        "SELECT quote(max({})) FROM {}",
+        furthest_of(columns),
+        ident(&table.name)
+    )
+}
+
 /// One column's `quote()` text, by key, as [`quoted_within`] gives it.
 pub(crate) fn value(table: &Table, column: &str, limit: u64) -> String {
     let one = Table {
@@ -415,6 +458,49 @@ mod tests {
             "DELETE FROM \"notes\" WHERE \"id\" IS ?1 \
              AND quote(\"id\") IS ?2 AND quote(\"body\") IS ?3"
         );
+    }
+
+    /// FR-SMUGGLR-087: a row is as far on as the furthest of its steering
+    /// columns that is not NULL, whichever of them is the NULL one.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_row_is_as_far_on_as_its_furthest_steering_column_that_is_not_null() -> rusqlite::Result<()>
+    {
+        use super::{furthest, quoted_rows_from};
+        let table = Table {
+            name: "notes".to_owned(),
+            columns: ["id", "updated_at", "deleted_at"]
+                .map(str::to_owned)
+                .to_vec(),
+            types: vec![
+                "TEXT".to_owned(),
+                "INTEGER".to_owned(),
+                "INTEGER".to_owned(),
+            ],
+            key: vec!["id".to_owned()],
+            self_keyed: false,
+        };
+        let columns = ["updated_at".to_owned(), "deleted_at".to_owned()];
+        let connection = rusqlite::Connection::open_in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE notes (id TEXT PRIMARY KEY, updated_at INTEGER, deleted_at INTEGER);
+                 INSERT INTO notes VALUES ('moved', 5, NULL), ('marked', 2, 9),
+                     ('only marked', NULL, 7), ('neither', NULL, NULL), ('behind', 1, 3)",
+        )?;
+        // Each row at or past 5, with how far on it is: the last column.
+        let mut statement = connection.prepare(&quoted_rows_from(&table, 1 << 20, &columns))?;
+        let last = statement.column_count() - 1;
+        let mut found: Vec<(String, String)> = statement
+            .query_map([5], |row| Ok((row.get(0)?, row.get(last)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        found.sort();
+        let want = [("'marked'", "9"), ("'moved'", "5"), ("'only marked'", "7")]
+            .map(|(key, at)| (key.to_owned(), at.to_owned()));
+        assert_eq!(found, want);
+        let top: String =
+            connection.query_row(&furthest(&table, &columns), [], |row| row.get(0))?;
+        assert_eq!(top, "9");
+        Ok(())
     }
 
     #[test]

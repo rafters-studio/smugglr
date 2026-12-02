@@ -197,6 +197,25 @@ impl Place for LocalFile {
         Ok(found)
     }
 
+    fn select(&mut self, sql: &str, params: &[String]) -> Result<Vec<Vec<String>>, Error> {
+        let address = self.address.clone();
+        let values = params
+            .iter()
+            .map(|text| unquote(text))
+            .collect::<Result<Vec<Value>, Error>>()?;
+        self.connection
+            .prepare(sql)
+            .and_then(|mut statement| {
+                let width = statement.column_count();
+                statement
+                    .query_map(params_from_iter(values.iter()), |row| {
+                        (0..width).map(|i| row.get::<_, String>(i)).collect()
+                    })?
+                    .collect()
+            })
+            .map_err(|source| Error::Sqlite { address, source })
+    }
+
     fn weights(&mut self, table: &Table) -> Result<Vec<(Key, u64)>, Error> {
         let width = table.key.len();
         self.connection

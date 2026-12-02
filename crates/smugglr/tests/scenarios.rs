@@ -9,6 +9,8 @@ mod cli;
 mod d1;
 #[path = "steps/discover.rs"]
 mod discover;
+#[path = "steps/engine_2jz_gte.rs"]
+mod engine_2jz_gte;
 #[path = "steps/exec.rs"]
 mod exec_steps;
 #[path = "steps/http_sql.rs"]
