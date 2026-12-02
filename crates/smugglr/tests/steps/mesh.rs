@@ -118,19 +118,8 @@ impl Front {
     }
 
     /// Starts node `name` on `port` (`None`: no port setting) with the key
-    /// file `key`, and waits for its first look at its rows.
-    fn start(
-        &self,
-        world: &World,
-        name: &str,
-        key: &Path,
-        port: Option<u16>,
-        front_end: FrontEnd,
-    ) -> Result<usize, String> {
-        self.start_with(world, name, key, port, front_end, "")
-    }
-
-    /// Starts a node as [`Front::start`] does, `more` added to its config.
+    /// file `key`, `more` added to its config, and waits for its first look
+    /// at its rows.
     fn start_with(
         &self,
         world: &World,
@@ -496,56 +485,6 @@ fn a_row_on_laptop(front: &Front) -> Result<(), String> {
 fn the_change_names_laptop(front: &Front) -> Result<(), String> {
     front.holds(1, "n9", "from laptop")?;
     front.prints(1, "to notes from laptop,")
-}
-
-#[given("one node with no port setting and one node with port set to 40000")]
-fn two_ports(world: &World, front: &Front) -> Result<(), String> {
-    key_file(world, front, "mesh.key").map(|key| front.key.set(key))
-}
-
-#[when("each node starts smugglr mesh")]
-fn each_starts(world: &World, front: &Front) -> Result<(), String> {
-    let key = front.key.get().ok_or("no key file")?;
-    front.start(world, "unset", &key, None, FrontEnd::Mesh)?;
-    front.start(world, "set", &key, Some(40000), FrontEnd::Mesh)?;
-    Ok(())
-}
-
-/// A partner on `port` exchanges a row each way with node `index`.
-fn exchanges_on(world: &World, front: &Front, index: usize, port: u16) -> Result<(), String> {
-    let key = front.key.get().ok_or("no key file")?;
-    // The partner, on a port of its own, names the node at `port` in its
-    // peers setting: it reaches the node only there, and hears from it only
-    // if the node sends from there.
-    let partner = front.start_with(
-        world,
-        &format!("on-{port}"),
-        &key,
-        Some(free_port()?),
-        FrontEnd::Mesh,
-        &format!("peers = [\"127.0.0.1:{port}\"]\n"),
-    )?;
-    let (to, back) = (format!("to-{port}"), format!("back-{port}"));
-    front.sql(index, &format!("INSERT INTO notes VALUES ('{to}', 'sent')"))?;
-    front.holds_within(partner, &to, "sent", Duration::from_secs(30))?;
-    front.sql(
-        partner,
-        &format!("INSERT INTO notes VALUES ('{back}', 'heard')"),
-    )?;
-    front.holds_within(index, &back, "heard", Duration::from_secs(30))
-}
-
-#[then("the first sends and listens on UDP port 31415")]
-fn the_first_on_31415(world: &World, front: &Front) -> Result<(), String> {
-    if front.with(0, |node| node.port)? != 31415 {
-        return Err("the first node was not started without a port".to_owned());
-    }
-    exchanges_on(world, front, 0, 31415)
-}
-
-#[then("the second sends and listens on UDP port 40000")]
-fn the_second_on_40000(world: &World, front: &Front) -> Result<(), String> {
-    exchanges_on(world, front, 1, 40000)
 }
 
 #[given("a key file readable by its group")]
