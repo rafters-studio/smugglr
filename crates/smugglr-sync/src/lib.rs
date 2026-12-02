@@ -91,8 +91,8 @@ pub struct Options {
     /// The largest value a row may hold to move, below the places' own
     /// value limits; `None` is [`DEFAULT_MAX_VALUE`], 2 MB.
     pub max_value: Option<u64>,
-    /// The steering columns the config names; only `--sync-mode last` reads
-    /// them.
+    /// The steering columns the config names. b48 reads them only under
+    /// `--sync-mode last`; 2jz-gte reads them in every mode.
     pub steering: Steering,
     /// The engine the sync runs on, as the config names it; b48 when none
     /// is named.
