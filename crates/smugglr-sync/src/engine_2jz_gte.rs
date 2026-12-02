@@ -131,7 +131,10 @@ pub(crate) fn sync(
         done.insert(table.name.clone(), record::table(planned, dry));
     }
     if dry {
-        return Ok(Record::new(done, ignored, dry, None));
+        // A halt is no preview: the run stopped, and a table it would have
+        // written is named as what would move, since nothing did
+        // (FR-SMUGGLR-060).
+        return Ok(Record::new(done, ignored, options.dryrun, None));
     }
     let max_value = options.max_value.unwrap_or(DEFAULT_MAX_VALUE);
     let mut made: BTreeMap<String, Vec<Write>> = BTreeMap::new();

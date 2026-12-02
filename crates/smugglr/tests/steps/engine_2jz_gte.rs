@@ -282,7 +282,15 @@ fn names_stopped(world: &World, table: &str) -> Result<(), String> {
 
 #[then("the record names orders as stopped")]
 fn names_orders_stopped(world: &World) -> Result<(), String> {
-    names_stopped(world, "orders")
+    names_stopped(world, "orders")?;
+    // The run halted before writing: it stopped, and is no preview.
+    let output = world.output.get().ok_or("smugglr was not run")?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    if output.status.code() == Some(3) && printed.starts_with("smugglr sync: stopped\n") {
+        Ok(())
+    } else {
+        Err(format!("the run did not say it stopped{}", said(world)))
+    }
 }
 
 #[then("no row of any table was written")]
