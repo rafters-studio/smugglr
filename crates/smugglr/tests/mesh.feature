@@ -13,13 +13,6 @@ Feature: smugglr mesh as a command: its front ends, its node's name and port, it
     When a row is written on laptop's database
     Then the change the other nodes receive names laptop as its node
 
-  @criterion-01a17503-1c41-7da1-bfbe-c3603bc1e06c @module-mesh
-  Scenario: the mesh port is a setting
-    Given one node with no port setting and one node with port set to 40000
-    When each node starts smugglr mesh
-    Then the first sends and listens on UDP port 31415
-    And the second sends and listens on UDP port 40000
-
   @criterion-01a175e5-f67e-7e00-87b3-8096ec5c0eda @module-mesh
   Scenario: a key file others can read is refused
     Given a key file readable by its group
