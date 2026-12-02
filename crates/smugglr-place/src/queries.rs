@@ -470,6 +470,49 @@ mod tests {
         );
     }
 
+    /// FR-SMUGGLR-087: a row is as far on as the furthest of its steering
+    /// columns that is not NULL, whichever of them is the NULL one.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_row_is_as_far_on_as_its_furthest_steering_column_that_is_not_null() -> rusqlite::Result<()>
+    {
+        use super::{furthest, quoted_rows_from};
+        let table = Table {
+            name: "notes".to_owned(),
+            columns: ["id", "updated_at", "deleted_at"]
+                .map(str::to_owned)
+                .to_vec(),
+            types: vec![
+                "TEXT".to_owned(),
+                "INTEGER".to_owned(),
+                "INTEGER".to_owned(),
+            ],
+            key: vec!["id".to_owned()],
+            self_keyed: false,
+        };
+        let columns = ["updated_at".to_owned(), "deleted_at".to_owned()];
+        let connection = rusqlite::Connection::open_in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE notes (id TEXT PRIMARY KEY, updated_at INTEGER, deleted_at INTEGER);
+                 INSERT INTO notes VALUES ('moved', 5, NULL), ('marked', 2, 9),
+                     ('only marked', NULL, 7), ('neither', NULL, NULL), ('behind', 1, 3)",
+        )?;
+        // Each row at or past 5, with how far on it is: the last column.
+        let mut statement = connection.prepare(&quoted_rows_from(&table, 1 << 20, &columns))?;
+        let last = statement.column_count() - 1;
+        let mut found: Vec<(String, String)> = statement
+            .query_map([5], |row| Ok((row.get(0)?, row.get(last)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        found.sort();
+        let want = [("'marked'", "9"), ("'moved'", "5"), ("'only marked'", "7")]
+            .map(|(key, at)| (key.to_owned(), at.to_owned()));
+        assert_eq!(found, want);
+        let top: String =
+            connection.query_row(&furthest(&table, &columns), [], |row| row.get(0))?;
+        assert_eq!(top, "9");
+        Ok(())
+    }
+
     #[test]
     fn d1_turns_each_text_parameter_back_into_its_kind() {
         use super::d1::{Kind, returning, typed_params, writes};
