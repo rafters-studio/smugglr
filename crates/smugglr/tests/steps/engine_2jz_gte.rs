@@ -2,18 +2,11 @@
 //! files, or a file and a local HTTP-SQL service, the engine named in the
 //! config, and what smugglr keeps for the pair between runs.
 
-use std::cell::RefCell;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::rc::Rc;
-
-use rstest_bdd_macros::{given, then, when};
-use smugglr::{Config, Options, sync};
-use smugglr_core::change::Change;
-use smugglr_core::plan::SyncMode;
-use smugglr_place::{Error, Key, Place, Table};
 
 use crate::setup::{World, rows_of, sql_on};
+use rstest_bdd_macros::{given, then, when};
 
 /// The tables each place holds: notes and orders with a column that moves on
 /// every change, notes with one the person marks a delete in, and products
@@ -108,7 +101,6 @@ fn watch(world: &World, table: &str, id: &str) {
         table.to_owned(),
         format!("SELECT * FROM {table} WHERE id = '{id}'"),
     ));
-    world.watched.set(id.to_owned());
 }
 
 /// The scenario's row as the file at `path` holds it; empty when it does not.
@@ -120,13 +112,6 @@ fn watched_in(world: &World, path: &str) -> Result<Vec<Vec<String>>, String> {
 #[given("two places synced on the 2jz-gte engine, with a steering column named")]
 fn synced_with_steering(world: &World) -> Result<(), String> {
     synced(world, "steering = \"updated_at\"\n")
-}
-
-#[given(
-    "two places synced on the 2jz-gte engine, with a steering column named and hunt_deletes on"
-)]
-fn synced_with_hunt(world: &World) -> Result<(), String> {
-    synced(world, "steering = \"updated_at\"\nhunt_deletes = true\n")
 }
 
 #[given("two places synced on the 2jz-gte engine, with steering naming updated_at and deleted_at")]
@@ -443,252 +428,6 @@ fn target_still_holds(world: &World) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("the row was carried{}", said(world)))
-    }
-}
-
-#[then("the record names that row's table as stopped")]
-fn names_the_rows_table_stopped(world: &World) -> Result<(), String> {
-    let (table, _) = world.new_row.get().ok_or("no row is watched")?;
-    let id = world.watched.get().ok_or("no row is watched")?;
-    names_stopped(world, &table)?;
-    let output = world.output.get().ok_or("smugglr was not run")?;
-    let printed = String::from_utf8_lossy(&output.stdout);
-    if printed
-        .lines()
-        .any(|line| line.trim() == format!("rows: {id}"))
-    {
-        Ok(())
-    } else {
-        Err(format!("the record does not name {id}{}", said(world)))
-    }
-}
-
-/// The two rows a hunt meets: an order the source lacks and a note the
-/// target lacks, so each table's two counts differ.
-const FIRST: &str = "SELECT * FROM orders WHERE id = 'o1'";
-const SECOND: &str = "SELECT * FROM notes WHERE id = 'n2'";
-
-#[given("one row is removed from the source with DELETE and another from the target")]
-fn removed_from_each(world: &World) -> Result<(), String> {
-    let (source, target) = places(world)?;
-    sql_on(&source, "DELETE FROM orders WHERE id = 'o1'")?;
-    sql_on(&target, "DELETE FROM notes WHERE id = 'n2'")
-}
-
-#[then("the first row is gone from the target")]
-fn first_gone_from_target(world: &World) -> Result<(), String> {
-    match rows_of(&places(world)?.1, FIRST)?.len() {
-        0 => Ok(()),
-        _ => Err(format!("the target still holds o1{}", said(world))),
-    }
-}
-
-#[then("the target holds the second row again")]
-fn second_back_in_target(world: &World) -> Result<(), String> {
-    match rows_of(&places(world)?.1, SECOND)?.len() {
-        1 => Ok(()),
-        _ => Err(format!("the target does not hold n2{}", said(world))),
-    }
-}
-
-/// A place that says what the engine asked it, each question as the place's
-/// name, the question and the table, and may write one row of its own once
-/// a table's rows at or past the cursor have been read.
-struct Asked {
-    place: Box<dyn Place>,
-    name: &'static str,
-    log: Rc<RefCell<Vec<String>>>,
-    /// The table whose read the write follows, the file's path and the
-    /// statement.
-    then_writes: Option<(String, String, String)>,
-}
-
-impl Asked {
-    fn note(&self, question: &str, table: &Table) {
-        self.log
-            .borrow_mut()
-            .push(format!("{} {question} {}", self.name, table.name));
-    }
-}
-
-impl Place for Asked {
-    fn address(&self) -> &str {
-        self.place.address()
-    }
-
-    fn own_tables(&self) -> &[&str] {
-        self.place.own_tables()
-    }
-
-    fn parents(&mut self, table: &str) -> Result<Vec<String>, Error> {
-        self.place.parents(table)
-    }
-
-    fn value_limit(&self) -> u64 {
-        self.place.value_limit()
-    }
-
-    fn table_limit(&self) -> Option<u64> {
-        self.place.table_limit()
-    }
-
-    fn identity(&mut self) -> Result<String, Error> {
-        self.place.identity()
-    }
-
-    fn tables(&mut self) -> Result<Vec<Table>, Error> {
-        self.place.tables()
-    }
-
-    fn hashes(&mut self, table: &Table) -> Result<Vec<(Key, [u8; 16])>, Error> {
-        self.note("hashes", table);
-        self.place.hashes(table)
-    }
-
-    fn select(&mut self, sql: &str, params: &[String]) -> Result<Vec<Vec<String>>, Error> {
-        self.place.select(sql, params)
-    }
-
-    fn hashes_from(
-        &mut self,
-        table: &Table,
-        columns: &[String],
-        from: &str,
-    ) -> Result<Vec<(Key, [u8; 16], String)>, Error> {
-        self.note("hashes_from", table);
-        let read = self.place.hashes_from(table, columns, from)?;
-        if let Some((_, path, sql)) = self
-            .then_writes
-            .take_if(|(after, _, _)| *after == table.name)
-        {
-            sql_on(&path, &sql).map_err(Error::Adapter)?;
-        }
-        Ok(read)
-    }
-
-    fn furthest(&mut self, table: &Table, columns: &[String]) -> Result<Option<String>, Error> {
-        self.note("furthest", table);
-        self.place.furthest(table, columns)
-    }
-
-    fn count(&mut self, table: &Table) -> Result<u64, Error> {
-        self.note("count", table);
-        self.place.count(table)
-    }
-
-    fn keys(&mut self, table: &Table) -> Result<Vec<Key>, Error> {
-        self.note("keys", table);
-        self.place.keys(table)
-    }
-
-    fn rows(&mut self, table: &Table, keys: &[Key]) -> Result<Vec<Vec<String>>, Error> {
-        self.place.rows(table, keys)
-    }
-
-    fn weights(&mut self, table: &Table) -> Result<Vec<(Key, u64)>, Error> {
-        self.place.weights(table)
-    }
-
-    fn write(&mut self, table: &Table, changes: &[Change]) -> Result<Vec<Key>, Error> {
-        self.place.write(table, changes)
-    }
-}
-
-/// One sync as a program runs it, with the config the scenario wrote and
-/// `mode`, each place saying what it was asked; the source writes
-/// `then_writes` of its own part way. What the places were asked is kept as
-/// the world's records.
-fn asked_sync(
-    world: &World,
-    mode: SyncMode,
-    then_writes: Option<(String, String, String)>,
-) -> Result<(), String> {
-    let (source, target) = places(world)?;
-    let dir = world.config()?;
-    let config = Config::load(&dir).map_err(|err| err.to_string())?;
-    let options = Options {
-        sync_mode: mode,
-        config_dir: Some(dir),
-        steering: config.steering,
-        engine: config.engine.unwrap_or_default(),
-        hunt_deletes: config.hunt_deletes.unwrap_or_default(),
-        ..Options::default()
-    };
-    let asked = Rc::new(RefCell::new(Vec::new()));
-    let open = |address: &str, name, then_writes| -> Result<Asked, String> {
-        Ok(Asked {
-            place: smugglr_place::open(address).map_err(|err| err.to_string())?,
-            name,
-            log: Rc::clone(&asked),
-            then_writes,
-        })
-    };
-    let mut source = open(&source, "source", then_writes)?;
-    let mut target = open(&target, "target", None)?;
-    let record = sync(&mut source, &mut target, &options).map_err(|err| err.to_string())?;
-    let asked = asked.borrow().clone();
-    if record.status == smugglr_core::record::Status::Done {
-        world.records.set(asked);
-        Ok(())
-    } else {
-        Err(format!(
-            "the run was not done: {}; the places were asked {asked:?}",
-            record.json()
-        ))
-    }
-}
-
-#[when("the agent runs smugglr sync on them and nothing has changed")]
-fn sync_nothing_changed(world: &World) -> Result<(), String> {
-    asked_sync(world, SyncMode::Stop, None)
-}
-
-#[then("neither place was asked for the keys of any table")]
-fn no_keys_asked(world: &World) -> Result<(), String> {
-    let asked = world.records.get().ok_or("no run was watched")?;
-    // The hunt ran: every table was counted in both places.
-    let counted = |place: &str| {
-        ["notes", "orders", "products"]
-            .iter()
-            .all(|table| asked.contains(&format!("{place} count {table}")))
-    };
-    let keys = asked.iter().any(|question| question.contains(" keys "));
-    if counted("source") && counted("target") && !keys {
-        Ok(())
-    } else {
-        Err(format!("the places were asked {asked:?}"))
-    }
-}
-
-#[given("a row is added to the source after the run has read it")]
-fn row_added_mid_run(world: &World) {
-    // Stamped past every row the places hold, so at or past the run's cursor.
-    watch(world, "orders", "o9");
-}
-
-#[when("the run goes on to hunt with --sync-mode target")]
-fn hunt_with_target(world: &World) -> Result<(), String> {
-    let (source, _) = places(world)?;
-    let (table, _) = world.new_row.get().ok_or("no row is watched")?;
-    let id = world.watched.get().ok_or("no row is watched")?;
-    let row = format!("INSERT INTO {table} VALUES ('{id}', 'late', 50)");
-    asked_sync(world, SyncMode::Target, Some((table, source, row)))
-}
-
-#[then("the source still holds that row")]
-fn source_still_holds(world: &World) -> Result<(), String> {
-    let (source, target) = places(world)?;
-    let (table, _) = world.new_row.get().ok_or("no row is watched")?;
-    let asked = world.records.get().ok_or("no run was watched")?;
-    // The hunt met the row: the counts differed, so the keys were compared.
-    let hunted = asked.contains(&format!("source keys {table}"));
-    if hunted && holds(world, &source)? && !holds(world, &target)? {
-        Ok(())
-    } else {
-        Err(format!(
-            "the source holds the row: {}; the places were asked {asked:?}",
-            holds(world, &source)?
-        ))
     }
 }
 

@@ -17,21 +17,12 @@
 //! hashing, so no kind of place is better served than another. A lost cursor
 //! costs one full read and never a wrong answer.
 //!
-//! A delete is data by default: a row the person marks, in a column of their
+//! A delete is data: a row the person marks, in a column of their
 //! own, is an edit and travels as one. The steering setting may name several
 //! columns, comma separated (`updated_at,deleted_at`); a row is as far on as
 //! the furthest of them, so a row marked and not otherwise moved is found.
 //! A row removed with `DELETE` is not carried: it is a key in the other
 //! place only.
-//!
-//! Delete hunting is off unless turned on (`hunt_deletes = true` in the
-//! config). With it, once new and changed rows are synced, each
-//! table is counted in both places. Unequal counts mean a row is missing, and
-//! only then are the keys compared. What happens to a row one place lacks
-//! follows `--sync-mode`: `source` makes the target match the source,
-//! `target` the reverse, and `stop` or `last` names the rows and removes
-//! nothing. A row at or past the run's cursor is new, not missing, and is
-//! left for the next run.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -90,7 +81,6 @@ pub(crate) fn sync(
     let named = |table: &Table| options.tables.is_empty() || options.tables.contains(&table.name);
     let mut plans = Vec::new();
     let mut tops = BTreeMap::new();
-    let mut steered: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for table in every.into_iter().filter(named) {
         if !theirs_every.iter().any(|other| other.name == table.name) {
             continue;
@@ -118,7 +108,6 @@ pub(crate) fn sync(
             source,
             target,
         )?;
-        steered.insert(table.name.clone(), columns);
         plans.push((table, Hashes::new(), planned));
     }
     // Any mismatch is a halt: nothing is written anywhere.
@@ -155,51 +144,6 @@ pub(crate) fn sync(
         }
         order.push(table);
     }
-    // New and changed rows are in step; now, when asked, the rows a place
-    // lacks. Removals go children first, copies parents first.
-    let mut stopped: BTreeMap<String, Vec<Key>> = BTreeMap::new();
-    if options.hunt_deletes {
-        let mut found = Vec::new();
-        for table in &order {
-            let columns = steered.get(&table.name).map_or(&[][..], Vec::as_slice);
-            let top = tops.get(&table.name).map(String::as_str);
-            let missing = hunt(table, columns, top, options.sync_mode, source, target)?;
-            match missing {
-                Missing::None => {}
-                Missing::Stop(rows) => drop(stopped.insert(table.name.clone(), rows)),
-                Missing::Writes(writes) => found.push((table, writes)),
-            }
-        }
-        for removing in [true, false] {
-            let tables: Vec<&(&Table, Vec<Write>)> = if removing {
-                found.iter().rev().collect()
-            } else {
-                found.iter().collect()
-            };
-            for (table, writes) in tables {
-                let wanted = |side| -> Vec<Write> {
-                    writes
-                        .iter()
-                        .filter(|w| w.side == side && (w.to.is_none() == removing))
-                        .cloned()
-                        .collect()
-                };
-                let (wrote, unread) = carry_both(
-                    table,
-                    source,
-                    target,
-                    &wanted(Side::Target),
-                    &wanted(Side::Source),
-                    max_value,
-                )?;
-                made.entry(table.name.clone()).or_default().extend(wrote);
-                mismatched
-                    .entry(table.name.clone())
-                    .or_default()
-                    .extend(unread);
-            }
-        }
-    }
     let mut unmatched = false;
     for table in &order {
         let moved = Plan::Move {
@@ -207,12 +151,6 @@ pub(crate) fn sync(
             memory: Hashes::new(),
         };
         done.insert(table.name.clone(), record::table(&moved, false));
-        if let Some(rows) = stopped.remove(&table.name) {
-            done.insert(
-                table.name.clone(),
-                record::table(&Plan::Stop { rows }, false),
-            );
-        }
         let unread = mismatched.remove(&table.name).unwrap_or_default();
         if !unread.is_empty() {
             unmatched = true;
@@ -231,89 +169,6 @@ pub(crate) fn sync(
         store.replace(&path, &text)?;
     }
     Ok(Record::new(done, ignored, false, None))
-}
-
-/// What a hunt finds for one table.
-enum Missing {
-    /// The places hold the same keys.
-    None,
-    /// Rows one place lacks, and the rule removes nothing: their keys.
-    Stop(Vec<Key>),
-    /// Rows one place lacks, and what the rule does about each.
-    Writes(Vec<Write>),
-}
-
-/// Counts the table in both places and, when the counts differ, compares
-/// their keys. A key one place lacks whose row is at
-/// or past `top` is new and left out. The rest follow `mode`.
-fn hunt(
-    table: &Table,
-    columns: &[String],
-    top: Option<&str>,
-    mode: SyncMode,
-    source: &mut dyn Place,
-    target: &mut dyn Place,
-) -> Result<Missing, Error> {
-    if source.count(table)? == target.count(table)? {
-        return Ok(Missing::None);
-    }
-    let here: BTreeSet<Key> = source.keys(table)?.into_iter().collect();
-    let there: BTreeSet<Key> = target.keys(table)?.into_iter().collect();
-    let old = |keys: Vec<Key>, place: &mut dyn Place| -> Result<Vec<Key>, Error> {
-        let Some(top) = top.filter(|_| !columns.is_empty()) else {
-            return Ok(keys);
-        };
-        let at = stamps(table, place, &keys, columns)?;
-        Ok(keys
-            .into_iter()
-            .filter(|key| {
-                at.get(key)
-                    .is_none_or(|stamp| further_on(stamp, top) == Ordering::Less)
-            })
-            .collect())
-    };
-    let source_only = old(here.difference(&there).cloned().collect(), source)?;
-    let target_only = old(there.difference(&here).cloned().collect(), target)?;
-    if source_only.is_empty() && target_only.is_empty() {
-        return Ok(Missing::None);
-    }
-    // The place that is right keeps its rows and its absences.
-    let (copies, removals, side) = match mode {
-        SyncMode::Source => (
-            read_hashes(table, source, &source_only)?,
-            read_hashes(table, target, &target_only)?,
-            Side::Target,
-        ),
-        SyncMode::Target => (
-            read_hashes(table, target, &target_only)?,
-            read_hashes(table, source, &source_only)?,
-            Side::Source,
-        ),
-        SyncMode::Stop | SyncMode::Last => {
-            return Ok(Missing::Stop(
-                source_only.into_iter().chain(target_only).collect(),
-            ));
-        }
-    };
-    let write = |key: Key, from, to| Write {
-        side,
-        op: op(from, to),
-        key,
-        from,
-        to,
-        overwrite: false,
-    };
-    Ok(Missing::Writes(
-        copies
-            .into_iter()
-            .map(|(key, hash)| write(key, None, Some(hash)))
-            .chain(
-                removals
-                    .into_iter()
-                    .map(|(key, hash)| write(key, Some(hash), None)),
-            )
-            .collect(),
-    ))
 }
 
 /// The folder of the pair of places at addresses `a` and `b`, named as

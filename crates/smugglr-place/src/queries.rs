@@ -156,16 +156,6 @@ pub(crate) fn furthest(table: &Table, columns: &[String]) -> String {
     )
 }
 
-/// Each row's key columns' `quote()` text, and nothing else.
-pub(crate) fn keys(table: &Table) -> String {
-    format!("SELECT {} FROM {}", quoted(&table.key), ident(&table.name))
-}
-
-/// How many rows the table holds, as `quote()` text.
-pub(crate) fn count(table: &Table) -> String {
-    format!("SELECT quote(count(*)) FROM {}", ident(&table.name))
-}
-
 /// One column's `quote()` text, by key, as [`quoted_within`] gives it.
 pub(crate) fn value(table: &Table, column: &str, limit: u64) -> String {
     let one = Table {

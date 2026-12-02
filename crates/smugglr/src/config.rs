@@ -59,8 +59,6 @@ pub struct Config {
     pub migratr: Migratr,
     /// The engine a sync runs on; `None` when not set, b48.
     pub engine: Option<smugglr_sync::Engine>,
-    /// Whether a sync hunts for rows a place lacks; `None` when not set, off.
-    pub hunt_deletes: Option<bool>,
 }
 
 /// The `[migratr]` section.
@@ -93,7 +91,6 @@ struct File {
     #[serde(default)]
     migratr: Migratr,
     engine: Option<String>,
-    hunt_deletes: Option<bool>,
 }
 
 /// One table's settings as the file holds them.
@@ -200,7 +197,6 @@ fn parse(text: &str) -> Result<Config, Problem> {
         stash_max,
         migratr: file.migratr,
         engine,
-        hunt_deletes: file.hunt_deletes,
     })
 }
 

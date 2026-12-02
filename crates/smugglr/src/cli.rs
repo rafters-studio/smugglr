@@ -259,7 +259,6 @@ fn sync_run(command: &Sync) -> ExitCode {
                 options.max_value = config.max_value;
                 options.steering = config.steering;
                 options.engine = config.engine.unwrap_or_default();
-                options.hunt_deletes = config.hunt_deletes.unwrap_or_default();
             }
             Err(err) => {
                 eprintln!("{err}");

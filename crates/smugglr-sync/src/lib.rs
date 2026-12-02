@@ -97,9 +97,6 @@ pub struct Options {
     /// The engine the sync runs on, as the config names it; b48 when none
     /// is named.
     pub engine: Engine,
-    /// Hunt for rows a place lacks once new and changed rows are in step;
-    /// off unless the config turns it on. Read by 2jz-gte only.
-    pub hunt_deletes: bool,
 }
 
 /// Why a sync could not run.

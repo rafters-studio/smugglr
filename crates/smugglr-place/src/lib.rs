@@ -225,28 +225,6 @@ pub trait Place {
             .filter(|text| text != "NULL"))
     }
 
-    /// How many rows the table holds.
-    ///
-    /// # Errors
-    /// When the place cannot be read.
-    fn count(&mut self, table: &Table) -> Result<u64, Error> {
-        let rows = self.select(&queries::count(table), &[])?;
-        let text = rows
-            .into_iter()
-            .next()
-            .and_then(|mut row| row.pop())
-            .unwrap_or_default();
-        text.parse().map_err(|_| Error::Value(text))
-    }
-
-    /// Each row's key, without its hash.
-    ///
-    /// # Errors
-    /// When the place cannot be read.
-    fn keys(&mut self, table: &Table) -> Result<Vec<Key>, Error> {
-        self.select(&queries::keys(table), &[])
-    }
-
     /// The columns of each row whose key is asked for, in column order; a key
     /// with no row is left out.
     ///
