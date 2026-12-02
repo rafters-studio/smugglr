@@ -597,6 +597,11 @@ fn sync_again_once(world: &World) -> Result<(), String> {
 #[then("both places hold the same rows")]
 fn same_rows(world: &World) -> Result<(), String> {
     let (source, target) = places(world)?;
+    // An HTTP-SQL service's rows are read from the file it serves.
+    let target = match world.service.get() {
+        Some(file) if target.starts_with("http") => file,
+        _ => target,
+    };
     for table in ["notes", "orders"] {
         let query = format!("SELECT * FROM {table} ORDER BY id");
         let (here, there) = (rows_of(&source, &query)?, rows_of(&target, &query)?);

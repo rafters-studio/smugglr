@@ -57,7 +57,7 @@ pub struct Config {
     pub stash_max: Option<u64>,
     /// What `--migratr` reads.
     pub migratr: Migratr,
-    /// The engine a sync runs on; `None` when not set, 2jz-gte.
+    /// The engine a sync runs on; `None` when not set, b48.
     pub engine: Option<smugglr_sync::Engine>,
     /// Whether a sync hunts for rows a place lacks; `None` when not set, off.
     pub hunt_deletes: Option<bool>,
@@ -173,7 +173,9 @@ fn parse(text: &str) -> Result<Config, Problem> {
         .engine
         .map(|name| {
             smugglr_sync::Engine::named(&name).ok_or_else(|| {
-                Problem::Setting(format!("engine is {name:?}; the engines are 2jz-gte and b48"))
+                Problem::Setting(format!(
+                    "engine is {name:?}; the engines are 2jz-gte and b48"
+                ))
             })
         })
         .transpose()?;

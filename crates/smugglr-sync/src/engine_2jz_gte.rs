@@ -1,7 +1,6 @@
-//! The 2jz-gte engine. A proof, not for release: Sean's v1 check, to run
-//! beside b48, the memory engine in this crate's `sync`, on the same places
-//! (`engine = "2jz-gte"` in the config, the default; `engine = "b48"` for
-//! the other).
+//! The 2jz-gte engine (FR-SMUGGLR-087), beside b48, the memory engine in
+//! this crate's `sync`, on the same places: `engine = "2jz-gte"` in the
+//! config runs this one, and `engine = "b48"`, or no engine named, the other.
 //!
 //! Nothing remembered decides anything. Each place gives each row's key and
 //! hash, and the two are compared: a key in one place only is copied to the
@@ -15,8 +14,8 @@
 //! run asks each place only for the rows at or past the cursor and looks each
 //! one up by key in the other place. Without it the run reads every row's
 //! hash. Every place is asked the same statements and the engine does the
-//! hashing, so no kind of place is better served than another. A lost cursor costs one full
-//! read and never a wrong answer.
+//! hashing, so no kind of place is better served than another. A lost cursor
+//! costs one full read and never a wrong answer.
 //!
 //! A delete is data by default: a row the person marks, in a column of their
 //! own, is an edit and travels as one. The steering setting may name several
@@ -36,9 +35,11 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use smugglr_core::change::op;
+use smugglr_core::hex::hex;
 use smugglr_core::plan::{Hashes, Plan, Side, SyncMode, Write, not_read_back};
 use smugglr_core::record::{self, Record};
 use smugglr_core::row_hash::row_hash;
@@ -57,6 +58,7 @@ type Key = Vec<String>;
 const CURSORS: &str = "cursors";
 
 /// Syncs `source` and `target` once on the 2jz-gte engine.
+#[allow(clippy::too_many_lines)] // One run, top to bottom, as the operator locked it.
 pub(crate) fn sync(
     source: &mut dyn Place,
     target: &mut dyn Place,
@@ -73,10 +75,7 @@ pub(crate) fn sync(
             smugglr_memory::config_dir().ok_or(Error::NoConfigDir)?,
         )),
     };
-    let path = format!(
-        "{}/{CURSORS}",
-        pair(source.address(), target.address())
-    );
+    let path = format!("{}/{CURSORS}", pair(source.address(), target.address()));
     let kept = store.read(&path)?;
     if let Some(mismatch) = shape::check(source.address(), target.address(), &every, &theirs_every)?
     {
@@ -135,8 +134,6 @@ pub(crate) fn sync(
         return Ok(Record::new(done, ignored, dry, None));
     }
     let max_value = options.max_value.unwrap_or(DEFAULT_MAX_VALUE);
-    let hunting =
-        options.hunt_deletes || std::env::var("SMUGGLR_HUNT_DELETES").is_ok_and(|on| on == "1");
     let mut made: BTreeMap<String, Vec<Write>> = BTreeMap::new();
     let mut mismatched: BTreeMap<String, Vec<Key>> = BTreeMap::new();
     let mut order = Vec::new();
@@ -148,14 +145,17 @@ pub(crate) fn sync(
             let (wrote, unread) =
                 carry_both(&table, source, target, &to_target, &to_source, max_value)?;
             made.entry(table.name.clone()).or_default().extend(wrote);
-            mismatched.entry(table.name.clone()).or_default().extend(unread);
+            mismatched
+                .entry(table.name.clone())
+                .or_default()
+                .extend(unread);
         }
         order.push(table);
     }
     // New and changed rows are in step; now, when asked, the rows a place
     // lacks. Removals go children first, copies parents first.
     let mut stopped: BTreeMap<String, Vec<Key>> = BTreeMap::new();
-    if hunting {
+    if options.hunt_deletes {
         let mut found = Vec::new();
         for table in &order {
             let columns = steered.get(&table.name).map_or(&[][..], Vec::as_slice);
@@ -190,7 +190,10 @@ pub(crate) fn sync(
                     max_value,
                 )?;
                 made.entry(table.name.clone()).or_default().extend(wrote);
-                mismatched.entry(table.name.clone()).or_default().extend(unread);
+                mismatched
+                    .entry(table.name.clone())
+                    .or_default()
+                    .extend(unread);
             }
         }
     }
@@ -202,7 +205,10 @@ pub(crate) fn sync(
         };
         done.insert(table.name.clone(), record::table(&moved, false));
         if let Some(rows) = stopped.remove(&table.name) {
-            done.insert(table.name.clone(), record::table(&Plan::Stop { rows }, false));
+            done.insert(
+                table.name.clone(),
+                record::table(&Plan::Stop { rows }, false),
+            );
         }
         let unread = mismatched.remove(&table.name).unwrap_or_default();
         if !unread.is_empty() {
@@ -213,10 +219,12 @@ pub(crate) fn sync(
     // The cursor moves only after a run whose every row read back as written.
     if !unmatched {
         cursors.extend(tops);
-        let text: String = cursors
+        let text = cursors
             .iter()
-            .map(|(table, value)| format!("{table}\t{value}\n"))
-            .collect();
+            .fold(String::new(), |mut text, (table, value)| {
+                let _ = writeln!(text, "{table}\t{value}");
+                text
+            });
         store.replace(&path, &text)?;
     }
     Ok(Record::new(done, ignored, false, None))
@@ -261,26 +269,26 @@ fn hunt(
             })
             .collect())
     };
-    let only_here = old(here.difference(&there).cloned().collect(), source)?;
-    let only_there = old(there.difference(&here).cloned().collect(), target)?;
-    if only_here.is_empty() && only_there.is_empty() {
+    let source_only = old(here.difference(&there).cloned().collect(), source)?;
+    let target_only = old(there.difference(&here).cloned().collect(), target)?;
+    if source_only.is_empty() && target_only.is_empty() {
         return Ok(Missing::None);
     }
     // The place that is right keeps its rows and its absences.
     let (copies, removals, side) = match mode {
         SyncMode::Source => (
-            read_hashes(table, source, &only_here)?,
-            read_hashes(table, target, &only_there)?,
+            read_hashes(table, source, &source_only)?,
+            read_hashes(table, target, &target_only)?,
             Side::Target,
         ),
         SyncMode::Target => (
-            read_hashes(table, target, &only_there)?,
-            read_hashes(table, source, &only_here)?,
+            read_hashes(table, target, &target_only)?,
+            read_hashes(table, source, &source_only)?,
             Side::Source,
         ),
         SyncMode::Stop | SyncMode::Last => {
             return Ok(Missing::Stop(
-                only_here.into_iter().chain(only_there).collect(),
+                source_only.into_iter().chain(target_only).collect(),
             ));
         }
     };
@@ -309,10 +317,7 @@ fn hunt(
 /// memory names it.
 fn pair(a: &str, b: &str) -> String {
     let (first, second) = if a <= b { (a, b) } else { (b, a) };
-    row_hash(&[first, second])
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&row_hash(&[first, second]))
 }
 
 /// Each place's hashes for the table, and the cursor a done run leaves:
@@ -348,9 +353,9 @@ fn read(
                 .cloned()
                 .collect()
         };
-        let (want_there, want_here) = (absent(&here, &there), absent(&there, &here));
-        there.extend(read_hashes(table, target, &want_there)?);
-        here.extend(read_hashes(table, source, &want_here)?);
+        let (ask_target, ask_source) = (absent(&here, &there), absent(&there, &here));
+        there.extend(read_hashes(table, target, &ask_target)?);
+        here.extend(read_hashes(table, source, &ask_source)?);
         return Ok((here, there, Some(top)));
     }
     let top = if columns.is_empty() {
@@ -410,9 +415,9 @@ fn classify(
             (Some(_), None) => writes.push(write(Side::Target, key, None, h, false)),
             (None, Some(_)) => writes.push(write(Side::Source, key, None, t, false)),
             (Some(a), Some(b)) if a != b => {
-                let order = stamps.as_ref().and_then(|(ours, theirs)| {
-                    Some(further_on(ours.get(key)?, theirs.get(key)?))
-                });
+                let order = stamps
+                    .as_ref()
+                    .and_then(|(ours, theirs)| Some(further_on(ours.get(key)?, theirs.get(key)?)));
                 match (order, mode) {
                     (Some(Ordering::Greater), _) => {
                         writes.push(write(Side::Target, key, t, h, false));

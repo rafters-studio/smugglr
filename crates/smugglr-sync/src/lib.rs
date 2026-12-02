@@ -35,15 +35,16 @@ pub enum SyncType {
     Direct,
 }
 
-/// Which engine a sync runs on: one for the whole sync, never one per table.
-/// A proof's names, not yet the setting's.
+/// Which engine a sync runs on: one for the whole sync, never one per table
+/// (FR-SMUGGLR-087). When none is named, b48 runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Engine {
-    /// The check in `engine_2jz_gte`: fast, one cursor per table kept.
-    #[default]
+    /// 2jz-gte, the engine in `engine_2jz_gte`: the two places are compared
+    /// and one cursor per table is kept.
     TwoJzGte,
-    /// The memory engine: every row read on every sync, each key's last
-    /// hash kept.
+    /// b48, the memory engine: every row read on every sync, each key's last
+    /// hash kept (FR-SMUGGLR-072).
+    #[default]
     B48,
 }
 
@@ -93,7 +94,8 @@ pub struct Options {
     /// The steering columns the config names; only `--sync-mode last` reads
     /// them.
     pub steering: Steering,
-    /// The engine the config names.
+    /// The engine the sync runs on, as the config names it; b48 when none
+    /// is named.
     pub engine: Engine,
     /// Hunt for rows a place lacks once new and changed rows are in step;
     /// off unless the config turns it on. Read by 2jz-gte only.
@@ -153,20 +155,16 @@ pub fn sync(
     target: &mut dyn Place,
     options: &Options,
 ) -> Result<Record, Error> {
-    // The engine is a setting, in the config or a program's options, so a
-    // browser can set it too. The environment variable is the proof's own
-    // override, kept so the suite written for b48 can still be run on it.
-    let engine = match std::env::var("SMUGGLR_ENGINE") {
-        Ok(name) => Engine::named(&name).ok_or_else(|| {
-            Error::Shape(format!(
-                "SMUGGLR_ENGINE={name}: the engines are 2jz-gte and b48"
-            ))
-        })?,
-        Err(_) => options.engine,
-    };
-    if engine == Engine::TwoJzGte {
-        return engine_2jz_gte::sync(source, target, options);
+    // The engine is a setting, in the config or a program's options, one for
+    // the whole sync.
+    match options.engine {
+        Engine::TwoJzGte => engine_2jz_gte::sync(source, target, options),
+        Engine::B48 => b48(source, target, options),
     }
+}
+
+/// [`sync`] on b48, the memory engine (FR-SMUGGLR-072).
+fn b48(source: &mut dyn Place, target: &mut dyn Place, options: &Options) -> Result<Record, Error> {
     // An ignored table is set aside before anything else, so it is never
     // compared, hashed, read or written.
     let ignore = ignore(source, target, options);

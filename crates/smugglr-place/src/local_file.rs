@@ -133,11 +133,10 @@ impl LocalFile {
             address: address.clone(),
             source,
         };
-        let mut statement = self
-            .connection
-            .prepare(sql)
+        let mut statement = self.connection.prepare(sql).map_err(sqlite)?;
+        let mut rows = statement
+            .query(params_from_iter(params.iter()))
             .map_err(sqlite)?;
-        let mut rows = statement.query(params_from_iter(params.iter())).map_err(sqlite)?;
         let mut found = Vec::new();
         while let Some(row) = rows.next().map_err(sqlite)? {
             let key = (0..width)

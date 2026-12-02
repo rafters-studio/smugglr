@@ -173,7 +173,7 @@ pub trait Place {
     /// text, and returns each row's columns as the text selected. Every
     /// question the 2jz-gte engine asks is one of these, so every place
     /// answers the same questions the same way and all hashing is done by
-    /// the engine. A proof: a place not yet given this says so.
+    /// the engine. A place not given this statement says so.
     ///
     /// # Errors
     /// When the place cannot be read.
