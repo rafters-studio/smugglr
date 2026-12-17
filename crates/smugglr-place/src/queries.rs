@@ -16,8 +16,8 @@ pub(crate) const PARENTS: &str =
     "SELECT DISTINCT \"table\" FROM pragma_foreign_key_list(?1) ORDER BY 1";
 
 /// Foreign keys are checked when the transaction commits, not row by row, so
-/// the order of a table's rows that reference each other does not matter; it
-/// lasts for the one transaction.
+/// the order of rows that reference each other does not matter within one
+/// transaction, the only one it lasts for.
 pub(crate) const DEFER_FOREIGN_KEYS: &str = "PRAGMA defer_foreign_keys = ON";
 
 /// A table's columns, where each sits in the primary key (0 when not), and

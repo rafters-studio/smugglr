@@ -452,7 +452,7 @@ impl Place for HttpSql {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use smugglr_core::change::{Change, Op};
     use smugglr_core::row_hash::row_hash;
