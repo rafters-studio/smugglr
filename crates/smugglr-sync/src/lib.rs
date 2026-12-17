@@ -120,8 +120,8 @@ pub enum Error {
     #[error("{}", needs_steering(.0))]
     NoSteering(Vec<String>),
     /// The run began writing and then could not go on: `cause` says why.
-    /// `record` is the run's record: the tables it finished, and the table
-    /// it was writing stopped, naming the rows it wrote. It is not done;
+    /// `record` is the run's record: the tables it finished, and each table
+    /// begun and not finished stopped, naming the rows it wrote. It is not done;
     /// memory and the journal are left as they are, and rows are
     /// idempotent, so the next run finishes it.
     #[error("{cause}")]
@@ -145,8 +145,8 @@ pub enum Error {
 /// kept; and before any row is read, when the run is named wrong (a table no
 /// place has, a table without a primary key, or `--sync-mode last` without a
 /// steering column). Once a journal line is written, a failure is
-/// [`Error::CutOff`], carrying the run's record: the table being written
-/// stopped, naming the rows it wrote.
+/// [`Error::CutOff`], carrying the run's record: each table begun and not
+/// finished stopped, naming the rows it wrote.
 pub fn sync(
     source: &mut dyn Place,
     target: &mut dyn Place,
@@ -232,11 +232,12 @@ fn b48(source: &mut dyn Place, target: &mut dyn Place, options: &Options) -> Res
         let why = too_much(&weight, source.address(), target.address());
         return Ok(Record::too_much(weight, why, ignored));
     }
-    let plans = parents_first(plans, &mut *source, &mut *target)?;
+    let (plans, referenced) = parents_first(plans, &mut *source, &mut *target)?;
     let mut wrote = Wrote::new(options.max_value.unwrap_or(DEFAULT_MAX_VALUE));
     wrote.keyed = self_keyed(&plans);
     let unmatched = match write_all(
         plans,
+        &referenced,
         &mut *source,
         &mut *target,
         &mut memory,
@@ -245,8 +246,8 @@ fn b48(source: &mut dyn Place, target: &mut dyn Place, options: &Options) -> Res
         &mut wrote,
     ) {
         Ok(unmatched) => unmatched,
-        // Once a journal line is written a row may have been: the table
-        // being written stops, naming the rows it wrote.
+        // Once a journal line is written a row may have been: each table
+        // begun and not finished stops, naming the rows it wrote.
         Err(cause) if wrote.journaled => {
             for (name, keys) in wrote.unfinished() {
                 done.insert(name, record::lost(keys, &cause.to_string()));
@@ -330,9 +331,8 @@ struct Wrote {
     writes: Vec<Write>,
     /// Whether the place answered each of `writes` as made.
     made: Vec<bool>,
-    /// The deletes made in each table whose other rows are not yet written,
-    /// and the keys of those that read back different.
-    deleted: BTreeMap<String, (Vec<Write>, Vec<Vec<String>>)>,
+    /// The writes made in each table whose deletes still wait.
+    waiting: BTreeMap<String, Vec<Write>>,
     /// The largest value a row may hold to move, below the places' limits.
     max_value: u64,
     /// The rows not moved for a value over the value limit.
@@ -363,10 +363,7 @@ impl Wrote {
     /// Each table begun and not finished, the one being written among them,
     /// with the keys of the writes the places answered as made, leaving none.
     fn unfinished(&mut self) -> BTreeMap<String, Vec<Vec<String>>> {
-        let mut tables: BTreeMap<String, Vec<Write>> = std::mem::take(&mut self.deleted)
-            .into_iter()
-            .map(|(name, (deleted, _))| (name, deleted))
-            .collect();
+        let mut tables = std::mem::take(&mut self.waiting);
         if let Some(name) = self.writing.take() {
             let written = self.take_written();
             tables.entry(name).or_default().extend(written);
@@ -381,12 +378,14 @@ impl Wrote {
 /// The plans ordered so each table comes after every table its foreign keys
 /// reference in either place, so a place that enforces foreign keys takes a
 /// parent's rows before its children's (#652). Tables in a cycle keep their
-/// order among themselves.
+/// order among themselves. Beside them, the tables another planned table
+/// references.
+#[allow(clippy::type_complexity)]
 fn parents_first(
     plans: Vec<(Table, Hashes, Plan)>,
     source: &mut dyn Place,
     target: &mut dyn Place,
-) -> Result<Vec<(Table, Hashes, Plan)>, Error> {
+) -> Result<(Vec<(Table, Hashes, Plan)>, HashSet<String>), Error> {
     let names: std::collections::BTreeSet<String> = plans
         .iter()
         .map(|(table, _, _)| table.name.clone())
@@ -427,57 +426,36 @@ fn parents_first(
     }
     let mut plans = plans;
     plans.sort_by_key(|(table, _, _)| placed.iter().position(|name| *name == table.name));
-    Ok(plans)
+    Ok((plans, parents.into_values().flatten().collect()))
 }
 
-/// Makes the deletes `plans` hold, the last table first: `plans` has parents
-/// before children, so a place that enforces foreign keys gives up a child's
-/// rows before its parent's (#707). Each table's deletes leave its plan for
-/// `wrote.deleted`, and every table's are made before any row is written, so
-/// a row made again under a new key meets no row it replaces.
-fn delete_all(
-    plans: &mut [(Table, Hashes, Plan)],
-    source: &mut dyn Place,
-    target: &mut dyn Place,
-    journal: &Memory,
-    wrote: &mut Wrote,
-) -> Result<(), Error> {
-    for (table, last, planned) in plans.iter_mut().rev() {
-        let Plan::Move { writes, memory } = planned else {
-            continue;
-        };
-        let (deletes, rest): (Vec<Write>, Vec<Write>) = std::mem::take(writes)
-            .into_iter()
-            .partition(|write| write.op == Op::Down);
-        *writes = rest;
-        if deletes.is_empty() {
-            continue;
-        }
-        wrote.writing = Some(table.name.clone());
-        let mismatched = carry_both(
-            table,
-            &mut *source,
-            &mut *target,
-            deletes,
-            journal,
-            last,
-            memory,
-            wrote,
-        )?;
-        wrote.writing = None;
-        let made = wrote.take_written();
-        wrote.deleted.insert(table.name.clone(), (made, mismatched));
-    }
-    Ok(())
+/// A table whose rows are written and whose deletes wait until every
+/// table's are.
+struct Waiting {
+    table: Table,
+    /// Each key's last hash.
+    last: Hashes,
+    /// What memory holds for the table once it is finished.
+    next: Hashes,
+    deletes: Vec<Write>,
+    /// The keys of the rows written that read back different.
+    mismatched: Vec<Vec<String>>,
 }
 
-/// Writes each table's planned moves, every table's deletes first
-/// ([`delete_all`]) and then the rest table by table, recording each in
+/// Writes each table's planned moves, table by table, recording each in
 /// `done` and noting in `wrote` what is written as it goes. Memory is set
 /// for each table written, not saved: a row that read back different keeps
 /// its last hash. Returns whether any table's rows read back different.
+///
+/// `plans` has parents before children, the order rows are written in. Rows
+/// are deleted in the reverse: the deletes of a table in `referenced` wait
+/// until every table is written, then go children before parents (#707). By
+/// then no row still references one that goes, so a place neither refuses
+/// the delete nor cascades it to a row that moved to another parent.
+#[allow(clippy::too_many_arguments)]
 fn write_all(
-    mut plans: Vec<(Table, Hashes, Plan)>,
+    plans: Vec<(Table, Hashes, Plan)>,
+    referenced: &HashSet<String>,
     source: &mut dyn Place,
     target: &mut dyn Place,
     memory: &mut Memory,
@@ -486,9 +464,7 @@ fn write_all(
     wrote: &mut Wrote,
 ) -> Result<bool, Error> {
     let mut unmatched = false;
-    if !dryrun {
-        delete_all(&mut plans, &mut *source, &mut *target, memory, wrote)?;
-    }
+    let mut waiting = Vec::new();
     for (table, last, planned) in plans {
         let part = if table.self_keyed {
             record::self_keyed_table(&planned, dryrun)
@@ -509,8 +485,11 @@ fn write_all(
             wrote.refused.extend(refused);
             continue;
         }
+        let (deletes, writes): (Vec<Write>, Vec<Write>) = writes
+            .into_iter()
+            .partition(|write| write.op == Op::Down && referenced.contains(&table.name));
         wrote.writing = Some(table.name.clone());
-        let mut mismatched = carry_both(
+        let mismatched = carry_both(
             &table,
             &mut *source,
             &mut *target,
@@ -521,29 +500,82 @@ fn write_all(
             wrote,
         )?;
         wrote.writing = None;
-        let (mut written, undeleted) = wrote.deleted.remove(&table.name).unwrap_or_default();
+        let written = wrote.take_written();
+        if deletes.is_empty() {
+            unmatched |= !mismatched.is_empty();
+            finish(&table, &last, next, written, mismatched, memory, done);
+        } else {
+            wrote.waiting.insert(table.name.clone(), written);
+            waiting.push(Waiting {
+                table,
+                last,
+                next,
+                deletes,
+                mismatched,
+            });
+        }
+    }
+    for mut table in waiting.into_iter().rev() {
+        let name = table.table.name.clone();
+        wrote.writing = Some(name.clone());
+        table.mismatched.extend(carry_both(
+            &table.table,
+            &mut *source,
+            &mut *target,
+            table.deletes,
+            memory,
+            &table.last,
+            &mut table.next,
+            wrote,
+        )?);
+        wrote.writing = None;
+        let mut written = wrote.waiting.remove(&name).unwrap_or_default();
         written.extend(wrote.take_written());
-        mismatched.extend(undeleted);
+        unmatched |= !table.mismatched.is_empty();
+        finish(
+            &table.table,
+            &table.last,
+            table.next,
+            written,
+            table.mismatched,
+            memory,
+            done,
+        );
+    }
+    Ok(unmatched)
+}
+
+/// Records in `done` a table whose moves are all made: the rows `written`,
+/// or those that read back different. Its memory is set to `next`, where a
+/// row that read back different keeps its hash in `last`.
+fn finish(
+    table: &Table,
+    last: &Hashes,
+    mut next: Hashes,
+    written: Vec<Write>,
+    mismatched: Vec<Vec<String>>,
+    memory: &mut Memory,
+    done: &mut BTreeMap<String, record::Table>,
+) {
+    let part = if mismatched.is_empty() {
         // The record counts only the rows written, and reads no memory.
         let moved = Plan::Move {
             writes: written,
             memory: Hashes::new(),
         };
-        done.insert(table.name.clone(), record::table(&moved, false));
-        if !mismatched.is_empty() {
-            // Not done: a row that read back different keeps its last hash.
-            unmatched = true;
-            for key in &mismatched {
-                match last.get(key) {
-                    Some(&hash) => next.insert(key.clone(), hash),
-                    None => next.remove(key),
-                };
-            }
-            done.insert(table.name.clone(), record::not_read_back(mismatched));
+        record::table(&moved, false)
+    } else {
+        // Not done: a row that read back different keeps its last hash.
+        for key in &mismatched {
+            match last.get(key) {
+                Some(&hash) => next.insert(key.clone(), hash),
+                None => next.remove(key),
+            };
         }
-        memory.set_table(&table.name, next);
-    }
-    Ok(unmatched)
+        record::not_read_back(mismatched)
+    };
+    done.insert(table.name.clone(), part);
+    memory.set_table(&table.name, next);
 }
 
 /// The tables a run ignores: those smugglr always ignores, those the person
@@ -1249,124 +1281,213 @@ mod tests {
         Ok(())
     }
 
-    /// The rows a place holds: the orgs, then the members.
-    type Held = Vec<Vec<String>>;
+    /// How a run ended, and what the source and the target then hold: every
+    /// row of each table named.
+    type Ran = (Result<Record, Error>, [Vec<Vec<String>>; 2]);
 
-    /// How a run ended, and what the source and the target then hold.
-    type Ran = (Result<Record, Error>, [Held; 2]);
-
-    /// Two files in step that enforce foreign keys, each with the orgs o1 and
-    /// o2 and the members of each; `change` is then made in one, the source
-    /// or else the target, and the two are synced.
-    fn after(name: &str, in_source: bool, change: &str) -> Result<Ran, Box<dyn std::error::Error>> {
+    /// Two files in step that enforce foreign keys, each holding `shape`.
+    /// `change` is made in one, the source or else the target, and the two
+    /// are synced twice: the first run's end is returned, and a first run
+    /// that is done leaves the second nothing to move.
+    fn after(
+        name: &str,
+        shape: &str,
+        tables: &[&str],
+        in_source: bool,
+        change: &str,
+    ) -> Result<Ran, Box<dyn std::error::Error>> {
         let dir =
             std::env::temp_dir().join(format!("smugglr-{name}-{in_source}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        let rows = "PRAGMA foreign_keys = ON; \
-            CREATE TABLE org (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE); \
-            CREATE TABLE member (id TEXT PRIMARY KEY, org TEXT NOT NULL REFERENCES org(id)); \
-            INSERT INTO org VALUES ('o1', 'one'), ('o2', 'two'); \
-            INSERT INTO member VALUES ('m1', 'o1'), ('m2', 'o1'), ('m3', 'o2');";
-        let source = sqlite(&dir.join("source.db"), rows)?;
-        let target = sqlite(&dir.join("target.db"), rows)?;
+        let shape = format!("PRAGMA foreign_keys = ON; {shape}");
+        let source = sqlite(&dir.join("source.db"), &shape)?;
+        let target = sqlite(&dir.join("target.db"), &shape)?;
         let options = Options {
             config_dir: Some(dir.join("config")),
             ..Options::default()
         };
         let mut here = LocalFile::open(dir.join("source.db"))?;
         let mut there = LocalFile::open(dir.join("target.db"))?;
-        sync(&mut here, &mut there, &options)?;
-        if in_source { &source } else { &target }.execute_batch(change)?;
-        let run = sync(&mut here, &mut there, &options);
-        let held = |place| -> rusqlite::Result<Held> {
-            ["org", "member"]
-                .map(|table| dump(place, table))
-                .into_iter()
-                .collect()
+        let held = |place| -> rusqlite::Result<Vec<Vec<String>>> {
+            tables.iter().map(|table| dump(place, table)).collect()
         };
+        sync(&mut here, &mut there, &options)?;
+        let changed = if in_source { &source } else { &target };
+        changed.execute_batch(change)?;
+        let meant = held(changed)?;
+        let run = sync(&mut here, &mut there, &options);
         let places = [held(&source)?, held(&target)?];
+        let again = sync(&mut here, &mut there, &options);
+        assert_eq!(held(changed)?, meant, "{name}: a sync undid the change");
+        if matches!(&run, Ok(record) if record.status == Status::Done) {
+            assert_eq!(again?.status, Status::Done, "{name}, again");
+            assert_eq!([held(&source)?, held(&target)?], places, "{name}, again");
+        }
         drop((here, there, source, target));
         let _ = std::fs::remove_dir_all(&dir);
         Ok((run, places))
     }
 
-    /// A parent and its children deleted in one place, whichever it is, are
-    /// deleted in the other in one run (#707, criterion 1), and the record
-    /// counts them.
+    /// Orgs, one with no member, and their members, by a foreign key with
+    /// `action`.
+    fn orgs(action: &str) -> String {
+        format!(
+            "CREATE TABLE org (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE); \
+             CREATE TABLE member (id TEXT PRIMARY KEY, \
+                 org TEXT NOT NULL REFERENCES Org(id) {action}); \
+             INSERT INTO org VALUES ('o1', 'one'), ('o2', 'two'), ('o4', 'four'); \
+             INSERT INTO member VALUES ('m1', 'o1'), ('m2', 'o1'), ('m3', 'o2');"
+        )
+    }
+
+    const ORGS: &[&str] = &["org", "member"];
+    /// An org deleted with its members.
+    const FAMILY: &str = "DELETE FROM member WHERE org = 'o1'; DELETE FROM org WHERE id = 'o1';";
+    /// Each member of an org moved to another, and the first org deleted.
+    const MOVED: &str =
+        "UPDATE member SET org = 'o2' WHERE org = 'o1'; DELETE FROM org WHERE id = 'o1';";
+
+    /// Rows deleted and rows written in one run go each in their own order,
+    /// whichever place they changed in (#707): one run is done, and both
+    /// places hold what the changed one did.
     #[test]
-    fn a_parent_and_its_children_deleted_are_deleted_in_the_other_place()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for in_source in [true, false] {
-            let (run, [source, target]) = after(
-                "down",
-                in_source,
-                "DELETE FROM member WHERE org = 'o1'; DELETE FROM org WHERE id = 'o1';",
-            )?;
-            let record = run?;
-            assert_eq!(record.status, Status::Done);
-            assert_eq!(source, target);
-            assert_eq!(source.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
-            for (table, count) in [("org", 1), ("member", 2)] {
-                let TableRecord::Moved(moves) = &record.tables[table] else {
-                    return Err(format!("{table}: {:?}", record.tables[table]).into());
-                };
-                let (there, here) = (&moves.deleted_in_target, &moves.deleted_in_source);
-                let (deleted, other) = if in_source {
-                    (there, here)
-                } else {
-                    (here, there)
-                };
-                assert_eq!((deleted.len(), other.len()), (count, 0), "{table}");
+    fn deletes_and_writes_each_go_in_their_own_order() -> Result<(), Box<dyn std::error::Error>> {
+        let (plain, cascade) = (orgs(""), orgs("ON DELETE CASCADE"));
+        let added = format!(
+            "{FAMILY} INSERT INTO org VALUES ('o3', 'three'); \
+             INSERT INTO member VALUES ('m4', 'o3');"
+        );
+        let moved_to_new = format!(
+            "INSERT INTO org VALUES ('o3', 'three'); \
+             UPDATE member SET org = 'o3' WHERE org = 'o1'; {}",
+            "DELETE FROM org WHERE id = 'o1';"
+        );
+        let cats = "CREATE TABLE cat (id TEXT PRIMARY KEY, \
+                 up TEXT REFERENCES cat(id) ON DELETE CASCADE); \
+             CREATE TABLE item (id TEXT PRIMARY KEY, \
+                 cat TEXT REFERENCES cat(id) ON DELETE CASCADE); \
+             INSERT INTO cat VALUES ('p2', NULL), ('p9', NULL), ('a1', 'p9'); \
+             INSERT INTO item VALUES ('i1', 'a1'), ('i2', 'a1');";
+        let cycle = "CREATE TABLE user (id TEXT PRIMARY KEY, team TEXT REFERENCES team(id)); \
+             CREATE TABLE team (id TEXT PRIMARY KEY, owner TEXT REFERENCES user(id)); \
+             INSERT INTO user VALUES ('u1', NULL), ('u2', NULL); \
+             INSERT INTO team VALUES ('t1', 'u1');";
+        let deep = "CREATE TABLE c (id TEXT PRIMARY KEY); \
+             CREATE TABLE a (id TEXT PRIMARY KEY, c TEXT NOT NULL REFERENCES c(id)); \
+             CREATE TABLE b (id TEXT PRIMARY KEY, a TEXT NOT NULL REFERENCES a(id)); \
+             INSERT INTO c VALUES ('c1'); INSERT INTO a VALUES ('a1', 'c1'); \
+             INSERT INTO b VALUES ('b1', 'a1');";
+        let cases: [(&str, &str, &[&str], &str); 8] = [
+            ("family-deleted", &plain, ORGS, FAMILY),
+            ("one-added-one-deleted", &plain, ORGS, &added),
+            ("child-moved", &plain, ORGS, MOVED),
+            ("child-moved-cascade", &cascade, ORGS, MOVED),
+            ("child-moved-to-new", &cascade, ORGS, &moved_to_new),
+            (
+                "self-reference",
+                cats,
+                &["cat", "item"],
+                "UPDATE cat SET up = 'p2' WHERE id = 'a1'; DELETE FROM cat WHERE id = 'p9';",
+            ),
+            (
+                "cycle",
+                cycle,
+                &["user", "team"],
+                "UPDATE team SET owner = 'u2'; DELETE FROM user WHERE id = 'u1';",
+            ),
+            (
+                "three-deep",
+                deep,
+                &["a", "b", "c"],
+                "DELETE FROM b; DELETE FROM a; DELETE FROM c;",
+            ),
+        ];
+        for (name, shape, tables, change) in cases {
+            for in_source in [true, false] {
+                let (run, [source, target]) = after(name, shape, tables, in_source, change)?;
+                let run = run.map_err(|err| format!("{name}, {in_source}: {err}"))?;
+                assert_eq!(run.status, Status::Done, "{name}, {in_source}");
+                assert_eq!(source, target, "{name}, {in_source}");
             }
         }
         Ok(())
     }
 
-    /// One run adds a parent with its child and deletes another parent with
-    /// its children, in either place (#707, criterion 2). The new parent takes
-    /// the deleted one's unique name, under a key on either side of it.
+    /// A parent deleted and made again under a new key with the same unique
+    /// value stops the run, since its delete waits for the writes; nothing
+    /// is lost in either place (#707, the README's Places).
     #[test]
-    fn one_run_adds_a_family_and_deletes_another() -> Result<(), Box<dyn std::error::Error>> {
-        for in_source in [true, false] {
-            for key in ["o0", "o3"] {
-                let (run, [source, target]) = after(
-                    "both",
-                    in_source,
-                    &format!(
-                        "DELETE FROM member WHERE org = 'o1'; DELETE FROM org WHERE id = 'o1'; \
-                         INSERT INTO org VALUES ('{key}', 'one'); \
-                         INSERT INTO member VALUES ('m4', '{key}');"
-                    ),
-                )?;
-                assert_eq!(run?.status, Status::Done);
-                assert_eq!(source, target);
-                assert_eq!(source.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
+    fn a_parent_made_again_with_its_unique_value_stops() -> Result<(), Box<dyn std::error::Error>> {
+        let childless = |key| {
+            format!("DELETE FROM org WHERE id = 'o4'; INSERT INTO org VALUES ('{key}', 'four');")
+        };
+        let family = format!(
+            "{FAMILY} INSERT INTO org VALUES ('o5', 'one'); \
+             INSERT INTO member VALUES ('m5', 'o5');"
+        );
+        for (name, change) in [
+            ("again-later", childless("o5")),
+            ("again-earlier", childless("o0")),
+            ("again-family", family),
+        ] {
+            for in_source in [true, false] {
+                let (run, [source, target]) = after(name, &orgs(""), ORGS, in_source, &change)?;
+                let Err(Error::CutOff { cause, .. }) = run else {
+                    return Err(format!("{name}: {run:?}").into());
+                };
+                assert!(cause.to_string().contains("UNIQUE"), "{name}: {cause}");
+                let other = if in_source { target } else { source };
+                assert_eq!(
+                    other.iter().map(Vec::len).collect::<Vec<_>>(),
+                    [3, 3],
+                    "{name}"
+                );
             }
         }
         Ok(())
     }
 
-    /// A run that stops once its deletes are made names them, each table's,
-    /// and the table it was writing.
+    /// The record counts each table's deletes in the place they were made.
     #[test]
-    fn a_run_cut_off_after_its_deletes_names_them() -> Result<(), Box<dyn std::error::Error>> {
-        let (run, _) = after(
-            "cut",
-            true,
-            "DELETE FROM member WHERE org = 'o1'; DELETE FROM org WHERE id = 'o1'; \
-             PRAGMA foreign_keys = OFF; INSERT INTO member VALUES ('m4', 'nowhere');",
-        )?;
+    fn the_record_counts_the_deletes_that_waited() -> Result<(), Box<dyn std::error::Error>> {
+        let (run, _) = after("counts", &orgs(""), ORGS, true, FAMILY)?;
+        let record = run?;
+        for (table, count) in [("org", 1), ("member", 2)] {
+            let TableRecord::Moved(moves) = &record.tables[table] else {
+                return Err(format!("{table}: {:?}", record.tables[table]).into());
+            };
+            assert_eq!(moves.deleted_in_target.len(), count, "{table}");
+            assert!(moves.deleted_in_source.is_empty(), "{table}");
+        }
+        Ok(())
+    }
+
+    /// A run cut off on a delete that waited stops that table, naming the
+    /// rows it wrote there, and keeps the tables it finished.
+    #[test]
+    fn a_run_cut_off_on_a_delete_names_what_it_wrote() -> Result<(), Box<dyn std::error::Error>> {
+        let shape = format!(
+            "{} CREATE TRIGGER keep BEFORE DELETE ON org \
+             BEGIN SELECT RAISE(ABORT, 'orgs are kept'); END;",
+            orgs("")
+        );
+        let change = format!("DROP TRIGGER keep; {FAMILY} INSERT INTO org VALUES ('o3', 'three');");
+        let (run, _) = after("cut", &shape, ORGS, true, &change)?;
         let Err(Error::CutOff { record, .. }) = run else {
             return Err(format!("{run:?}").into());
         };
-        let TableRecord::Stopped { rows, .. } = &record.tables["member"] else {
-            return Err(format!("{:?}", record.tables["member"]).into());
+        let TableRecord::Stopped { rows, .. } = &record.tables["org"] else {
+            return Err(format!("{:?}", record.tables["org"]).into());
         };
-        assert_eq!(rows.len(), 2);
-        assert!(
-            matches!(&record.tables["org"], TableRecord::Moved(m) if m.deleted_in_target.len() == 1)
+        assert_eq!(
+            rows.iter().map(|key| key.0.clone()).collect::<Vec<_>>(),
+            [["'o3'"]]
         );
+        assert!(matches!(
+            &record.tables["member"],
+            TableRecord::Moved(moves) if moves.deleted_in_target.len() == 2
+        ));
         Ok(())
     }
 
