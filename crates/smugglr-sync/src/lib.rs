@@ -405,20 +405,19 @@ fn parents_first(
         parents.insert(name.clone(), theirs);
     }
     // Every table each one references, through any number of others.
-    let mut above = parents.clone();
-    loop {
-        let further: BTreeMap<String, BTreeSet<String>> = above
-            .iter()
-            .map(|(name, theirs)| {
-                let more = theirs.iter().flat_map(|parent| above[parent].clone());
-                (name.clone(), theirs.iter().cloned().chain(more).collect())
-            })
-            .collect();
-        if further == above {
-            break;
-        }
-        above = further;
-    }
+    let above: BTreeMap<&String, BTreeSet<&String>> = names
+        .iter()
+        .map(|name| {
+            let mut found = BTreeSet::new();
+            let mut next: Vec<&String> = parents[name].iter().collect();
+            while let Some(parent) = next.pop() {
+                if found.insert(parent) {
+                    next.extend(&parents[parent]);
+                }
+            }
+            (name, found)
+        })
+        .collect();
     let mut steps: BTreeMap<String, usize> = BTreeMap::new();
     for step in 0.. {
         // Ready: each table above is placed, or references this one in turn.
@@ -426,9 +425,9 @@ fn parents_first(
             .iter()
             .filter(|name| !steps.contains_key(*name))
             .filter(|name| {
-                above[*name]
+                above[name]
                     .iter()
-                    .all(|other| steps.contains_key(other) || above[other].contains(*name))
+                    .all(|other| steps.contains_key(*other) || above[other].contains(name))
             })
             .cloned()
             .collect();
@@ -1373,6 +1372,7 @@ mod tests {
     /// whichever place they changed in (#707): one run is done, and both
     /// places hold what the changed one did.
     #[test]
+    #[allow(clippy::too_many_lines)] // One table of cases.
     fn deletes_and_writes_each_go_in_their_own_order() -> Result<(), Box<dyn std::error::Error>> {
         let (plain, cascade) = (orgs(""), orgs("ON DELETE CASCADE"));
         let added = format!(
@@ -1409,7 +1409,31 @@ mod tests {
         let tree = "CREATE TABLE cat (id TEXT PRIMARY KEY, \
                  up TEXT REFERENCES Cat(id) ON DELETE CASCADE); \
              INSERT INTO cat VALUES ('p1', NULL), ('p2', NULL), ('z1', 'p1'), ('z2', 'z1');";
-        let cases: [(&str, &str, &[&str], &str); 11] = [
+        // A reply's key sorts after the comment it answers.
+        let threads = |action| {
+            format!(
+                "CREATE TABLE post (id TEXT PRIMARY KEY); \
+                 CREATE TABLE comment (id TEXT PRIMARY KEY, \
+                     post TEXT NOT NULL REFERENCES post(id) {action}, \
+                     reply_to TEXT REFERENCES comment(id)); \
+                 INSERT INTO post VALUES ('p1'); \
+                 INSERT INTO comment VALUES ('c1', 'p1', NULL), ('c2', 'p1', 'c1');"
+            )
+        };
+        let (thread, thread_cascade) = (threads(""), threads("ON DELETE CASCADE"));
+        let cases: [(&str, &str, &[&str], &str); 13] = [
+            (
+                "thread",
+                &thread,
+                &["post", "comment"],
+                "DELETE FROM comment WHERE id = 'c2'; DELETE FROM comment; DELETE FROM post;",
+            ),
+            (
+                "thread-cascade",
+                &thread_cascade,
+                &["post", "comment"],
+                "DELETE FROM post;",
+            ),
             (
                 "cycle-deleted",
                 cycle,

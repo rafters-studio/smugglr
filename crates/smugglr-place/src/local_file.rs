@@ -282,6 +282,9 @@ impl Place for LocalFile {
                 .collect::<Result<Vec<Value>, Error>>()
         };
         let transaction = self.connection.transaction().map_err(sqlite)?;
+        transaction
+            .execute_batch(queries::DEFER_FOREIGN_KEYS)
+            .map_err(sqlite)?;
         let mut written = Vec::new();
         {
             let mut insert = transaction

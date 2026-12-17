@@ -15,6 +15,11 @@ pub(crate) const TABLES: &str = "SELECT name FROM sqlite_schema \
 pub(crate) const PARENTS: &str =
     "SELECT DISTINCT \"table\" FROM pragma_foreign_key_list(?1) ORDER BY 1";
 
+/// Foreign keys are checked when the transaction commits, not row by row, so
+/// the order of a table's rows that reference each other does not matter; it
+/// lasts for the one transaction.
+pub(crate) const DEFER_FOREIGN_KEYS: &str = "PRAGMA defer_foreign_keys = ON";
+
 /// A table's columns, where each sits in the primary key (0 when not), and
 /// each one's declared type.
 pub(crate) const COLUMNS: &str = "SELECT name, pk, type FROM pragma_table_info(?1) ORDER BY cid";
