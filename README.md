@@ -127,6 +127,8 @@ Before it reads a row, smugglr checks that both places hold the same tables with
 
 D1 refuses any query whose result is over 50 MB, and smugglr reads each table of a D1 database in one query. A table whose rows come to more than 50 MB of text stops the sync with D1's own message, `D1 query result exceeded the maximum response size limit of 50 MB`, exit 3, and nothing is written. Until smugglr reads D1 in pages, put such a table in the config's `ignore` list and move it another way.
 
+A sync deletes rows before it writes any, children before parents. One change needs the other order: a child moved to another parent and its old parent deleted, both since the last sync, with a foreign key that does not cascade. The place still holding the child under its old parent refuses the delete with `FOREIGN KEY constraint failed`, exit 4, and so does every run after it. Sync the child's table alone with `--table`, then sync again: the move goes first, then the delete.
+
 `smugglr sync <local> <place> --migratr [dir]` carries a migratr migration from a local database to a place: it runs the migration locally and stops for a check, then a second run carries it and syncs. `smugglr sync --help` describes it, and `docs/integer-keys.md` says what happens to a table keyed `INTEGER PRIMARY KEY` written in two places.
 
 ## Config
