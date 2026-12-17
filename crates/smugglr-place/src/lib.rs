@@ -120,9 +120,10 @@ pub trait Place {
         &[]
     }
 
-    /// The tables `table`'s foreign keys reference, itself left out: a write
-    /// into a place that enforces foreign keys puts these tables' rows first
-    /// (#652). None by default.
+    /// The tables `table`'s foreign keys reference, itself among them when
+    /// it references itself: a write into a place that enforces foreign keys
+    /// puts these tables' rows first (#652) and deletes theirs last (#707).
+    /// None by default.
     ///
     /// # Errors
     /// When the place cannot be read.

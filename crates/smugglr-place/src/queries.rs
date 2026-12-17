@@ -10,9 +10,15 @@ pub(crate) const ROW_HASH: &str = "smugglr_row_hash";
 pub(crate) const TABLES: &str = "SELECT name FROM sqlite_schema \
      WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name";
 
-/// The tables a table's foreign keys reference, itself left out.
+/// The tables a table's foreign keys reference, itself among them when it
+/// references itself.
 pub(crate) const PARENTS: &str =
-    "SELECT DISTINCT \"table\" FROM pragma_foreign_key_list(?1) WHERE \"table\" <> ?1 ORDER BY 1";
+    "SELECT DISTINCT \"table\" FROM pragma_foreign_key_list(?1) ORDER BY 1";
+
+/// Foreign keys are checked when the transaction commits, not row by row, so
+/// the order of rows that reference each other does not matter within one
+/// transaction, the only one it lasts for.
+pub(crate) const DEFER_FOREIGN_KEYS: &str = "PRAGMA defer_foreign_keys = ON";
 
 /// A table's columns, where each sits in the primary key (0 when not), and
 /// each one's declared type.

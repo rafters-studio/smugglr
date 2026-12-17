@@ -8,6 +8,8 @@
 //! row as it was read: the statement names each column's `quote()` text, so
 //! a row that moved on since is not written. smugglr runs no server.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value as Json, json};
 use smugglr_core::change::{Change, Op};
 use smugglr_core::hex::unhex;
@@ -24,6 +26,8 @@ use crate::{Error, Key, Place, Table};
 pub struct HttpSql {
     address: String,
     transport: Box<dyn Transport>,
+    /// The tables found to reference themselves ([`Place::parents`]).
+    self_referencing: BTreeSet<String>,
 }
 
 /// How HTTP-SQL requests reach a service: an HTTP POST to its URL, or an
@@ -132,6 +136,7 @@ impl HttpSql {
         Self {
             address: address.to_owned(),
             transport,
+            self_referencing: BTreeSet::new(),
         }
     }
 
@@ -292,7 +297,8 @@ impl Place for HttpSql {
     }
 
     fn parents(&mut self, table: &str) -> Result<Vec<String>, Error> {
-        self.query(queries::PARENTS, &[json!(table)])?
+        let parents = self
+            .query(queries::PARENTS, &[json!(table)])?
             .iter()
             .map(|row| {
                 row.first()
@@ -300,7 +306,11 @@ impl Place for HttpSql {
                     .map(str::to_owned)
                     .ok_or_else(|| self.failed(format_args!("the parents of {table}")))
             })
-            .collect()
+            .collect::<Result<Vec<String>, Error>>()?;
+        if parents.iter().any(|name| name.eq_ignore_ascii_case(table)) {
+            self.self_referencing.insert(table.to_owned());
+        }
+        Ok(parents)
     }
 
     fn tables(&mut self) -> Result<Vec<Table>, Error> {
@@ -423,23 +433,148 @@ impl Place for HttpSql {
                 keys.push(change.key.clone());
             }
         }
+        // Asked only where rows of one table may be deleted before those that
+        // reference them, since a service may refuse a PRAGMA.
+        let deferred = self.self_referencing.contains(&table.name)
+            && changes.iter().any(|change| change.op == Op::Down)
+            && !statements.is_empty();
+        if deferred {
+            let defer = (queries::DEFER_FOREIGN_KEYS.to_owned(), Vec::new());
+            statements.insert(0, defer);
+        }
         let results = self.batch(&statements, true)?;
         Ok(keys
             .into_iter()
-            .zip(results)
+            .zip(results.into_iter().skip(usize::from(deferred)))
             .filter(|(_, result)| result["rowsAffected"].as_u64().unwrap_or(0) > 0)
             .map(|(key, _)| key)
             .collect())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use smugglr_core::change::{Change, Op};
     use smugglr_core::row_hash::row_hash;
 
-    use super::statement;
-    use crate::{Error, Table};
+    use super::{Json, Transport, json, statement};
+    use crate::{Error, HttpSql, Place, Table};
+
+    /// An HTTP-SQL service over a `SQLite` database in memory that enforces
+    /// foreign keys, answering text parameters and text columns; `pragmas`
+    /// says whether it takes a PRAGMA statement.
+    #[derive(Debug)]
+    struct Service {
+        connection: rusqlite::Connection,
+        pragmas: bool,
+    }
+
+    impl Service {
+        fn run(&self, statement: &Json) -> Result<Json, String> {
+            let sql = statement["sql"].as_str().ok_or("no sql")?;
+            if sql.starts_with("PRAGMA") && !self.pragmas {
+                return Err("not authorized".to_owned());
+            }
+            let words = |err: rusqlite::Error| err.to_string();
+            let params = statement["params"].as_array().ok_or("no params")?;
+            let params = params.iter().map(|param| param.as_str());
+            let mut prepared = self.connection.prepare(sql).map_err(words)?;
+            let width = prepared.column_count();
+            let rows = prepared
+                .query_map(rusqlite::params_from_iter(params), |row| {
+                    (0..width)
+                        .map(|i| {
+                            Ok(match row.get::<_, rusqlite::types::Value>(i)? {
+                                rusqlite::types::Value::Integer(n) => json!(n),
+                                rusqlite::types::Value::Text(text) => json!(text),
+                                _ => Json::Null,
+                            })
+                        })
+                        .collect::<rusqlite::Result<Vec<Json>>>()
+                })
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                .map_err(words)?;
+            let wrote = if width == 0 {
+                self.connection.changes()
+            } else {
+                0
+            };
+            Ok(json!({"rows": rows, "rowsAffected": wrote}))
+        }
+    }
+
+    impl Transport for Service {
+        fn send(&self, request: &Json) -> Result<(bool, Json), String> {
+            let Some(batch) = request["batch"].as_array() else {
+                return Ok((true, self.run(request)?));
+            };
+            let words = |err: rusqlite::Error| err.to_string();
+            let transaction = self.connection.unchecked_transaction().map_err(words)?;
+            let results = batch
+                .iter()
+                .map(|statement| self.run(statement))
+                .collect::<Result<Vec<Json>, String>>()?;
+            transaction.commit().map_err(words)?;
+            Ok((true, json!({ "results": results })))
+        }
+    }
+
+    /// Deletes every row of `table` in key order from a service holding
+    /// `shape`, and returns how many rows it deleted and how many are left.
+    fn deleted(shape: &str, table: &str, pragmas: bool) -> Result<(usize, usize), Error> {
+        let sqlite = |source| Error::Sqlite {
+            address: "memory".to_owned(),
+            source,
+        };
+        let connection = rusqlite::Connection::open_in_memory().map_err(sqlite)?;
+        connection
+            .execute_batch(&format!("PRAGMA foreign_keys = ON; {shape}"))
+            .map_err(sqlite)?;
+        let mut place = HttpSql::through(
+            "memory",
+            Box::new(Service {
+                connection,
+                pragmas,
+            }),
+        );
+        let tables = place.tables()?;
+        let Some(table) = tables.into_iter().find(|found| found.name == table) else {
+            return Err(Error::Adapter("no table".to_owned()));
+        };
+        place.parents(&table.name)?;
+        let mut held = place.hashes(&table)?;
+        held.sort();
+        let changes: Vec<Change> = held
+            .into_iter()
+            .map(|(key, hash)| Change {
+                op: Op::Down,
+                table: table.name.clone(),
+                key,
+                from: Some(hash),
+                to: None,
+                values: Vec::new(),
+            })
+            .collect();
+        Ok((
+            place.write(&table, &changes)?.len(),
+            place.hashes(&table)?.len(),
+        ))
+    }
+
+    /// Rows of one table that reference each other are deleted together in
+    /// any order (#707), and a service that takes no PRAGMA is sent one only
+    /// for such a table.
+    #[test]
+    fn rows_that_reference_each_other_are_deleted_together() -> Result<(), Error> {
+        let thread = "CREATE TABLE comment (id TEXT PRIMARY KEY, \
+                 reply_to TEXT REFERENCES Comment(id)); \
+             INSERT INTO comment VALUES ('c1', NULL), ('c2', 'c1'), ('c3', 'c2');";
+        assert_eq!(deleted(thread, "comment", true)?, (3, 0));
+        let plain = "CREATE TABLE note (id TEXT PRIMARY KEY); \
+             INSERT INTO note VALUES ('n1'), ('n2');";
+        assert_eq!(deleted(plain, "note", false)?, (2, 0));
+        Ok(())
+    }
 
     fn notes() -> Table {
         Table {
