@@ -6,7 +6,7 @@
 mod engine_2jz_gte;
 mod shape;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -281,7 +281,7 @@ fn b48(source: &mut dyn Place, target: &mut dyn Place, options: &Options) -> Res
 }
 
 /// The tables planned whose database hands out their keys.
-fn self_keyed(plans: &[(Table, Hashes, Plan)]) -> std::collections::BTreeSet<String> {
+fn self_keyed(plans: &[(Table, Hashes, Plan)]) -> BTreeSet<String> {
     plans
         .iter()
         .filter(|(table, _, _)| table.self_keyed)
@@ -295,7 +295,7 @@ fn self_keyed(plans: &[(Table, Hashes, Plan)]) -> std::collections::BTreeSet<Str
 fn finished(
     (done, ignored, dryrun, weight): (
         BTreeMap<String, record::Table>,
-        std::collections::BTreeSet<String>,
+        BTreeSet<String>,
         bool,
         Option<Weight>,
     ),
@@ -338,7 +338,7 @@ struct Wrote {
     /// The rows not moved for a value over the value limit.
     refused: Vec<Refused>,
     /// The tables planned whose database hands out their keys.
-    keyed: std::collections::BTreeSet<String>,
+    keyed: BTreeSet<String>,
 }
 
 impl Wrote {
@@ -378,15 +378,16 @@ impl Wrote {
 /// The plans ordered so each table comes after every table its foreign keys
 /// reference in either place, so a place that enforces foreign keys takes a
 /// parent's rows before its children's (#652). Tables in a cycle keep their
-/// order among themselves. Beside them, the tables another planned table
-/// references.
+/// order among themselves, and a table that references them comes after.
+/// Beside them, each table that one planned references, itself included, with
+/// its step in that order; the tables of a cycle share a step.
 #[allow(clippy::type_complexity)]
 fn parents_first(
-    plans: Vec<(Table, Hashes, Plan)>,
+    mut plans: Vec<(Table, Hashes, Plan)>,
     source: &mut dyn Place,
     target: &mut dyn Place,
-) -> Result<(Vec<(Table, Hashes, Plan)>, HashSet<String>), Error> {
-    let names: std::collections::BTreeSet<String> = plans
+) -> Result<(Vec<(Table, Hashes, Plan)>, BTreeMap<String, usize>), Error> {
+    let names: BTreeSet<String> = plans
         .iter()
         .map(|(table, _, _)| table.name.clone())
         .collect();
@@ -399,40 +400,55 @@ fn parents_first(
         let theirs = theirs
             .iter()
             .filter_map(|parent| names.iter().find(|n| n.eq_ignore_ascii_case(parent)))
-            .filter(|parent| *parent != name)
             .cloned()
-            .collect::<Vec<String>>();
+            .collect::<BTreeSet<String>>();
         parents.insert(name.clone(), theirs);
     }
-    let mut placed: Vec<String> = Vec::new();
-    while placed.len() < names.len() {
+    // Every table each one references, through any number of others.
+    let mut above = parents.clone();
+    loop {
+        let further: BTreeMap<String, BTreeSet<String>> = above
+            .iter()
+            .map(|(name, theirs)| {
+                let more = theirs.iter().flat_map(|parent| above[parent].clone());
+                (name.clone(), theirs.iter().cloned().chain(more).collect())
+            })
+            .collect();
+        if further == above {
+            break;
+        }
+        above = further;
+    }
+    let mut steps: BTreeMap<String, usize> = BTreeMap::new();
+    for step in 0.. {
+        // Ready: each table above is placed, or references this one in turn.
         let ready: Vec<String> = names
             .iter()
-            .filter(|name| !placed.contains(name))
-            .filter(|name| parents[*name].iter().all(|parent| placed.contains(parent)))
+            .filter(|name| !steps.contains_key(*name))
+            .filter(|name| {
+                above[*name]
+                    .iter()
+                    .all(|other| steps.contains_key(other) || above[other].contains(*name))
+            })
             .cloned()
             .collect();
         if ready.is_empty() {
-            // A cycle: the rest keep their order.
-            let rest: Vec<String> = names
-                .iter()
-                .filter(|name| !placed.contains(name))
-                .cloned()
-                .collect();
-            placed.extend(rest);
-        } else {
-            placed.extend(ready);
+            break;
         }
+        steps.extend(ready.into_iter().map(|name| (name, step)));
     }
-    let mut plans = plans;
-    plans.sort_by_key(|(table, _, _)| placed.iter().position(|name| *name == table.name));
-    Ok((plans, parents.into_values().flatten().collect()))
+    plans.sort_by_key(|(table, _, _)| steps[&table.name]);
+    let referenced: BTreeSet<String> = parents.into_values().flatten().collect();
+    steps.retain(|name, _| referenced.contains(name));
+    Ok((plans, steps))
 }
 
 /// A table whose rows are written and whose deletes wait until every
 /// table's are.
 struct Waiting {
     table: Table,
+    /// Its step in the order rows are written in.
+    step: usize,
     /// Each key's last hash.
     last: Hashes,
     /// What memory holds for the table once it is finished.
@@ -449,13 +465,14 @@ struct Waiting {
 ///
 /// `plans` has parents before children, the order rows are written in. Rows
 /// are deleted in the reverse: the deletes of a table in `referenced` wait
-/// until every table is written, then go children before parents (#707). By
-/// then no row still references one that goes, so a place neither refuses
-/// the delete nor cascades it to a row that moved to another parent.
+/// until every table is written, then go children before parents, by the step
+/// `referenced` gives each (#707). By then each row this run moves to another
+/// parent has moved, so deleting its old one is not refused for it, nor
+/// cascaded to it.
 #[allow(clippy::too_many_arguments)]
 fn write_all(
     plans: Vec<(Table, Hashes, Plan)>,
-    referenced: &HashSet<String>,
+    referenced: &BTreeMap<String, usize>,
     source: &mut dyn Place,
     target: &mut dyn Place,
     memory: &mut Memory,
@@ -485,9 +502,10 @@ fn write_all(
             wrote.refused.extend(refused);
             continue;
         }
+        let step = referenced.get(&table.name).copied();
         let (deletes, writes): (Vec<Write>, Vec<Write>) = writes
             .into_iter()
-            .partition(|write| write.op == Op::Down && referenced.contains(&table.name));
+            .partition(|write| write.op == Op::Down && step.is_some());
         wrote.writing = Some(table.name.clone());
         let mismatched = carry_both(
             &table,
@@ -507,6 +525,7 @@ fn write_all(
         } else {
             wrote.waiting.insert(table.name.clone(), written);
             waiting.push(Waiting {
+                step: step.unwrap_or_default(),
                 table,
                 last,
                 next,
@@ -515,7 +534,9 @@ fn write_all(
             });
         }
     }
-    for mut table in waiting.into_iter().rev() {
+    // The last step first; a step's tables keep their order.
+    waiting.sort_by_key(|table| std::cmp::Reverse(table.step));
+    for mut table in waiting {
         let name = table.table.name.clone();
         wrote.writing = Some(name.clone());
         table.mismatched.extend(carry_both(
@@ -1378,7 +1399,35 @@ mod tests {
              CREATE TABLE b (id TEXT PRIMARY KEY, a TEXT NOT NULL REFERENCES a(id)); \
              INSERT INTO c VALUES ('c1'); INSERT INTO a VALUES ('a1', 'c1'); \
              INSERT INTO b VALUES ('b1', 'a1');";
-        let cases: [(&str, &str, &[&str], &str); 8] = [
+        let posts = format!(
+            "{cycle} CREATE TABLE post (id TEXT PRIMARY KEY, \
+                 author TEXT NOT NULL REFERENCES user(id)); \
+             CREATE TABLE comment (id TEXT PRIMARY KEY, \
+                 post TEXT NOT NULL REFERENCES post(id)); \
+             INSERT INTO post VALUES ('p1', 'u2'); INSERT INTO comment VALUES ('c1', 'p1');"
+        );
+        let tree = "CREATE TABLE cat (id TEXT PRIMARY KEY, \
+                 up TEXT REFERENCES Cat(id) ON DELETE CASCADE); \
+             INSERT INTO cat VALUES ('p1', NULL), ('p2', NULL), ('z1', 'p1'), ('z2', 'z1');";
+        let cases: [(&str, &str, &[&str], &str); 11] = [
+            (
+                "cycle-deleted",
+                cycle,
+                &["user", "team"],
+                "DELETE FROM team; DELETE FROM user WHERE id = 'u1';",
+            ),
+            (
+                "below-a-cycle",
+                &posts,
+                &["user", "team", "post", "comment"],
+                "DELETE FROM comment; DELETE FROM post; DELETE FROM user WHERE id = 'u2';",
+            ),
+            (
+                "only-itself",
+                tree,
+                &["cat"],
+                "UPDATE cat SET up = 'p2' WHERE id = 'z1'; DELETE FROM cat WHERE id = 'p1';",
+            ),
             ("family-deleted", &plain, ORGS, FAMILY),
             ("one-added-one-deleted", &plain, ORGS, &added),
             ("child-moved", &plain, ORGS, MOVED),
@@ -1414,11 +1463,12 @@ mod tests {
         Ok(())
     }
 
-    /// A parent deleted and made again under a new key with the same unique
-    /// value stops the run, since its delete waits for the writes; nothing
+    /// A parent deleted and its unique value given to another row, new or
+    /// not, stops the run, since its delete waits for the writes; nothing
     /// is lost in either place (#707, the README's Places).
     #[test]
-    fn a_parent_made_again_with_its_unique_value_stops() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_deleted_parents_unique_value_given_to_another_row_stops()
+    -> Result<(), Box<dyn std::error::Error>> {
         let childless = |key| {
             format!("DELETE FROM org WHERE id = 'o4'; INSERT INTO org VALUES ('{key}', 'four');")
         };
@@ -1430,6 +1480,11 @@ mod tests {
             ("again-later", childless("o5")),
             ("again-earlier", childless("o0")),
             ("again-family", family),
+            (
+                "taken-by-another",
+                "DELETE FROM org WHERE id = 'o4'; UPDATE org SET name = 'four' WHERE id = 'o2';"
+                    .to_owned(),
+            ),
         ] {
             for in_source in [true, false] {
                 let (run, [source, target]) = after(name, &orgs(""), ORGS, in_source, &change)?;

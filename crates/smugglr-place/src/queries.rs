@@ -10,9 +10,10 @@ pub(crate) const ROW_HASH: &str = "smugglr_row_hash";
 pub(crate) const TABLES: &str = "SELECT name FROM sqlite_schema \
      WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name";
 
-/// The tables a table's foreign keys reference, itself left out.
+/// The tables a table's foreign keys reference, itself among them when it
+/// references itself.
 pub(crate) const PARENTS: &str =
-    "SELECT DISTINCT \"table\" FROM pragma_foreign_key_list(?1) WHERE \"table\" <> ?1 ORDER BY 1";
+    "SELECT DISTINCT \"table\" FROM pragma_foreign_key_list(?1) ORDER BY 1";
 
 /// A table's columns, where each sits in the primary key (0 when not), and
 /// each one's declared type.
