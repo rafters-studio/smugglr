@@ -1071,11 +1071,15 @@ fn a_tab_syncs_in_foreign_key_order() -> Result<(), String> {
     web.synced_families("a member and its badge written at the endpoint")?;
     web.at_endpoint("DELETE FROM track WHERE album = 'al2'; DELETE FROM album WHERE id = 'al2';")?;
     web.synced_families("an album and its tracks deleted at the endpoint")?;
-    // A thread, each reply's key after its parent's, so deleting by key
-    // deletes a parent first.
-    let thread = "INSERT INTO reply VALUES ('r1', NULL), ('r2', 'r1'), ('r3', 'r2');";
-    let unthread = "DELETE FROM reply WHERE id = 'r3'; DELETE FROM reply WHERE id = 'r2'; \
-                    DELETE FROM reply WHERE id = 'r1';";
+    // A thread whose keys break both orders: 'a' answers 'm' and sorts
+    // before it, so writing by key writes a reply first; 'z' answers 'a'
+    // and sorts after it, so deleting by key deletes a parent first. Into
+    // the tab these need its checks deferred; the stand-in endpoint defers
+    // its own, so the tab's cases check only that nothing breaks on the way
+    // up.
+    let thread = "INSERT INTO reply VALUES ('m', NULL), ('a', 'm'), ('z', 'a');";
+    let unthread = "DELETE FROM reply WHERE id = 'z'; DELETE FROM reply WHERE id = 'a'; \
+                    DELETE FROM reply WHERE id = 'm';";
     web.app(0, thread)?;
     web.synced_families("a thread written in the tab")?;
     web.app(0, unthread)?;
