@@ -301,7 +301,7 @@ impl Record {
             Status::Preview
         } else if !any(|t| matches!(t, Table::Stopped { .. })) {
             Status::Done
-        } else if any(|t| matches!(t, Table::Moved(_) | Table::Stopped { moved: Some(_), .. })) {
+        } else if any(|t| matches!(t, Table::Moved(_))) {
             Status::StoppedInPart
         } else {
             Status::Stopped
@@ -375,15 +375,17 @@ impl Record {
     /// different.
     #[must_use]
     pub fn wrote(&self) -> bool {
-        self.tables.values().any(|table| match table {
-            Table::Moved(_) => true,
-            Table::Stopped {
-                not_read_back,
-                moved,
-                ..
-            } => !not_read_back.is_empty() || moved.is_some(),
-            Table::InStep | Table::WouldMove(_) => false,
-        })
+        // A dry run writes nothing, whatever it would move.
+        self.status != Status::Preview
+            && self.tables.values().any(|table| match table {
+                Table::Moved(_) => true,
+                Table::Stopped {
+                    not_read_back,
+                    moved,
+                    ..
+                } => !not_read_back.is_empty() || moved.is_some(),
+                Table::InStep | Table::WouldMove(_) => false,
+            })
     }
 
     /// The record as JSON.
@@ -607,17 +609,21 @@ pub fn held(
         .map(|name| printable(name))
         .collect::<Vec<_>>()
         .join(", ");
+    let mut why = format!(
+        "These rows were deleted in one place, and rows of {tables} may still reference \
+         them. This run does not sync {tables} in full, so smugglr holds these deletes: in \
+         the other place a delete could take those rows with it, by a cascade. The run is \
+         not done. Sync {tables} in the same run, settling any row that stops them, and \
+         these deletes follow."
+    );
+    if !not_read_back.is_empty() {
+        why = format!("{why} {NOT_READ_BACK}");
+    }
     Table::Stopped {
         rows: rows.into_iter().map(Key).collect(),
         not_read_back: not_read_back.into_iter().map(Key).collect(),
         moved,
-        why: format!(
-            "These rows were deleted in one place, and rows of {tables} may still reference \
-             them. This run does not sync {tables} in full, so smugglr holds these deletes: \
-             in the other place a delete could take those rows with it, by a cascade. The run \
-             is not done. Sync {tables} in the same run, settling any row that stops them, and \
-             these deletes follow."
-        ),
+        why,
     }
 }
 
@@ -751,7 +757,12 @@ impl fmt::Display for Record {
                         writeln!(f, "    not read back: {}", keys(not_read_back))?;
                     }
                     if let Some(moves) = moved {
-                        write_moves(f, "    moved: ", moves)?;
+                        let label = if self.status == Status::Preview {
+                            "    would move: "
+                        } else {
+                            "    moved: "
+                        };
+                        write_moves(f, label, moves)?;
                     }
                     writeln!(f, "    {why}")?;
                 }

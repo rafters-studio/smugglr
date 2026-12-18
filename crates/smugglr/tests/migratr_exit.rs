@@ -134,3 +134,31 @@ fn a_run_too_much_for_the_wire_exits_as_a_plain_sync_does() {
     assert!(std::fs::write(settings.join("config.toml"), "max_wire = 1\n").is_ok());
     assert_eq!(pair.run(MIGRATR), Some(TOO_MUCH));
 }
+
+/// A safe preview that holds a parent's deletes, beside a row it would move,
+/// writes nothing and exits as stopped (#711).
+#[test]
+fn a_preview_holding_a_parents_delete_exits_as_stopped() {
+    let pair = Pair::apart();
+    for db in ["local.db", "there/place.db"] {
+        pair.sql(
+            db,
+            "CREATE TABLE org (id TEXT PRIMARY KEY); \
+             CREATE TABLE member (id TEXT PRIMARY KEY, \
+                 org TEXT NOT NULL REFERENCES org(id) ON DELETE CASCADE, note TEXT); \
+             INSERT INTO org VALUES ('o1'), ('o2'); \
+             INSERT INTO member VALUES ('m1', 'o1', NULL), ('m2', 'o2', NULL);",
+        );
+    }
+    assert_eq!(pair.run(&[]), Some(0), "the first sync");
+    pair.sql(
+        "local.db",
+        "UPDATE member SET org = 'o2' WHERE id = 'm1'; DELETE FROM org WHERE id = 'o1'; \
+         INSERT INTO org VALUES ('o3'); UPDATE member SET note = 'here' WHERE id = 'm2';",
+    );
+    pair.sql(
+        "there/place.db",
+        "UPDATE member SET note = 'there' WHERE id = 'm2'",
+    );
+    assert_eq!(pair.run(MIGRATR), Some(STOPPED));
+}

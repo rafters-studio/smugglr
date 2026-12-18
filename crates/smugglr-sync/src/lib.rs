@@ -1910,6 +1910,12 @@ mod tests {
                 <[Ran; 3]>::try_from(ran).map_err(|_| "three runs")?;
             let (preview, stopped, settled) = (preview?, stopped?, settled?);
             assert_eq!(held_rows(&preview, "org")?, [["'o1'"]], "{in_source}");
+            // A preview writes nothing, though it would move a row (exit 3).
+            assert!(!preview.wrote(), "{in_source}");
+            assert!(
+                preview.to_string().contains("    would move: "),
+                "{preview}"
+            );
             assert_eq!(held_rows(&stopped, "org")?, [["'o1'"]], "{in_source}");
             let TableRecord::Stopped {
                 moved: Some(moves), ..
@@ -1918,8 +1924,8 @@ mod tests {
                 return Err(format!("{:?}", stopped.tables["org"]).into());
             };
             assert_eq!(moves.to_target + moves.to_source, 1, "{in_source}");
-            // Exit 4: it wrote, and is not done.
-            assert_eq!(stopped.status, Status::StoppedInPart, "{in_source}");
+            // Exit 4: it wrote, and is not done; no table moved whole.
+            assert_eq!(stopped.status, Status::Stopped, "{in_source}");
             assert!(stopped.wrote(), "{in_source}");
             assert_eq!(settled.status, Status::Done, "{in_source}");
             assert_eq!(source, target, "{in_source}");
