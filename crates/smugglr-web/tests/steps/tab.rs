@@ -998,3 +998,106 @@ fn app_imports_and_opens(web: &Web) -> Result<(), String> {
     web.module.set("@smugglr/web".to_owned());
     web.open(0).map(drop)
 }
+
+/// Two families whose names sort against their foreign keys, a badge before
+/// the member it names and an album before its tracks, and a thread whose
+/// replies name rows of their own table. The tab enforces foreign keys, as
+/// the stand-in endpoint does.
+const FAMILIES: &str = "PRAGMA foreign_keys = ON; \
+     CREATE TABLE IF NOT EXISTS member (id TEXT PRIMARY KEY); \
+     CREATE TABLE IF NOT EXISTS badge (id TEXT PRIMARY KEY, \
+         member TEXT NOT NULL REFERENCES member(id)); \
+     CREATE TABLE IF NOT EXISTS album (id TEXT PRIMARY KEY); \
+     CREATE TABLE IF NOT EXISTS track (id TEXT PRIMARY KEY, \
+         album TEXT NOT NULL REFERENCES album(id)); \
+     CREATE TABLE IF NOT EXISTS reply (id TEXT PRIMARY KEY, \
+         parent TEXT REFERENCES reply(id))";
+
+impl Web {
+    /// Syncs tab 0 once, and fails unless the run is done and the tab and
+    /// the endpoint hold the same rows of every family table.
+    fn synced_families(&self, what: &str) -> Result<(), String> {
+        let record = self
+            .call(0, "sync()")
+            .map_err(|err| format!("{what}: {err}"))?;
+        if record["status"] != json!("done") {
+            return Err(format!("{what}: {record}"));
+        }
+        for table in ["album", "badge", "member", "reply", "track"] {
+            let sql = format!("SELECT quote(id) FROM {table} ORDER BY id");
+            let here = self
+                .browser()?
+                .eval(0, &format!("tab.query({})", json!(sql)))?;
+            let connection =
+                Connection::open(&self.standin()?.db).map_err(|err| err.to_string())?;
+            let mut statement = connection.prepare(&sql).map_err(|err| err.to_string())?;
+            let there: Vec<Vec<String>> = statement
+                .query_map([], |row| Ok(vec![row.get::<_, String>(0)?]))
+                .and_then(Iterator::collect)
+                .map_err(|err| err.to_string())?;
+            if here != json!(there) {
+                return Err(format!(
+                    "{what}: the tab's {table} is {here}, the endpoint's {there:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A tab writes parents before children and deletes children before
+/// parents, by the foreign keys its own tables declare, whichever side the
+/// rows changed on (#712). The stand-in endpoint enforces foreign keys.
+#[test]
+fn a_tab_syncs_in_foreign_key_order() -> Result<(), String> {
+    let web = Web::default();
+    web.schema.set(FAMILIES.to_owned());
+    web.start(
+        "INSERT INTO album VALUES ('al1'), ('al2'); \
+         INSERT INTO track VALUES ('t1', 'al1'), ('t2', 'al1'), ('t3', 'al2');",
+    )?;
+    web.open(0)?;
+    web.app(
+        0,
+        "INSERT INTO member VALUES ('m1'); INSERT INTO badge VALUES ('b1', 'm1');",
+    )?;
+    web.synced_families("a member and its badge written in the tab")?;
+    web.app(
+        0,
+        "DELETE FROM track WHERE album = 'al1'; DELETE FROM album WHERE id = 'al1';",
+    )?;
+    web.synced_families("an album and its tracks deleted in the tab")?;
+    web.at_endpoint("INSERT INTO member VALUES ('m2'); INSERT INTO badge VALUES ('b2', 'm2');")?;
+    web.synced_families("a member and its badge written at the endpoint")?;
+    web.at_endpoint("DELETE FROM track WHERE album = 'al2'; DELETE FROM album WHERE id = 'al2';")?;
+    web.synced_families("an album and its tracks deleted at the endpoint")?;
+    // A thread whose keys break both orders: 'a' answers 'm' and sorts
+    // before it, so writing by key writes a reply first; 'z' answers 'a'
+    // and sorts after it, so deleting by key deletes a parent first. Into
+    // the tab these need its checks deferred; the stand-in endpoint defers
+    // its own, so the tab's cases check only that nothing breaks on the way
+    // up.
+    let thread = "INSERT INTO reply VALUES ('m', NULL), ('a', 'm'), ('z', 'a');";
+    let unthread = "DELETE FROM reply WHERE id = 'z'; DELETE FROM reply WHERE id = 'a'; \
+                    DELETE FROM reply WHERE id = 'm';";
+    web.app(0, thread)?;
+    web.synced_families("a thread written in the tab")?;
+    web.app(0, unthread)?;
+    web.synced_families("a thread deleted in the tab")?;
+    web.at_endpoint(thread)?;
+    web.synced_families("a thread written at the endpoint")?;
+    web.at_endpoint(unthread)?;
+    web.synced_families("a thread deleted at the endpoint")?;
+    // The order comes from the tab's own schema: the fetcher asks nothing
+    // new of the endpoint.
+    for logged in web.standin()?.log() {
+        let request: Json = serde_json::from_str(&logged.body).map_err(|err| err.to_string())?;
+        let op = request["op"].as_str().unwrap_or_default();
+        if !["tables", "hashes", "rows", "weights", "write"].contains(&op)
+            || logged.body.to_lowercase().contains("select ")
+        {
+            return Err(format!("the endpoint was sent {}", logged.body));
+        }
+    }
+    Ok(())
+}

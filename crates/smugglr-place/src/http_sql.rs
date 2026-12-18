@@ -433,11 +433,10 @@ impl Place for HttpSql {
                 keys.push(change.key.clone());
             }
         }
-        // Asked only where rows of one table may be deleted before those that
-        // reference them, since a service may refuse a PRAGMA.
-        let deferred = self.self_referencing.contains(&table.name)
-            && changes.iter().any(|change| change.op == Op::Down)
-            && !statements.is_empty();
+        // Asked only where rows of one table may be written or deleted before
+        // those they reference or that reference them, since a service may
+        // refuse a PRAGMA.
+        let deferred = self.self_referencing.contains(&table.name) && !statements.is_empty();
         if deferred {
             let defer = (queries::DEFER_FOREIGN_KEYS.to_owned(), Vec::new());
             statements.insert(0, defer);
@@ -573,6 +572,50 @@ mod tests {
         let plain = "CREATE TABLE note (id TEXT PRIMARY KEY); \
              INSERT INTO note VALUES ('n1'), ('n2');";
         assert_eq!(deleted(plain, "note", false)?, (2, 0));
+        Ok(())
+    }
+
+    /// Rows of one table that reference each other are written together in
+    /// any order: a reply whose key sorts before the comment it answers
+    /// (#712).
+    #[test]
+    fn rows_that_reference_each_other_are_written_together() -> Result<(), Error> {
+        let sqlite = |source| Error::Sqlite {
+            address: "memory".to_owned(),
+            source,
+        };
+        let connection = rusqlite::Connection::open_in_memory().map_err(sqlite)?;
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON; CREATE TABLE comment (id TEXT PRIMARY KEY, \
+                 reply_to TEXT REFERENCES comment(id));",
+            )
+            .map_err(sqlite)?;
+        let mut place = HttpSql::through(
+            "memory",
+            Box::new(Service {
+                connection,
+                pragmas: true,
+            }),
+        );
+        let tables = place.tables()?;
+        let Some(table) = tables.into_iter().find(|found| found.name == "comment") else {
+            return Err(Error::Adapter("no table".to_owned()));
+        };
+        place.parents(&table.name)?;
+        let changes: Vec<Change> = [["'a'", "'m'"], ["'m'", "NULL"], ["'z'", "'a'"]]
+            .iter()
+            .map(|row| Change {
+                op: Op::Up,
+                table: table.name.clone(),
+                key: vec![row[0].to_owned()],
+                from: None,
+                to: Some(row_hash(row)),
+                values: row.iter().map(|value| (*value).to_owned()).collect(),
+            })
+            .collect();
+        assert_eq!(place.write(&table, &changes)?.len(), 3);
+        assert_eq!(place.hashes(&table)?.len(), 3);
         Ok(())
     }
 
