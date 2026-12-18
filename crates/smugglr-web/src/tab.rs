@@ -19,7 +19,7 @@ use smugglr_core::plan::Hashes;
 use smugglr_core::record::{Record, Status};
 use smugglr_memory::{Memory, Store};
 use smugglr_multi::{Blob, Settings};
-use smugglr_place::{Error, HttpSql, Key, Place, Table, Transport};
+use smugglr_place::{Error, ForeignKey, HttpSql, Key, Place, Table, Transport};
 use smugglr_sync::Options;
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
@@ -73,6 +73,10 @@ impl Place for Watched {
 
     fn parents(&mut self, table: &str) -> Result<Vec<String>, Error> {
         self.place.parents(table)
+    }
+
+    fn foreign_keys(&mut self, table: &str) -> Result<Vec<ForeignKey>, Error> {
+        self.place.foreign_keys(table)
     }
 
     fn write(&mut self, table: &Table, changes: &[Change]) -> Result<Vec<Key>, Error> {
