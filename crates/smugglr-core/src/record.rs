@@ -371,8 +371,9 @@ impl Record {
         }
     }
 
-    /// Whether the run wrote any row: a table moved, or rows read back
-    /// different.
+    /// Whether the run wrote any row: a table moved, rows read back
+    /// different, or a stopped table moved rows while others wait. Never
+    /// for a dry run.
     #[must_use]
     pub fn wrote(&self) -> bool {
         // A dry run writes nothing, whatever it would move.
