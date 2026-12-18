@@ -160,6 +160,7 @@ impl Run {
             let stopped = record::Table::Stopped {
                 rows,
                 not_read_back: Vec::new(),
+                moved: None,
                 why,
             };
             done.entry(name)
