@@ -92,6 +92,18 @@ pub struct Table {
     pub self_keyed: bool,
 }
 
+/// One foreign key of a table, as the place declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    /// The table it references.
+    pub parent: String,
+    /// Its columns in the referencing table, in the key's order.
+    pub columns: Vec<String>,
+    /// The referenced table's column each matches, in the same order;
+    /// `None` where it references the table's primary key.
+    pub to: Vec<Option<String>>,
+}
+
 impl Table {
     /// The key of `row`, a row of this table in column order.
     #[must_use]
@@ -128,6 +140,17 @@ pub trait Place {
     /// # Errors
     /// When the place cannot be read.
     fn parents(&mut self, table: &str) -> Result<Vec<String>, Error> {
+        let _ = table;
+        Ok(Vec::new())
+    }
+
+    /// The foreign keys of `table` the place enforces: a row written into it
+    /// that references a row it does not hold is refused (#715). None when
+    /// the place does not enforce foreign keys, and by default.
+    ///
+    /// # Errors
+    /// When the place cannot be read.
+    fn foreign_keys(&mut self, table: &str) -> Result<Vec<ForeignKey>, Error> {
         let _ = table;
         Ok(Vec::new())
     }

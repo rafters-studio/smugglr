@@ -18,7 +18,7 @@ use smugglr_core::row_hash::row_hash;
 
 use crate::queries;
 use crate::value::param;
-use crate::{Error, Key, Place, Table};
+use crate::{Error, ForeignKey, Key, Place, Table};
 
 /// A service that speaks HTTP-SQL: at an `http://` or `https://` address,
 /// or reached through an adapter ([`Transport`]).
@@ -28,6 +28,8 @@ pub struct HttpSql {
     transport: Box<dyn Transport>,
     /// The tables found to reference themselves ([`Place::parents`]).
     self_referencing: BTreeSet<String>,
+    /// Whether the service enforces foreign keys, once asked.
+    enforced: Option<bool>,
 }
 
 /// How HTTP-SQL requests reach a service: an HTTP POST to its URL, or an
@@ -137,6 +139,7 @@ impl HttpSql {
             address: address.to_owned(),
             transport,
             self_referencing: BTreeSet::new(),
+            enforced: None,
         }
     }
 
@@ -311,6 +314,32 @@ impl Place for HttpSql {
             self.self_referencing.insert(table.to_owned());
         }
         Ok(parents)
+    }
+
+    fn foreign_keys(&mut self, table: &str) -> Result<Vec<ForeignKey>, Error> {
+        if self.enforced.is_none() {
+            // A service that will not say enforces them, as D1 does.
+            let enforced = self.query(queries::ENFORCED, &[]).map_or(true, |rows| {
+                rows.first()
+                    .and_then(|row| row.first())
+                    .and_then(Json::as_i64)
+                    != Some(0)
+            });
+            self.enforced = Some(enforced);
+        }
+        if self.enforced == Some(false) {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .query(queries::FOREIGN_KEYS, &[json!(table)])?
+            .iter()
+            .map(|row| {
+                let text = |i: usize| row.get(i).and_then(Json::as_str).map(str::to_owned);
+                Some((row.first()?.as_i64()?, text(1)?, text(2)?, text(3)))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| self.failed(format_args!("the foreign keys of {table}")))?;
+        Ok(queries::foreign_keys(rows))
     }
 
     fn tables(&mut self) -> Result<Vec<Table>, Error> {
@@ -616,6 +645,54 @@ mod tests {
             .collect();
         assert_eq!(place.write(&table, &changes)?.len(), 3);
         assert_eq!(place.hashes(&table)?.len(), 3);
+        Ok(())
+    }
+
+    /// A place names the foreign keys it enforces, a composite one's columns
+    /// in its order and one to a primary key with no referenced column, and
+    /// none when it does not enforce them (#715).
+    #[test]
+    fn foreign_keys_are_named_where_they_are_enforced() -> Result<(), Error> {
+        let shape = "CREATE TABLE p (a TEXT, b TEXT, PRIMARY KEY (a, b)); \
+             CREATE TABLE c (id TEXT PRIMARY KEY, x TEXT, y TEXT, z TEXT REFERENCES p, \
+                 FOREIGN KEY (y, x) REFERENCES p (b, a));";
+        for enforced in [true, false] {
+            let sqlite = |source| Error::Sqlite {
+                address: "memory".to_owned(),
+                source,
+            };
+            let connection = rusqlite::Connection::open_in_memory().map_err(sqlite)?;
+            connection
+                .execute_batch(&format!(
+                    "PRAGMA foreign_keys = {}; {shape}",
+                    if enforced { "ON" } else { "OFF" }
+                ))
+                .map_err(sqlite)?;
+            let mut place = HttpSql::through(
+                "memory",
+                Box::new(Service {
+                    connection,
+                    pragmas: true,
+                }),
+            );
+            let keys = place.foreign_keys("c")?;
+            if !enforced {
+                assert!(keys.is_empty(), "{keys:?}");
+                continue;
+            }
+            let found: Vec<(Vec<String>, Vec<Option<String>>)> = keys
+                .into_iter()
+                .map(|key| {
+                    assert_eq!(key.parent, "p");
+                    (key.columns, key.to)
+                })
+                .collect();
+            assert!(found.contains(&(
+                vec!["y".to_owned(), "x".to_owned()],
+                vec![Some("b".to_owned()), Some("a".to_owned())]
+            )));
+            assert!(found.contains(&(vec!["z".to_owned()], vec![None])));
+        }
         Ok(())
     }
 

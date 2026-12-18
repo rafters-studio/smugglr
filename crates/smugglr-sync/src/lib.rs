@@ -22,7 +22,7 @@ use smugglr_core::row_hash::row_hash;
 use smugglr_core::steering::{Steering, needs_steering};
 use smugglr_core::weight::{DEFAULT_MAX_VALUE, DEFAULT_MAX_WIRE, Weight, too_much};
 use smugglr_memory::{Files, Memory, Store};
-use smugglr_place::{Place, Table};
+use smugglr_place::{ForeignKey, Place, Table};
 
 /// How the places connect, as `--sync-type` names it.
 ///
@@ -174,14 +174,7 @@ fn b48(source: &mut dyn Place, target: &mut dyn Place, options: &Options) -> Res
     // Before memory is touched or a row read.
     steering_named(&tables, &theirs, options)?;
     // Memory is only read here; a shape stop says whether the pair is new.
-    let store: Arc<dyn Store> = match (&options.memory, &options.config_dir) {
-        (Some(store), _) => Arc::clone(store),
-        (None, Some(dir)) => Arc::new(Files::new(dir)),
-        (None, None) => Arc::new(Files::new(
-            smugglr_memory::config_dir().ok_or(Error::NoConfigDir)?,
-        )),
-    };
-    let mut memory = Memory::open_in(store, source.address(), target.address())?;
+    let mut memory = Memory::open_in(store(options)?, source.address(), target.address())?;
     // The whole places' shapes, not only the tables named: any mismatch
     // stops the whole run (FR-SMUGGLR-070).
     if let Some(mismatch) = shape::check(source.address(), target.address(), &every, &theirs_every)?
@@ -234,8 +227,11 @@ fn b48(source: &mut dyn Place, target: &mut dyn Place, options: &Options) -> Res
     }
     let all: Vec<String> = common.iter().map(|table| table.name.clone()).collect();
     let order = parents_first(plans, &all, &mut *source, &mut *target)?;
-    let mut wrote = Wrote::new(options.max_value.unwrap_or(DEFAULT_MAX_VALUE));
-    wrote.keyed = self_keyed(&order.plans);
+    let mut wrote = Wrote {
+        keyed: self_keyed(&order.plans),
+        checks: checks(&order, &common, options, (&mut *source, &mut *target))?,
+        ..Wrote::new(options.max_value.unwrap_or(DEFAULT_MAX_VALUE))
+    };
     let unmatched = match write_all(
         order,
         &mut *source,
@@ -278,6 +274,18 @@ fn b48(source: &mut dyn Place, target: &mut dyn Place, options: &Options) -> Res
         }
     }
     Ok(record)
+}
+
+/// The store memory is kept in: the one `options` give, or files in their
+/// config directory, or else in smugglr's.
+fn store(options: &Options) -> Result<Arc<dyn Store>, Error> {
+    Ok(match (&options.memory, &options.config_dir) {
+        (Some(store), _) => Arc::clone(store),
+        (None, Some(dir)) => Arc::new(Files::new(dir)),
+        (None, None) => Arc::new(Files::new(
+            smugglr_memory::config_dir().ok_or(Error::NoConfigDir)?,
+        )),
+    })
 }
 
 /// The tables planned whose database hands out their keys.
@@ -339,6 +347,258 @@ struct Wrote {
     refused: Vec<Refused>,
     /// The tables planned whose database hands out their keys.
     keyed: BTreeSet<String>,
+    /// The tables not written in full so far: left out, stopped, or holding
+    /// a write not made (#711, #717).
+    short: BTreeSet<String>,
+    /// The rows stopped for referencing a row the place they go to does not
+    /// hold, by table, each with the table it references (#715).
+    orphans: BTreeMap<String, BTreeMap<Vec<String>, String>>,
+    /// What a row is checked against before it is written.
+    checks: Checks,
+}
+
+/// What a row is checked against before it is written into a place that
+/// enforces foreign keys (#715).
+#[derive(Debug, Default)]
+struct Checks {
+    /// The foreign keys each place enforces, by table: the target's, then
+    /// the source's.
+    keys: BTreeMap<String, [Vec<ForeignKey>; 2]>,
+    /// The keys this run writes into each place, by table, each value as
+    /// [`loose`] gives it: the target's, then the source's.
+    incoming: BTreeMap<String, [HashSet<Vec<String>>; 2]>,
+    /// Every table both places hold, by name.
+    tables: BTreeMap<String, Table>,
+    /// Each planned table's place in the order the run writes them.
+    position: BTreeMap<String, usize>,
+    /// Whether the run is a dry run, which writes nothing.
+    dryrun: bool,
+}
+
+/// A side's place among a pair: the target first.
+const fn index(side: Side) -> usize {
+    match side {
+        Side::Target => 0,
+        Side::Source => 1,
+    }
+}
+
+/// A value's `quote()` text, a quoted number as the number, so a reference
+/// held as text matches a key held as a number, as SQLite's affinity
+/// matches them.
+fn loose(text: &str) -> String {
+    text.strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .filter(|inner| inner.parse::<f64>().is_ok())
+        .map_or_else(|| text.to_owned(), str::to_owned)
+}
+
+/// What each planned table's rows are checked against before they are
+/// written (#715): the foreign keys each place enforces, for each table that
+/// references another, and the keys this run writes into each place.
+fn checks(
+    order: &Order,
+    common: &[Table],
+    options: &Options,
+    (source, target): (&mut dyn Place, &mut dyn Place),
+) -> Result<Checks, Error> {
+    let mut checks = Checks {
+        tables: common
+            .iter()
+            .map(|table| (table.name.clone(), table.clone()))
+            .collect(),
+        position: order
+            .plans
+            .iter()
+            .enumerate()
+            .map(|(i, (table, _, _))| (table.name.clone(), i))
+            .collect(),
+        dryrun: options.dryrun,
+        ..Checks::default()
+    };
+    for (table, _, plan) in &order.plans {
+        let Plan::Move { writes, .. } = plan else {
+            continue;
+        };
+        let mut sides: [HashSet<Vec<String>>; 2] = Default::default();
+        for write in writes.iter().filter(|write| write.op != Op::Down) {
+            sides[index(write.side)].insert(write.key.iter().map(|value| loose(value)).collect());
+        }
+        let refers = order
+            .references
+            .get(&table.name)
+            .is_some_and(|parents| !parents.is_empty());
+        if refers && writes.iter().any(|write| write.op != Op::Down) {
+            checks.keys.insert(
+                table.name.clone(),
+                [
+                    target.foreign_keys(&table.name)?,
+                    source.foreign_keys(&table.name)?,
+                ],
+            );
+        }
+        checks.incoming.insert(table.name.clone(), sides);
+    }
+    Ok(checks)
+}
+
+/// Takes out of `changes`, going into `to` on `side`, the rows that
+/// reference a row `to` will not hold, and returns them (#715). A row the
+/// run plans to write there and does not, refused for its value or stopped
+/// itself, counts as not there: so a row stopped stops the rows beneath it.
+fn stop_orphans(
+    table: &Table,
+    to: &mut dyn Place,
+    side: Side,
+    changes: &mut Vec<Change>,
+    refused: &[Refused],
+    checks: &mut Checks,
+) -> Result<BTreeMap<Vec<String>, String>, Error> {
+    not_there(
+        checks,
+        &table.name,
+        side,
+        refused.iter().map(|row| &row.key.0),
+    );
+    let mut stopped = BTreeMap::new();
+    loop {
+        let found = orphans(table, to, side, changes, checks)?;
+        if found.is_empty() {
+            return Ok(stopped);
+        }
+        changes.retain(|change| !found.contains_key(&change.key));
+        not_there(checks, &table.name, side, found.keys());
+        stopped.extend(found);
+    }
+}
+
+/// Takes `keys` of `table` out of the rows the run writes on `side`.
+fn not_there<'a>(
+    checks: &mut Checks,
+    table: &str,
+    side: Side,
+    keys: impl Iterator<Item = &'a Vec<String>>,
+) {
+    if let Some(sides) = checks.incoming.get_mut(table) {
+        for key in keys {
+            sides[index(side)].remove(&key.iter().map(|value| loose(value)).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// The positions in `table`'s columns of `key`'s columns, in the order of
+/// `parent`'s primary key; `None` when `key` references other columns.
+fn referencing(table: &Table, parent: &Table, key: &ForeignKey) -> Option<Vec<usize>> {
+    if parent.key.len() != key.columns.len() {
+        return None;
+    }
+    let implied = key.to.iter().all(Option::is_none);
+    parent
+        .key
+        .iter()
+        .enumerate()
+        .map(|(i, column)| {
+            let at = if implied {
+                i
+            } else {
+                key.to.iter().position(|to| {
+                    to.as_deref()
+                        .is_some_and(|to| to.eq_ignore_ascii_case(column))
+                })?
+            };
+            let name = key.columns.get(at)?;
+            table
+                .columns
+                .iter()
+                .position(|other| other.eq_ignore_ascii_case(name))
+        })
+        .collect()
+}
+
+/// The rows of `changes`, going into `to` on `side`, that reference a row
+/// `to` does not hold and this run does not write there, each with the table
+/// it references (#715). A reference with a NULL column references nothing;
+/// one to columns other than the referenced table's key is left to the
+/// place.
+fn orphans(
+    table: &Table,
+    to: &mut dyn Place,
+    side: Side,
+    changes: &[Change],
+    checks: &Checks,
+) -> Result<BTreeMap<Vec<String>, String>, Error> {
+    let mut found = BTreeMap::new();
+    let Some(keys) = checks.keys.get(&table.name) else {
+        return Ok(found);
+    };
+    for key in &keys[index(side)] {
+        let Some(parent) = checks
+            .tables
+            .values()
+            .find(|other| other.name.eq_ignore_ascii_case(&key.parent))
+        else {
+            continue;
+        };
+        let Some(columns) = referencing(table, parent, key) else {
+            continue;
+        };
+        // The rows of the referenced table this run writes there, counted as
+        // there before they are: its own rows, written with these, and in a
+        // dry run, which writes nothing, those of a table written before it.
+        // A run asks the place for the rest, which by now holds what the run
+        // wrote of tables before this one.
+        let written_before =
+            checks.dryrun && checks.position.get(&parent.name) < checks.position.get(&table.name);
+        let incoming = (parent.name == table.name || written_before)
+            .then(|| checks.incoming.get(&parent.name))
+            .flatten()
+            .map(|sides| &sides[index(side)]);
+        // Each row referenced, and the rows that reference it.
+        let mut wanted: BTreeMap<Vec<String>, Vec<Vec<String>>> = BTreeMap::new();
+        for change in changes.iter().filter(|change| change.op != Op::Down) {
+            let Some(values) = columns
+                .iter()
+                .map(|&i| change.values.get(i).cloned())
+                .collect::<Option<Vec<String>>>()
+            else {
+                continue;
+            };
+            let loosened: Vec<String> = values.iter().map(|value| loose(value)).collect();
+            if values.iter().any(|value| value == "NULL")
+                || incoming.is_some_and(|keys| keys.contains(&loosened))
+            {
+                continue;
+            }
+            wanted.entry(values).or_default().push(change.key.clone());
+        }
+        if wanted.is_empty() {
+            continue;
+        }
+        let asked: Vec<Vec<String>> = wanted.keys().cloned().collect();
+        let held: HashSet<Vec<String>> = to
+            .rows(parent, &asked)?
+            .iter()
+            .filter_map(|row| key_of(parent, row))
+            .map(|key| key.iter().map(|value| loose(value)).collect())
+            .collect();
+        for (reference, children) in wanted {
+            let loosened: Vec<String> = reference.iter().map(|value| loose(value)).collect();
+            // A reference whose text matches no row read is asked alone: the
+            // place matches it by its column's affinity and collation, as its
+            // foreign key does.
+            if held.contains(&loosened)
+                || !to
+                    .rows(parent, std::slice::from_ref(&reference))?
+                    .is_empty()
+            {
+                continue;
+            }
+            for child in children {
+                found.entry(child).or_insert_with(|| parent.name.clone());
+            }
+        }
+    }
+    Ok(found)
 }
 
 impl Wrote {
@@ -390,6 +650,8 @@ struct Order {
     /// The tables of the places the run does not plan: left out by
     /// `--table`, or stopped before any row is read.
     unplanned: BTreeSet<String>,
+    /// The tables each planned table references, planned or not.
+    references: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The plans ordered so each table comes after every table its foreign keys
@@ -491,11 +753,16 @@ fn parents_first(
         .collect();
     steps.retain(|name, _| below.contains_key(name));
     let unplanned = names.difference(&planned).cloned().collect();
+    let references = planned
+        .iter()
+        .map(|name| (name.clone(), every[name].clone()))
+        .collect();
     Ok(Order {
         plans,
         steps,
         below,
         unplanned,
+        references,
     })
 }
 
@@ -512,6 +779,8 @@ struct Waiting {
     deletes: Vec<Write>,
     /// The keys of the rows written that read back different.
     mismatched: Vec<Vec<String>>,
+    /// The rows stopped for their references (#715).
+    orphans: BTreeMap<Vec<String>, String>,
 }
 
 impl Waiting {
@@ -541,12 +810,17 @@ impl Waiting {
         let mut written = wrote.waiting.remove(&name).unwrap_or_default();
         written.extend(wrote.take_written());
         let mismatched = !self.mismatched.is_empty();
+        let stops = Stops {
+            orphans: self.orphans,
+            mismatched: self.mismatched,
+            ..Stops::default()
+        };
         finish(
             &self.table,
             &self.last,
             self.next,
             written,
-            self.mismatched,
+            &stops,
             memory,
             done,
         );
@@ -557,30 +831,28 @@ impl Waiting {
     /// `written`. Each row not deleted, or read back different, keeps its
     /// last hash. Whether any of its rows read back different.
     fn hold(
-        mut self,
-        tables: &[String],
+        self,
+        tables: Vec<String>,
         written: Vec<Write>,
         memory: &mut Memory,
         done: &mut BTreeMap<String, record::Table>,
     ) -> bool {
-        for key in self
-            .deletes
-            .iter()
-            .map(|write| &write.key)
-            .chain(&self.mismatched)
-        {
-            match self.last.get(key) {
-                Some(&hash) => self.next.insert(key.clone(), hash),
-                None => self.next.remove(key),
-            };
-        }
         let mismatched = !self.mismatched.is_empty();
-        let name = self.table.name;
-        done.insert(
-            name.clone(),
-            held(self.deletes, self.mismatched, tables, written, false),
+        let stops = Stops {
+            held: self.deletes,
+            waits_for: tables,
+            orphans: self.orphans,
+            mismatched: self.mismatched,
+        };
+        finish(
+            &self.table,
+            &self.last,
+            self.next,
+            written,
+            &stops,
+            memory,
+            done,
         );
-        memory.set_table(&name, self.next);
         mismatched
     }
 }
@@ -598,9 +870,11 @@ impl Waiting {
 /// nor cascaded to it.
 ///
 /// A table that references it and is not written in full has rows that may
-/// not have moved: unplanned, stopped, or holding a row refused or read back
-/// different. Its parent's deletes are held, made in neither place, and the
-/// rows keep their last hash, so the next run decides them again (#711).
+/// not have moved: unplanned, stopped, holding a write not made (#717), a
+/// row stopped for its reference (#715), or a row read back different. A
+/// row refused for its value counts only when the place it goes to holds it
+/// already (#716). Its parent's deletes are held, made in neither place, and
+/// the rows keep their last hash, so the next run decides them again (#711).
 #[allow(clippy::too_many_arguments)]
 fn write_all(
     order: Order,
@@ -616,12 +890,12 @@ fn write_all(
         steps,
         below,
         unplanned,
+        ..
     } = order;
-    // The tables not written in full so far.
-    let mut short = unplanned;
+    wrote.short.extend(unplanned);
     let mut unmatched = false;
     let mut waiting = Vec::new();
-    let mut would_wait = Vec::new();
+    let mut would = Vec::new();
     for (table, last, planned) in plans {
         let part = if table.self_keyed {
             record::self_keyed_table(&planned, dryrun)
@@ -634,17 +908,15 @@ fn write_all(
             memory: mut next,
         } = planned
         else {
-            short.insert(table.name.clone());
+            wrote.short.insert(table.name.clone());
             continue;
         };
         let step = steps.get(&table.name).copied();
         if dryrun {
-            // A dry run writes nothing and names what it would refuse.
-            let refused = refused(&table, &mut *source, &mut *target, &writes, wrote.max_value)?;
-            wrote.refused.extend(refused);
-            if step.is_some() && writes.iter().any(|write| write.op == Op::Down) {
-                would_wait.push((table.name, writes));
-            }
+            // A dry run writes nothing, and names what it would refuse and
+            // stop.
+            would_carry(&table, &mut *source, &mut *target, &writes, wrote)?;
+            would.push((table.name, writes, step.is_some()));
             continue;
         }
         let (deletes, writes): (Vec<Write>, Vec<Write>) = writes
@@ -663,12 +935,18 @@ fn write_all(
         )?;
         wrote.writing = None;
         let written = wrote.take_written();
+        let orphans = wrote.orphans.remove(&table.name).unwrap_or_default();
         if !mismatched.is_empty() {
-            short.insert(table.name.clone());
+            wrote.short.insert(table.name.clone());
         }
         if deletes.is_empty() {
             unmatched |= !mismatched.is_empty();
-            finish(&table, &last, next, written, mismatched, memory, done);
+            let stops = Stops {
+                orphans,
+                mismatched,
+                ..Stops::default()
+            };
+            finish(&table, &last, next, written, &stops, memory, done);
         } else {
             wrote.waiting.insert(table.name.clone(), written);
             waiting.push(Waiting {
@@ -678,37 +956,64 @@ fn write_all(
                 next,
                 deletes,
                 mismatched,
+                orphans,
             });
         }
     }
-    // A row refused for its value did not move.
-    short.extend(wrote.refused.iter().map(|row| row.table.clone()));
-    // A dry run names the deletes it would hold for what it can know.
-    for (name, writes) in would_wait {
-        let tables = waits_for(&below, &name, &short);
-        if !tables.is_empty() {
-            let (deletes, writes): (Vec<Write>, Vec<Write>) =
-                writes.into_iter().partition(|write| write.op == Op::Down);
-            done.insert(name, held(deletes, Vec::new(), &tables, writes, true));
-        }
-    }
+    would_stop(would, &below, wrote, done);
     // The last step first; a step's tables keep their order.
     waiting.sort_by_key(|table| std::cmp::Reverse(table.step));
     for table in waiting {
         let name = table.table.name.clone();
-        let tables = waits_for(&below, &name, &short);
+        let tables = waits_for(&below, &name, &wrote.short);
         let mismatched = if tables.is_empty() {
             table.delete(&mut *source, &mut *target, memory, wrote, done)?
         } else {
             let written = wrote.waiting.remove(&name).unwrap_or_default();
-            table.hold(&tables, written, memory, done)
+            table.hold(tables, written, memory, done)
         };
         unmatched |= mismatched;
         if mismatched {
-            short.insert(name);
+            wrote.short.insert(name);
         }
     }
     Ok(unmatched)
+}
+
+/// Records in `done` each table of a dry run's `would` it would hold or
+/// stop, for what a dry run can know: each with its writes, and whether
+/// another table references it.
+fn would_stop(
+    would: Vec<(String, Vec<Write>, bool)>,
+    below: &BTreeMap<String, BTreeSet<String>>,
+    wrote: &mut Wrote,
+    done: &mut BTreeMap<String, record::Table>,
+) {
+    for (name, writes, referenced) in would {
+        let tables = if referenced {
+            waits_for(below, &name, &wrote.short)
+        } else {
+            Vec::new()
+        };
+        let orphans = wrote.orphans.remove(&name).unwrap_or_default();
+        if tables.is_empty() && orphans.is_empty() {
+            continue;
+        }
+        let (held, rest): (Vec<Write>, Vec<Write>) = writes
+            .into_iter()
+            .partition(|write| write.op == Op::Down && !tables.is_empty());
+        let rest = rest
+            .into_iter()
+            .filter(|write| !orphans.contains_key(&write.key))
+            .collect();
+        let stops = Stops {
+            held,
+            waits_for: tables,
+            orphans,
+            mismatched: Vec::new(),
+        };
+        done.insert(name, part(rest, &stops, true));
+    }
 }
 
 /// The tables `below` names as referencing `table` that are `short`: not
@@ -727,58 +1032,91 @@ fn waits_for(
         .collect()
 }
 
-/// The record of a table whose `deletes` wait for `tables`, with the keys of
-/// its rows that read back different and the rows it wrote beside, or would
-/// write in a dry run.
-fn held(
-    deletes: Vec<Write>,
+/// What keeps a table from being done.
+#[derive(Debug, Default)]
+struct Stops {
+    /// Its deletes held (#711).
+    held: Vec<Write>,
+    /// The tables they wait for.
+    waits_for: Vec<String>,
+    /// Its rows stopped for their references, each with the table it
+    /// references (#715).
+    orphans: BTreeMap<Vec<String>, String>,
+    /// Its rows written that read back different.
     mismatched: Vec<Vec<String>>,
-    tables: &[String],
-    written: Vec<Write>,
-    dryrun: bool,
-) -> record::Table {
-    let rows: BTreeSet<Vec<String>> = deletes.into_iter().map(|write| write.key).collect();
+}
+
+/// The record of a table that wrote `written`, or would in a dry run, and
+/// that `stops` keep from being done.
+fn part(written: Vec<Write>, stops: &Stops, dryrun: bool) -> record::Table {
     let plan = Plan::Move {
         writes: written,
         memory: Hashes::new(),
     };
-    let moved = match record::table(&plan, dryrun) {
+    let counted = record::table(&plan, dryrun);
+    if stops.held.is_empty() && stops.orphans.is_empty() {
+        return if stops.mismatched.is_empty() {
+            counted
+        } else {
+            record::not_read_back(stops.mismatched.clone())
+        };
+    }
+    let moved = match counted {
         record::Table::Moved(counts) | record::Table::WouldMove(counts) => Some(counts),
         record::Table::InStep | record::Table::Stopped { .. } => None,
     };
-    record::held(rows.into_iter().collect(), mismatched, tables, moved)
+    let mut why = Vec::new();
+    if !stops.held.is_empty() {
+        why.push(record::held_why(&stops.waits_for));
+    }
+    if !stops.orphans.is_empty() {
+        let tables: BTreeSet<String> = stops.orphans.values().cloned().collect();
+        why.push(record::orphaned_why(
+            &tables.into_iter().collect::<Vec<_>>(),
+        ));
+    }
+    if !stops.mismatched.is_empty() {
+        why.push(record::NOT_READ_BACK.to_owned());
+    }
+    let rows: BTreeSet<Vec<String>> = stops
+        .held
+        .iter()
+        .map(|write| write.key.clone())
+        .chain(stops.orphans.keys().cloned())
+        .collect();
+    record::stopped(
+        rows.into_iter().collect(),
+        stops.mismatched.clone(),
+        moved,
+        why.join(" "),
+    )
 }
 
-/// Records in `done` a table whose moves are all made: the rows `written`,
-/// or those that read back different. Its memory is set to `next`, where a
-/// row that read back different keeps its hash in `last`.
+/// Records in `done` a table whose moves are made, the rows `written`, as
+/// `stops` leave it. Its memory is set to `next`, where a row held or read
+/// back different keeps its hash in `last`; a row stopped for its reference
+/// kept it when it was not written.
 fn finish(
     table: &Table,
     last: &Hashes,
     mut next: Hashes,
     written: Vec<Write>,
-    mismatched: Vec<Vec<String>>,
+    stops: &Stops,
     memory: &mut Memory,
     done: &mut BTreeMap<String, record::Table>,
 ) {
-    let part = if mismatched.is_empty() {
-        // The record counts only the rows written, and reads no memory.
-        let moved = Plan::Move {
-            writes: written,
-            memory: Hashes::new(),
+    for key in stops
+        .held
+        .iter()
+        .map(|write| &write.key)
+        .chain(&stops.mismatched)
+    {
+        match last.get(key) {
+            Some(&hash) => next.insert(key.clone(), hash),
+            None => next.remove(key),
         };
-        record::table(&moved, false)
-    } else {
-        // Not done: a row that read back different keeps its last hash.
-        for key in &mismatched {
-            match last.get(key) {
-                Some(&hash) => next.insert(key.clone(), hash),
-                None => next.remove(key),
-            };
-        }
-        record::not_read_back(mismatched)
-    };
-    done.insert(table.name.clone(), part);
+    }
+    done.insert(table.name.clone(), part(written, stops, false));
     memory.set_table(&table.name, next);
 }
 
@@ -1071,7 +1409,7 @@ fn carry_both(
         table,
         source,
         target,
-        0..split,
+        (Side::Target, 0..split),
         journal,
         last,
         memory,
@@ -1081,7 +1419,7 @@ fn carry_both(
         table,
         target,
         source,
-        split..all,
+        (Side::Source, split..all),
         journal,
         last,
         memory,
@@ -1106,7 +1444,7 @@ fn carry(
     table: &Table,
     from: &mut dyn Place,
     to: &mut dyn Place,
-    range: std::ops::Range<usize>,
+    (side, range): (Side, std::ops::Range<usize>),
     journal: &Memory,
     last: &Hashes,
     memory: &mut Hashes,
@@ -1118,7 +1456,26 @@ fn carry(
         let writes = &wrote.writes[start..end];
         let (limit, place) = limit(from, to, wrote.max_value);
         let place = place.to_owned();
-        let (changes, refused) = changes(table, from, writes, (limit, &place))?;
+        let (mut changes, refused) = changes(table, from, writes, (limit, &place))?;
+        let orphans = stop_orphans(table, to, side, &mut changes, &refused, &mut wrote.checks)?;
+        if !orphans.is_empty() {
+            wrote
+                .orphans
+                .entry(table.name.clone())
+                .or_default()
+                .extend(orphans);
+        }
+        // A row refused for its value that `to` does not hold leaves nothing
+        // there a cascade could take (#716).
+        let new: HashSet<Vec<String>> = refused
+            .iter()
+            .filter(|row| {
+                writes
+                    .iter()
+                    .any(|write| write.key == row.key.0 && write.op == Op::Up)
+            })
+            .map(|row| row.key.0.clone())
+            .collect();
         wrote.refused.extend(refused);
         let to_change: HashSet<&Vec<String>> = changes.iter().map(|change| &change.key).collect();
         let journaled: Vec<Write> = writes
@@ -1139,7 +1496,17 @@ fn carry(
             } else {
                 // A row not written (gone from `from`, or no longer at the
                 // change's `from` in `to`) keeps its last hash, so the next
-                // run decides it from fresh reads.
+                // run decides it from fresh reads, and its table is not
+                // written in full (#717).
+                if !new.contains(&write.key) {
+                    wrote.short.insert(table.name.clone());
+                }
+                not_there(
+                    &mut wrote.checks,
+                    &table.name,
+                    side,
+                    std::iter::once(&write.key),
+                );
                 match last.get(&write.key) {
                     Some(&hash) => memory.insert(write.key.clone(), hash),
                     None => memory.remove(&write.key),
@@ -1168,45 +1535,52 @@ fn key_of(table: &Table, row: &[String]) -> Option<Vec<String>> {
         .collect()
 }
 
-/// The rows of `writes` a run would refuse for a value over the value
-/// limit, each read from the place it is copied from, `CHUNK` at a time.
-fn refused(
+/// Notes in `wrote` what a run of `writes` would refuse and stop, read as a
+/// run reads them, from each side (#715, #716).
+fn would_carry(
     table: &Table,
     source: &mut dyn Place,
     target: &mut dyn Place,
     writes: &[Write],
-    max_value: u64,
-) -> Result<Vec<Refused>, Error> {
-    let mut refused = side_refused(table, source, target, writes, Side::Target, max_value)?;
-    refused.extend(side_refused(
-        table,
-        target,
-        source,
-        writes,
-        Side::Source,
-        max_value,
-    )?);
-    Ok(refused)
+    wrote: &mut Wrote,
+) -> Result<(), Error> {
+    would_side(table, source, target, Side::Target, writes, wrote)?;
+    would_side(table, target, source, Side::Source, writes, wrote)
 }
 
-/// The rows of `writes` for `side`, whose place is `to`, that a run would
-/// refuse, read from `from`.
-fn side_refused(
+/// The same for the writes of `side`, whose place is `to`, read from `from`.
+fn would_side(
     table: &Table,
     from: &mut dyn Place,
-    to: &dyn Place,
-    writes: &[Write],
+    to: &mut dyn Place,
     side: Side,
-    max_value: u64,
-) -> Result<Vec<Refused>, Error> {
-    let (limit, place) = limit(from, to, max_value);
+    writes: &[Write],
+    wrote: &mut Wrote,
+) -> Result<(), Error> {
+    let (limit, place) = limit(from, to, wrote.max_value);
     let place = place.to_owned();
-    let side: Vec<Write> = writes.iter().filter(|w| w.side == side).cloned().collect();
-    let mut refused = Vec::new();
-    for writes in side.chunks(CHUNK) {
-        refused.extend(changes(table, from, writes, (limit, &place))?.1);
+    let side_writes: Vec<Write> = writes.iter().filter(|w| w.side == side).cloned().collect();
+    for chunk in side_writes.chunks(CHUNK) {
+        let (mut changes, refused) = changes(table, from, chunk, (limit, &place))?;
+        let orphans = stop_orphans(table, to, side, &mut changes, &refused, &mut wrote.checks)?;
+        let held_there = refused.iter().any(|row| {
+            chunk
+                .iter()
+                .any(|write| write.key == row.key.0 && write.op != Op::Up)
+        });
+        if held_there || !orphans.is_empty() {
+            wrote.short.insert(table.name.clone());
+        }
+        wrote.refused.extend(refused);
+        if !orphans.is_empty() {
+            wrote
+                .orphans
+                .entry(table.name.clone())
+                .or_default()
+                .extend(orphans);
+        }
     }
-    Ok(refused)
+    Ok(())
 }
 
 /// The value limit between `from` and `to` (FR-SMUGGLR-071): the smaller of
@@ -1938,11 +2312,12 @@ mod tests {
         Ok(())
     }
 
-    /// A row refused for its value holds the deletes of the tables its
-    /// table references, in a dry run too (#711).
+    /// A row refused for its value, which the other place holds, holds the
+    /// deletes of the tables its table references, in a dry run too (#711,
+    /// #716).
     #[test]
     fn a_refused_child_holds_its_parents_deletes() -> Result<(), Box<dyn std::error::Error>> {
-        let change = format!("{MOVED_AWAY} INSERT INTO badge VALUES ('b2', 'm2', zeroblob(64));");
+        let change = format!("{MOVED_AWAY} UPDATE badge SET art = zeroblob(64) WHERE id = 'b1';");
         let small = Options {
             max_value: Some(16),
             ..Options::default()
@@ -1968,10 +2343,371 @@ mod tests {
             assert_eq!(source, target, "{in_source}");
             assert_eq!(
                 source.iter().map(Vec::len).collect::<Vec<_>>(),
-                [1, 2, 2],
+                [1, 2, 1],
                 "{in_source}: {source:?}"
             );
         }
+        Ok(())
+    }
+
+    /// Two files in step holding `shape`, both enforcing foreign keys, synced
+    /// under a config of their own (#715, #716, #717).
+    struct Pair {
+        dir: std::path::PathBuf,
+        files: [rusqlite::Connection; 2],
+        tables: Vec<&'static str>,
+    }
+
+    impl Pair {
+        fn new(
+            name: &str,
+            shape: &str,
+            tables: &[&'static str],
+        ) -> Result<Self, Box<dyn std::error::Error>> {
+            let dir = std::env::temp_dir().join(format!("smugglr-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir)?;
+            let shape = format!("PRAGMA foreign_keys = ON; {shape}");
+            let files = [
+                sqlite(&dir.join("source.db"), &shape)?,
+                sqlite(&dir.join("target.db"), &shape)?,
+            ];
+            let pair = Self {
+                dir,
+                files,
+                tables: tables.to_vec(),
+            };
+            pair.sync(&Options::default())?;
+            Ok(pair)
+        }
+
+        /// Runs `sql` in the source, or else the target.
+        fn sql(&self, in_source: bool, sql: &str) -> rusqlite::Result<()> {
+            self.files[usize::from(!in_source)].execute_batch(sql)
+        }
+
+        /// Syncs the two files once, the source through `wrap`.
+        fn sync_through(
+            &self,
+            options: &Options,
+            wrap: impl FnOnce(LocalFile) -> Box<dyn Place>,
+        ) -> Result<Record, Error> {
+            let options = Options {
+                config_dir: Some(self.dir.join("config")),
+                ..options.clone()
+            };
+            let mut here = wrap(LocalFile::open(self.dir.join("source.db"))?);
+            let mut there = LocalFile::open(self.dir.join("target.db"))?;
+            sync(&mut *here, &mut there, &options)
+        }
+
+        fn sync(&self, options: &Options) -> Result<Record, Error> {
+            self.sync_through(options, |place| Box::new(place))
+        }
+
+        /// Every row of each table, in the source and the target.
+        fn held(&self) -> rusqlite::Result<[Vec<Vec<String>>; 2]> {
+            let rows = |file| -> rusqlite::Result<Vec<Vec<String>>> {
+                self.tables.iter().map(|table| dump(file, table)).collect()
+            };
+            Ok([rows(&self.files[0])?, rows(&self.files[1])?])
+        }
+    }
+
+    impl Drop for Pair {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Orgs and their members, cascading.
+    const ORG_MEMBERS: &str = "CREATE TABLE org (id TEXT PRIMARY KEY); \
+         CREATE TABLE member (id TEXT PRIMARY KEY, \
+             org TEXT NOT NULL REFERENCES org(id) ON DELETE CASCADE); \
+         INSERT INTO org VALUES ('o1'), ('o2'); \
+         INSERT INTO member VALUES ('m1', 'o1'), ('m3', 'o2');";
+
+    /// The keys a stopped table's record names, and its why.
+    fn stopped_rows(record: &Record, table: &str) -> Result<(Vec<Vec<String>>, String), String> {
+        match &record.tables[table] {
+            TableRecord::Stopped { rows, why, .. } => {
+                Ok((rows.iter().map(|key| key.0.clone()).collect(), why.clone()))
+            }
+            other => Err(format!("{table}: {other:?}")),
+        }
+    }
+
+    /// A parent deleted in one place while the other points a child at it
+    /// stops the child by name, holds the delete, loses nothing and is not
+    /// cut off, run after run; settled by hand either way, the next run is
+    /// done (#715).
+    #[test]
+    fn a_child_pointed_at_a_parent_deleted_elsewhere_stops_by_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dry = Options {
+            dryrun: true,
+            ..Options::default()
+        };
+        for in_source in [true, false] {
+            for put_back in [true, false] {
+                let pair = Pair::new("orphan", ORG_MEMBERS, &["org", "member"])?;
+                pair.sql(in_source, "DELETE FROM org WHERE id = 'o1';")?;
+                pair.sql(!in_source, "UPDATE member SET org = 'o1' WHERE id = 'm3';")?;
+                let preview = pair.sync(&dry)?;
+                assert_eq!(stopped_rows(&preview, "member")?.0, [["'m3'"]]);
+                assert_eq!(held_rows(&preview, "org")?, [["'o1'"]]);
+                for run in 0..2 {
+                    let record = pair.sync(&Options::default())?;
+                    let (rows, why) = stopped_rows(&record, "member")?;
+                    assert_eq!(rows, [["'m3'"]], "{in_source}, {run}");
+                    assert!(why.contains("reference rows of org"), "{why}");
+                    assert_eq!(held_rows(&record, "org")?, [["'o1'"]], "{in_source}, {run}");
+                    // The place that kept o1 keeps m3 under it.
+                    let kept = &pair.held()?[usize::from(in_source)];
+                    assert_eq!(kept[0].len(), 2, "{in_source}, {run}: {kept:?}");
+                    assert_eq!(kept[1].len(), 1, "{in_source}, {run}: {kept:?}");
+                    assert!(kept[1][0].contains("o1"), "{in_source}, {run}: {kept:?}");
+                }
+                if put_back {
+                    pair.sql(in_source, "INSERT INTO org VALUES ('o1');")?;
+                } else {
+                    pair.sql(!in_source, "UPDATE member SET org = 'o2' WHERE id = 'm3';")?;
+                }
+                let settled = pair.sync(&Options::default())?;
+                assert_eq!(settled.status, Status::Done, "{in_source}, {put_back}");
+                let [source, target] = pair.held()?;
+                assert_eq!(source, target, "{in_source}, {put_back}");
+                assert_eq!(source[0].len(), if put_back { 2 } else { 1 }, "{source:?}");
+                assert_eq!(source[1].len(), 1, "{source:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A row new to the place it is refused from, for its value, holds no
+    /// delete: in a table that references itself, or another's, in a dry run
+    /// too (#716).
+    #[test]
+    fn a_new_row_refused_for_its_value_holds_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let small = Options {
+            max_value: Some(16),
+            ..Options::default()
+        };
+        let dry = Options {
+            dryrun: true,
+            ..small.clone()
+        };
+        let cats = "CREATE TABLE cat (id TEXT PRIMARY KEY, \
+                 parent TEXT REFERENCES cat(id) ON DELETE CASCADE, art BLOB); \
+             INSERT INTO cat VALUES ('c1', NULL, NULL), ('c2', 'c1', NULL);";
+        for in_source in [true, false] {
+            let pair = Pair::new("refused-new", cats, &["cat"])?;
+            pair.sql(
+                in_source,
+                "DELETE FROM cat WHERE id = 'c2'; \
+                 INSERT INTO cat VALUES ('c9', 'c1', zeroblob(64));",
+            )?;
+            let preview = pair.sync(&dry)?;
+            assert!(
+                matches!(preview.tables["cat"], TableRecord::WouldMove(_)),
+                "{in_source}: {preview}"
+            );
+            let record = pair.sync(&small)?;
+            assert_eq!(record.status, Status::Done, "{in_source}: {record}");
+            assert_eq!(record.refused.len(), 1, "{in_source}");
+            let other = &pair.held()?[usize::from(in_source)];
+            assert_eq!(other[0].len(), 1, "{in_source}: {other:?}");
+
+            let pair = Pair::new("refused-new-child", BADGES, BADGE_TABLES)?;
+            pair.sql(
+                in_source,
+                &format!("{MOVED_AWAY} INSERT INTO badge VALUES ('b2', 'm2', zeroblob(64));"),
+            )?;
+            let preview = pair.sync(&dry)?;
+            assert!(
+                matches!(preview.tables["org"], TableRecord::WouldMove(_)),
+                "{in_source}: {preview}"
+            );
+            let record = pair.sync(&small)?;
+            assert_eq!(record.status, Status::Done, "{in_source}: {record}");
+            assert_eq!(record.refused.len(), 1, "{in_source}");
+            let [source, target] = pair.held()?;
+            assert_eq!(source[0], target[0], "{in_source}: orgs");
+            assert_eq!(source[0].len(), 1, "{in_source}: {source:?}");
+        }
+        Ok(())
+    }
+
+    /// A row stopped, or refused for its value, stops the rows that reference
+    /// it, in its own table or another, rather than cutting the run off; a
+    /// dry run names the same rows (#715).
+    #[test]
+    fn a_row_beneath_a_row_not_written_stops_too() -> Result<(), Box<dyn std::error::Error>> {
+        // Each case: its name and shape, the change in one place and the
+        // other, the tables it holds, those that stop, and the options.
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            &'a str,
+            &'a [&'static str],
+            &'a [&'a str],
+            Options,
+        );
+        let threads = "CREATE TABLE cat (id TEXT PRIMARY KEY, \
+                 parent TEXT REFERENCES cat(id) ON DELETE CASCADE); \
+             INSERT INTO cat VALUES ('c1', NULL), ('c2', 'c1');";
+        let deeper = format!(
+            "{ORG_MEMBERS} CREATE TABLE badge (id TEXT PRIMARY KEY, \
+                 member TEXT NOT NULL REFERENCES member(id) ON DELETE CASCADE);"
+        );
+        let logos = format!("{ORG_MEMBERS} ALTER TABLE org ADD COLUMN logo BLOB;");
+        let small = Options {
+            max_value: Some(16),
+            ..Options::default()
+        };
+        let cases: [Case; 3] = [
+            (
+                "thread",
+                threads,
+                "DELETE FROM cat WHERE id = 'c2';",
+                "INSERT INTO cat VALUES ('c9', 'c2'), ('c10', 'c9');",
+                &["cat"],
+                &["cat"],
+                Options::default(),
+            ),
+            (
+                "grandchild",
+                &deeper,
+                "DELETE FROM org WHERE id = 'o1';",
+                "INSERT INTO member VALUES ('m9', 'o1'); INSERT INTO badge VALUES ('b9', 'm9');",
+                &["org", "member", "badge"],
+                &["member", "badge"],
+                Options::default(),
+            ),
+            (
+                "refused-parent",
+                &logos,
+                "",
+                "INSERT INTO org VALUES ('o9', zeroblob(64)); \
+                 INSERT INTO member VALUES ('m9', 'o9'), ('m2', 'o1');",
+                &["org", "member"],
+                &["member"],
+                small,
+            ),
+        ];
+        for (name, shape, here, there, tables, stopped, options) in cases {
+            for in_source in [true, false] {
+                let pair = Pair::new(name, shape, tables)?;
+                pair.sql(in_source, here)?;
+                pair.sql(!in_source, there)?;
+                let preview = pair.sync(&Options {
+                    dryrun: true,
+                    ..options.clone()
+                })?;
+                let record = pair.sync(&options)?;
+                for table in stopped {
+                    let (rows, _) = stopped_rows(&record, table)?;
+                    assert!(!rows.is_empty(), "{name}, {in_source}, {table}: {record}");
+                    assert_eq!(
+                        stopped_rows(&preview, table)?.0,
+                        rows,
+                        "{name}, {in_source}, {table}: {preview}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A reference the place matches by its column's collation or affinity
+    /// is there, though its text differs from the row's (#715).
+    #[test]
+    fn a_reference_matched_by_the_place_is_there() -> Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            (
+                "nocase",
+                "CREATE TABLE org (id TEXT PRIMARY KEY COLLATE NOCASE); \
+                 CREATE TABLE member (id TEXT PRIMARY KEY, org TEXT REFERENCES org(id)); \
+                 INSERT INTO org VALUES ('o1');",
+                "INSERT INTO member VALUES ('m1', 'O1');",
+            ),
+            (
+                "affinity",
+                "CREATE TABLE org (id INT PRIMARY KEY); \
+                 CREATE TABLE member (id TEXT PRIMARY KEY, org REFERENCES org(id)); \
+                 INSERT INTO org VALUES (1);",
+                "INSERT INTO member VALUES ('m1', '1.0'), ('m2', '+1');",
+            ),
+        ];
+        for (name, shape, change) in cases {
+            let pair = Pair::new(name, shape, &["org", "member"])?;
+            pair.sql(false, change)?;
+            let record = pair.sync(&Options::default())?;
+            assert_eq!(record.status, Status::Done, "{name}: {record}");
+            let [source, target] = pair.held()?;
+            assert_eq!(source, target, "{name}");
+        }
+        Ok(())
+    }
+
+    /// The source as it is, except that the rows of one table read as gone,
+    /// as when they change while the run reads them.
+    struct Skipping(LocalFile, &'static str);
+
+    impl Place for Skipping {
+        fn address(&self) -> &str {
+            self.0.address()
+        }
+        fn tables(&mut self) -> Result<Vec<Table>, PlaceError> {
+            self.0.tables()
+        }
+        fn hashes(&mut self, table: &Table) -> Result<Vec<(Key, [u8; 16])>, PlaceError> {
+            self.0.hashes(table)
+        }
+        fn rows(&mut self, table: &Table, keys: &[Key]) -> Result<Vec<Vec<String>>, PlaceError> {
+            if table.name == self.1 {
+                Ok(Vec::new())
+            } else {
+                self.0.rows(table, keys)
+            }
+        }
+        fn write(&mut self, table: &Table, changes: &[Change]) -> Result<Vec<Key>, PlaceError> {
+            self.0.write(table, changes)
+        }
+        fn parents(&mut self, table: &str) -> Result<Vec<String>, PlaceError> {
+            self.0.parents(table)
+        }
+        fn foreign_keys(
+            &mut self,
+            table: &str,
+        ) -> Result<Vec<smugglr_place::ForeignKey>, PlaceError> {
+            self.0.foreign_keys(table)
+        }
+    }
+
+    /// A write skipped because its row changed while the run read it holds
+    /// the deletes of the tables its table references; the next run makes
+    /// them and is done (#717).
+    #[test]
+    fn a_write_skipped_mid_run_holds_its_parents_deletes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let pair = Pair::new("skipped", ORG_MEMBERS, &["org", "member"])?;
+        pair.sql(
+            true,
+            "UPDATE member SET org = 'o2' WHERE id = 'm1'; DELETE FROM org WHERE id = 'o1';",
+        )?;
+        let skipped = pair.sync_through(&Options::default(), |place| {
+            Box::new(Skipping(place, "member"))
+        })?;
+        assert_eq!(held_rows(&skipped, "org")?, [["'o1'"]]);
+        assert_ne!(skipped.status, Status::Done);
+        assert_eq!(pair.held()?[1][1].len(), 2, "the target kept m1");
+        let again = pair.sync(&Options::default())?;
+        assert_eq!(again.status, Status::Done, "{again}");
+        let [source, target] = pair.held()?;
+        assert_eq!(source, target);
+        assert_eq!(source[1].len(), 2, "{source:?}");
         Ok(())
     }
 

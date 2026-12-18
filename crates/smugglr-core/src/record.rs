@@ -594,32 +594,53 @@ pub fn self_keyed() -> Table {
     }
 }
 
-/// The record of a table whose deletes of rows `rows` wait for `tables`,
-/// tables that reference it that this run does not write in full; with the
-/// rows it wrote that read back different, and what it `moved` beside
-/// (#711).
-#[must_use]
-pub fn held(
-    rows: Vec<Vec<String>>,
-    not_read_back: Vec<Vec<String>>,
-    tables: &[String],
-    moved: Option<Moves>,
-) -> Table {
-    let tables = tables
+/// The names of `tables`, joined for a why.
+fn named(tables: &[String]) -> String {
+    tables
         .iter()
         .map(|name| printable(name))
         .collect::<Vec<_>>()
-        .join(", ");
-    let mut why = format!(
+        .join(", ")
+}
+
+/// Why a table's deletes wait for `tables`, tables that reference it that
+/// the run does not write in full (#711).
+#[must_use]
+pub fn held_why(tables: &[String]) -> String {
+    let tables = named(tables);
+    format!(
         "These rows were deleted in one place, and rows of {tables} may still reference \
          them. This run does not sync {tables} in full, so smugglr holds these deletes: in \
          the other place a delete could take those rows with it, by a cascade. The run is \
          not done. Sync {tables} in the same run, settling any row that stops them, and \
          these deletes follow."
-    );
-    if !not_read_back.is_empty() {
-        why = format!("{why} {NOT_READ_BACK}");
-    }
+    )
+}
+
+/// Why rows stop that reference rows of `tables` the place they go to does
+/// not hold, and the run does not write there (#715).
+#[must_use]
+pub fn orphaned_why(tables: &[String]) -> String {
+    let tables = named(tables);
+    format!(
+        "These rows reference rows of {tables} that the place they go to does not hold: \
+         deleted there since the last sync, or not carried there by this run. That place would \
+         refuse them, and carrying a delete would take them where they are, so smugglr stops \
+         rather than choose. Where the referenced rows were deleted, put them back; where \
+         this run left them out or stopped them, sync them too; or delete these rows, or point \
+         them at rows both places hold. Then sync again."
+    )
+}
+
+/// A table stopped on `rows`, with the rows it wrote that read back
+/// different, what it `moved` beside, and `why`.
+#[must_use]
+pub fn stopped(
+    rows: Vec<Vec<String>>,
+    not_read_back: Vec<Vec<String>>,
+    moved: Option<Moves>,
+    why: String,
+) -> Table {
     Table::Stopped {
         rows: rows.into_iter().map(Key).collect(),
         not_read_back: not_read_back.into_iter().map(Key).collect(),

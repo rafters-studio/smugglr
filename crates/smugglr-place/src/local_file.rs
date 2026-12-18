@@ -15,7 +15,7 @@ use smugglr_core::row_hash::{RowHasher, row_hash};
 
 use crate::queries::{self, ROW_HASH};
 use crate::value::{Value, unquote};
-use crate::{Error, Key, LOCAL_LIMIT, Place, Table};
+use crate::{Error, ForeignKey, Key, LOCAL_LIMIT, Place, Table};
 
 /// How long a read or write waits for another writer to let go of the
 /// file's lock before the run stops: 10 seconds, twice the 5-second default
@@ -146,6 +146,33 @@ impl Place for LocalFile {
                     .collect::<rusqlite::Result<Vec<String>>>()
             })
             .map_err(|source| self.sqlite(source))
+    }
+
+    fn foreign_keys(&mut self, table: &str) -> Result<Vec<ForeignKey>, Error> {
+        let address = self.address.clone();
+        let sqlite = |source| Error::Sqlite {
+            address: address.clone(),
+            source,
+        };
+        let enforced: i64 = self
+            .connection
+            .query_row(queries::ENFORCED, [], |row| row.get(0))
+            .map_err(sqlite)?;
+        if enforced == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .connection
+            .prepare(queries::FOREIGN_KEYS)
+            .and_then(|mut statement| {
+                statement
+                    .query_map([table], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(sqlite)?;
+        Ok(queries::foreign_keys(rows))
     }
 
     fn hashes(&mut self, table: &Table) -> Result<Vec<(Key, [u8; 16])>, Error> {

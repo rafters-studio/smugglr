@@ -15,6 +15,40 @@ pub(crate) const TABLES: &str = "SELECT name FROM sqlite_schema \
 pub(crate) const PARENTS: &str =
     "SELECT DISTINCT \"table\" FROM pragma_foreign_key_list(?1) ORDER BY 1";
 
+/// Each foreign key of a table, a row per column: its id, the table it
+/// references, the column, and the referenced column, NULL for the primary
+/// key.
+pub(crate) const FOREIGN_KEYS: &str =
+    "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1) ORDER BY id, seq";
+
+/// The foreign keys in the rows [`FOREIGN_KEYS`] gives: id, table, column,
+/// referenced column.
+pub(crate) fn foreign_keys(
+    rows: impl IntoIterator<Item = (i64, String, String, Option<String>)>,
+) -> Vec<crate::ForeignKey> {
+    let mut keys: Vec<(i64, crate::ForeignKey)> = Vec::new();
+    for (id, parent, column, to) in rows {
+        match keys.last_mut() {
+            Some((last, key)) if *last == id => {
+                key.columns.push(column);
+                key.to.push(to);
+            }
+            _ => keys.push((
+                id,
+                crate::ForeignKey {
+                    parent,
+                    columns: vec![column],
+                    to: vec![to],
+                },
+            )),
+        }
+    }
+    keys.into_iter().map(|(_, key)| key).collect()
+}
+
+/// Whether the connection enforces foreign keys: 1 or 0.
+pub(crate) const ENFORCED: &str = "SELECT foreign_keys FROM pragma_foreign_keys";
+
 /// Foreign keys are checked when the transaction commits, not row by row, so
 /// the order of rows that reference each other does not matter within one
 /// transaction, the only one it lasts for.
