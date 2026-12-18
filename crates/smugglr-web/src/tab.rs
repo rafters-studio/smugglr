@@ -71,6 +71,10 @@ impl Place for Watched {
         self.place.weights(table)
     }
 
+    fn parents(&mut self, table: &str) -> Result<Vec<String>, Error> {
+        self.place.parents(table)
+    }
+
     fn write(&mut self, table: &Table, changes: &[Change]) -> Result<Vec<Key>, Error> {
         let written = self.place.write(table, changes)?;
         if !written.is_empty() {
