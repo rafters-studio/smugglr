@@ -371,15 +371,22 @@ impl Record {
         }
     }
 
-    /// Whether the run wrote any row: a table moved, or rows read back
-    /// different.
+    /// Whether the run wrote any row: a table moved, rows read back
+    /// different, or a stopped table moved rows while others wait. Never
+    /// for a dry run.
     #[must_use]
     pub fn wrote(&self) -> bool {
-        self.tables.values().any(|table| match table {
-            Table::Moved(_) => true,
-            Table::Stopped { not_read_back, .. } => !not_read_back.is_empty(),
-            Table::InStep | Table::WouldMove(_) => false,
-        })
+        // A dry run writes nothing, whatever it would move.
+        self.status != Status::Preview
+            && self.tables.values().any(|table| match table {
+                Table::Moved(_) => true,
+                Table::Stopped {
+                    not_read_back,
+                    moved,
+                    ..
+                } => !not_read_back.is_empty() || moved.is_some(),
+                Table::InStep | Table::WouldMove(_) => false,
+            })
     }
 
     /// The record as JSON.
@@ -404,8 +411,8 @@ pub enum Table {
     /// Rows moved.
     #[serde(rename = "moved")]
     Moved(Moves),
-    /// The table did not move: nothing in it was written, or rows it wrote
-    /// read back different.
+    /// The table is not done: nothing in it was written, rows it wrote read
+    /// back different, or rows it moved were written while others wait.
     #[serde(rename = "stopped")]
     Stopped {
         /// The rows that stopped it, by key.
@@ -413,6 +420,10 @@ pub enum Table {
         /// Rows written that read back different from what was written.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         not_read_back: Vec<Key>,
+        /// The rows it moved while `rows` wait: a table whose deletes are
+        /// held still writes its other rows (#711).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        moved: Option<Moves>,
         /// Why, and how to go on.
         why: String,
     },
@@ -465,6 +476,7 @@ pub fn table(plan: &Plan, dryrun: bool) -> Table {
         Plan::Stop { rows } => Table::Stopped {
             rows: rows.iter().cloned().map(Key).collect(),
             not_read_back: Vec::new(),
+            moved: None,
             why: CHANGED_IN_BOTH.to_owned(),
         },
         Plan::Move { writes, .. } if writes.is_empty() => Table::InStep,
@@ -508,6 +520,7 @@ pub fn not_read_back(keys: Vec<Vec<String>>) -> Table {
     Table::Stopped {
         rows: Vec::new(),
         not_read_back: keys.into_iter().map(Key).collect(),
+        moved: None,
         why: NOT_READ_BACK.to_owned(),
     }
 }
@@ -520,6 +533,7 @@ pub fn lost(rows: Vec<Vec<String>>, cause: &str) -> Table {
     Table::Stopped {
         rows: rows.into_iter().map(Key).collect(),
         not_read_back: Vec::new(),
+        moved: None,
         why: format!(
             "smugglr wrote these rows and then stopped: {cause}. The run is not done. Rows \
              are idempotent: run smugglr sync again once both places answer, and it \
@@ -535,6 +549,7 @@ pub fn edit_versus_delete(keys: Vec<Vec<String>>) -> Table {
     Table::Stopped {
         rows: keys.into_iter().map(Key).collect(),
         not_read_back: Vec::new(),
+        moved: None,
         why: EDIT_VERSUS_DELETE.to_owned(),
     }
 }
@@ -555,10 +570,12 @@ pub fn self_keyed_table(plan: &Plan, dryrun: bool) -> Table {
         Table::Stopped {
             rows,
             not_read_back,
+            moved,
             ..
         } => Table::Stopped {
             rows,
             not_read_back,
+            moved,
             why: SELF_KEYED_CLASH.to_owned(),
         },
         other => other,
@@ -572,8 +589,69 @@ pub fn self_keyed() -> Table {
     Table::Stopped {
         rows: Vec::new(),
         not_read_back: Vec::new(),
+        moved: None,
         why: SELF_KEYED.to_owned(),
     }
+}
+
+/// The record of a table whose deletes of rows `rows` wait for `tables`,
+/// tables that reference it that this run does not write in full; with the
+/// rows it wrote that read back different, and what it `moved` beside
+/// (#711).
+#[must_use]
+pub fn held(
+    rows: Vec<Vec<String>>,
+    not_read_back: Vec<Vec<String>>,
+    tables: &[String],
+    moved: Option<Moves>,
+) -> Table {
+    let tables = tables
+        .iter()
+        .map(|name| printable(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut why = format!(
+        "These rows were deleted in one place, and rows of {tables} may still reference \
+         them. This run does not sync {tables} in full, so smugglr holds these deletes: in \
+         the other place a delete could take those rows with it, by a cascade. The run is \
+         not done. Sync {tables} in the same run, settling any row that stops them, and \
+         these deletes follow."
+    );
+    if !not_read_back.is_empty() {
+        why = format!("{why} {NOT_READ_BACK}");
+    }
+    Table::Stopped {
+        rows: rows.into_iter().map(Key).collect(),
+        not_read_back: not_read_back.into_iter().map(Key).collect(),
+        moved,
+        why,
+    }
+}
+
+/// The counts of `moves` after `head` on one line, then each list of keys.
+fn write_moves(f: &mut fmt::Formatter<'_>, head: &str, moves: &Moves) -> fmt::Result {
+    writeln!(
+        f,
+        "{head}{} to target, {} to source, {} deleted in target, {} deleted in source, {} \
+         overwritten in target, {} overwritten in source",
+        moves.to_target,
+        moves.to_source,
+        moves.deleted_in_target.len(),
+        moves.deleted_in_source.len(),
+        moves.overwritten_in_target.len(),
+        moves.overwritten_in_source.len(),
+    )?;
+    for (label, list) in [
+        ("deleted in target", &moves.deleted_in_target),
+        ("deleted in source", &moves.deleted_in_source),
+        ("overwritten in target", &moves.overwritten_in_target),
+        ("overwritten in source", &moves.overwritten_in_source),
+    ] {
+        if !list.is_empty() {
+            writeln!(f, "    {label}: {}", keys(list))?;
+        }
+    }
+    Ok(())
 }
 
 /// A line naming `tables` after `label`, then `after`; nothing when there
@@ -664,31 +742,12 @@ impl fmt::Display for Record {
                     } else {
                         "would move"
                     };
-                    writeln!(
-                        f,
-                        "  {name}: {status}, {} to target, {} to source, {} deleted in target, \
-                         {} deleted in source, {} overwritten in target, {} overwritten in source",
-                        moves.to_target,
-                        moves.to_source,
-                        moves.deleted_in_target.len(),
-                        moves.deleted_in_source.len(),
-                        moves.overwritten_in_target.len(),
-                        moves.overwritten_in_source.len(),
-                    )?;
-                    for (label, list) in [
-                        ("deleted in target", &moves.deleted_in_target),
-                        ("deleted in source", &moves.deleted_in_source),
-                        ("overwritten in target", &moves.overwritten_in_target),
-                        ("overwritten in source", &moves.overwritten_in_source),
-                    ] {
-                        if !list.is_empty() {
-                            writeln!(f, "    {label}: {}", keys(list))?;
-                        }
-                    }
+                    write_moves(f, &format!("  {name}: {status}, "), moves)?;
                 }
                 Table::Stopped {
                     rows,
                     not_read_back,
+                    moved,
                     why,
                 } => {
                     writeln!(f, "  {name}: stopped")?;
@@ -697,6 +756,14 @@ impl fmt::Display for Record {
                     }
                     if !not_read_back.is_empty() {
                         writeln!(f, "    not read back: {}", keys(not_read_back))?;
+                    }
+                    if let Some(moves) = moved {
+                        let label = if self.status == Status::Preview {
+                            "    would move: "
+                        } else {
+                            "    moved: "
+                        };
+                        write_moves(f, label, moves)?;
                     }
                     writeln!(f, "    {why}")?;
                 }

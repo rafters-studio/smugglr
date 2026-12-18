@@ -129,7 +129,7 @@ pub(crate) fn sync(
     let mut made: BTreeMap<String, Vec<Write>> = BTreeMap::new();
     let mut mismatched: BTreeMap<String, Vec<Key>> = BTreeMap::new();
     let mut order = Vec::new();
-    for (table, _, planned) in parents_first(plans, &mut *source, &mut *target)?.0 {
+    for (table, _, planned) in parents_first(plans, &[], &mut *source, &mut *target)?.plans {
         if let Plan::Move { writes, .. } = planned {
             let (to_target, to_source): (Vec<Write>, Vec<Write>) = writes
                 .into_iter()
