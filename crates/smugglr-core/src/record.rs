@@ -623,11 +623,12 @@ pub fn held_why(tables: &[String]) -> String {
 pub fn orphaned_why(tables: &[String]) -> String {
     let tables = named(tables);
     format!(
-        "These rows reference rows of {tables} that the place they go to does not hold, most \
-         likely deleted there since the last sync. That place would refuse them, and carrying \
-         the delete would take them where they are, so smugglr stops rather than choose. \
-         Where the referenced rows were deleted, put them back; or delete these rows, or \
-         point them at rows both places hold. Then sync again."
+        "These rows reference rows of {tables} that the place they go to does not hold: \
+         deleted there since the last sync, or not carried there by this run. That place would \
+         refuse them, and carrying a delete would take them where they are, so smugglr stops \
+         rather than choose. Where the referenced rows were deleted, put them back; where \
+         this run left them out or stopped them, sync them too; or delete these rows, or point \
+         them at rows both places hold. Then sync again."
     )
 }
 
