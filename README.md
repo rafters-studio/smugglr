@@ -25,7 +25,7 @@ irm https://raw.githubusercontent.com/rafters-studio/smugglr/main/install.ps1 | 
 It downloads the latest release's `smugglr-x86_64-pc-windows-msvc.zip` and installs `smugglr.exe` to `$HOME\.local\bin\smugglr.exe`. It runs the new binary with `--version` from that folder first, so a failure leaves an earlier install as it was. When the folder is not on `PATH` it prints the one command that adds it and changes nothing. `$env:SMUGGLR_VERSION` installs a tag, with or without the `v`:
 
 ```
-$env:SMUGGLR_VERSION = 'v0.6.4'; irm https://raw.githubusercontent.com/rafters-studio/smugglr/main/install.ps1 | iex
+$env:SMUGGLR_VERSION = 'v0.7.0'; irm https://raw.githubusercontent.com/rafters-studio/smugglr/main/install.ps1 | iex
 ```
 
 Any other architecture is refused by name, and nothing is installed. The installer's output is not shown here: the README's blocks are pasted from runs of the binary, and `install.ps1` runs only on Windows.
