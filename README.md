@@ -16,6 +16,20 @@ curl -fsSL https://raw.githubusercontent.com/rafters-studio/smugglr/main/install
 
 It installs the latest release's binary to `~/.local/bin/smugglr`, and says how to add that directory to `PATH` when it is not on it. `SMUGGLR_VERSION=v0.6.4 bash install.sh` installs that tag.
 
+With `install.ps1`, on Windows x86_64, in Windows PowerShell 5.1 and PowerShell 7:
+
+```
+irm https://raw.githubusercontent.com/rafters-studio/smugglr/main/install.ps1 | iex
+```
+
+It downloads the latest release's `smugglr-x86_64-pc-windows-msvc.zip` and installs `smugglr.exe` to `$HOME\.local\bin\smugglr.exe`. It runs the new binary with `--version` from that folder first, so a failure leaves an earlier install as it was. When the folder is not on `PATH` it prints the one command that adds it and changes nothing. `$env:SMUGGLR_VERSION` installs a tag, with or without the `v`:
+
+```
+$env:SMUGGLR_VERSION = 'v0.6.4'; irm https://raw.githubusercontent.com/rafters-studio/smugglr/main/install.ps1 | iex
+```
+
+Any other architecture is refused by name, and nothing is installed. The installer's output is not shown here: the README's blocks are pasted from runs of the binary, and `install.ps1` runs only on Windows.
+
 From source:
 
 ```
@@ -154,6 +168,48 @@ smugglr sync: too much
   Too much for one sync: 2 rows, 44 B in 1 table.
   Move it with: smugglr stash ./laptop/shop.db <dir> --key-file <path> --node <name> --whole, then smugglr retrieve ./server/shop.db <dir> --key-file <path> --node <name>
 ```
+
+### Engine
+
+`engine` chooses what `smugglr sync` compares with: `b48`, the default, or `2jz-gte`. b48 reads every row of both places on every run and keeps a hash for each. 2jz-gte keeps one cursor per table, the furthest steering value it has seen, in a `cursors` file in the pair's folder, and with a cursor asks each place only for the rows at or past it. Steering may name several columns, comma-separated. It runs only when the config names it:
+
+```toml
+engine = "2jz-gte"
+steering = "updated_at"
+```
+
+2jz-gte carries no deletes. A row removed with `DELETE` is not removed from the other place. Behind the cursor the row is not read, and the places stay different; at or past the cursor it is a row one place alone holds, and it is copied back. Here `laptop/shop.db` holds `n1`, `n2` and `n3` stamped 1, 2 and 3, and `n1` and `n3` are deleted there after the first sync:
+
+```
+$ smugglr sync laptop/shop.db server/shop.db
+smugglr sync: done
+  notes: moved, 3 to target, 0 to source, 0 deleted in target, 0 deleted in source, 0 overwritten in target, 0 overwritten in source
+$ sqlite3 laptop/shop.db "select id from notes"
+n2
+$ smugglr sync laptop/shop.db server/shop.db
+smugglr sync: done
+  notes: moved, 0 to target, 1 to source, 0 deleted in target, 0 deleted in source, 0 overwritten in target, 0 overwritten in source
+$ sqlite3 laptop/shop.db "select id from notes"
+n2
+n3
+$ sqlite3 server/shop.db "select id from notes"
+n1
+n2
+n3
+```
+
+`n3` was at the cursor and came back; `n1` was behind it and stays gone from the laptop and present on the server. A row marked deleted in a column of its own, named in `steering`, travels as an edit.
+
+Two defects are open, so name it knowing them. It does not always say what a run did (#703): a value over a place's limit is skipped without being named, an error after rows are written exits 3 with no record where b48 exits 4, and an adapter written outside smugglr without `Place::select` cannot be synced on it. And once it holds a cursor, a row whose steering columns are all NULL is never read, so a row added without a stamp never syncs and the run says `in step` (#705). It also finds a row stamped behind the cursor only on a run that reads every row, and the browser and the mesh do not use it.
+
+An engine smugglr does not know is a usage error, exit 2, before a place is opened:
+
+```
+$ smugglr sync laptop/shop.db server/shop.db 2>&1 | sed "s#$PWD#.#g"
+./cfg/smugglr/config.toml: engine is "fast"; the engines are 2jz-gte and b48
+```
+
+The exit code of that run, taken from the binary and not the pipe, was 2.
 
 ## A large first sync
 
