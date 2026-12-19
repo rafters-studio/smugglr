@@ -51,9 +51,11 @@ stash blob and the mesh wire are unchanged.
 - The sync record: a stopped table may carry `moved`, the counts of what it
   wrote while other rows wait, printed as a `moved:` line and omitted from
   the JSON when absent (#711, PR #714). A stopped table with `moved` counts
-  as written, so the run exits 4. A dry run never counts as written: it
-  exits 3 when anything stops, and prints held counts as `would move:`,
-  though the JSON field is still `moved`.
+  as written, so the run exits 4. A preview never counts as written: the
+  check `sync --migratr` makes before it migrates exits 3 when anything
+  stops, where it exited 4, and a `--dryrun` exits 0, as before. A preview
+  prints held counts as `would move:`, though the JSON field is still
+  `moved`.
 - `Place::parents` names a table among its own parents when it references
   itself (#707, PR #708). `Place::foreign_keys` names the foreign keys a
   place enforces, and none when it does not, which is the default (#715,
