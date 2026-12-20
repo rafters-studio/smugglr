@@ -32,7 +32,7 @@ use std::sync::Arc;
 use smugglr_core::change::op;
 use smugglr_core::hex::hex;
 use smugglr_core::plan::{Hashes, Plan, Side, SyncMode, Write, not_read_back};
-use smugglr_core::record::{self, Record};
+use smugglr_core::record::{self, Record, Refused};
 use smugglr_core::row_hash::row_hash;
 use smugglr_core::steering::further_on;
 use smugglr_core::weight::DEFAULT_MAX_VALUE;
@@ -40,7 +40,8 @@ use smugglr_memory::{Files, Store};
 use smugglr_place::{Place, Table};
 
 use super::{
-    CHUNK, Error, Options, changes, ignore, key_of, limit, parents_first, read_hashes, shape,
+    CHUNK, Error, Options, Wrote, changes, cut_off, ignore, key_of, limit, parents_first,
+    read_hashes, shape, would_carry,
 };
 
 type Key = Vec<String>;
@@ -115,48 +116,71 @@ pub(crate) fn sync(
         .iter()
         .any(|(_, _, planned)| matches!(planned, Plan::Stop { .. }));
     let dry = options.dryrun || halted;
-    let mut done = BTreeMap::new();
-    for (table, _, planned) in &plans {
-        done.insert(table.name.clone(), record::table(planned, dry));
-    }
+    let max_value = options.max_value.unwrap_or(DEFAULT_MAX_VALUE);
     if dry {
+        let mut done = BTreeMap::new();
+        let mut would = Wrote::new(max_value);
+        for (table, _, planned) in &plans {
+            done.insert(table.name.clone(), record::table(planned, dry));
+            // A dry run names what it would refuse for its value, as b48's
+            // does.
+            if options.dryrun
+                && let Plan::Move { writes, .. } = planned
+            {
+                would_carry(table, source, target, writes, &mut would)?;
+            }
+        }
         // A halt is no preview: the run stopped, and a table it would have
         // written is named as what would move, since nothing did
         // (FR-SMUGGLR-060).
-        return Ok(Record::new(done, ignored, options.dryrun, None));
+        let mut record = Record::new(done, ignored, options.dryrun, None);
+        record.refused = would.refused;
+        return Ok(record);
     }
-    let max_value = options.max_value.unwrap_or(DEFAULT_MAX_VALUE);
-    let mut made: BTreeMap<String, Vec<Write>> = BTreeMap::new();
-    let mut mismatched: BTreeMap<String, Vec<Key>> = BTreeMap::new();
-    let mut order = Vec::new();
-    for (table, _, planned) in parents_first(plans, &[], &mut *source, &mut *target)?.plans {
-        if let Plan::Move { writes, .. } = planned {
-            let (to_target, to_source): (Vec<Write>, Vec<Write>) = writes
-                .into_iter()
-                .partition(|write| write.side == Side::Target);
-            let (wrote, unread) =
-                carry_both(&table, source, target, &to_target, &to_source, max_value)?;
-            made.entry(table.name.clone()).or_default().extend(wrote);
-            mismatched
-                .entry(table.name.clone())
-                .or_default()
-                .extend(unread);
-        }
-        order.push(table);
-    }
+    let mut done = BTreeMap::new();
+    let mut carried = Carried::default();
     let mut unmatched = false;
-    for table in &order {
-        let moved = Plan::Move {
-            writes: made.remove(&table.name).unwrap_or_default(),
-            memory: Hashes::new(),
+    for (table, _, planned) in parents_first(plans, &[], &mut *source, &mut *target)?.plans {
+        let writes = match planned {
+            Plan::Move { writes, .. } => writes,
+            Plan::Stop { .. } => Vec::new(),
         };
-        done.insert(table.name.clone(), record::table(&moved, false));
-        let unread = mismatched.remove(&table.name).unwrap_or_default();
-        if !unread.is_empty() {
-            unmatched = true;
-            done.insert(table.name.clone(), record::not_read_back(unread));
+        let (to_target, to_source): (Vec<Write>, Vec<Write>) = writes
+            .into_iter()
+            .partition(|write| write.side == Side::Target);
+        let run = carry(&table, source, target, &to_target, max_value, &mut carried)
+            .and_then(|()| carry(&table, target, source, &to_source, max_value, &mut carried));
+        let made = std::mem::take(&mut carried.made);
+        if let Err(cause) = run {
+            if !carried.begun {
+                return Err(cause);
+            }
+            // Once a write is sent a row may have been written: as on b48,
+            // the record keeps the tables finished and stops the one being
+            // written, naming the rows it wrote (FR-SMUGGLR-060).
+            let keys = made.into_iter().map(|write| write.key).collect();
+            done.insert(table.name.clone(), record::lost(keys, &cause.to_string()));
+            let mut record = Record::new(done, ignored, false, None);
+            record.refused = carried.refused;
+            return Err(cut_off(record, cause));
         }
+        let unread = std::mem::take(&mut carried.unread);
+        let entry = if unread.is_empty() {
+            record::table(
+                &Plan::Move {
+                    writes: made,
+                    memory: Hashes::new(),
+                },
+                false,
+            )
+        } else {
+            unmatched = true;
+            record::not_read_back(unread)
+        };
+        done.insert(table.name.clone(), entry);
     }
+    let mut record = Record::new(done, ignored, false, None);
+    record.refused = carried.refused;
     // The cursor moves only after a run whose every row read back as written.
     if !unmatched {
         cursors.extend(tops);
@@ -166,9 +190,15 @@ pub(crate) fn sync(
                 let _ = writeln!(text, "{table}\t{value}");
                 text
             });
-        store.replace(&path, &text)?;
+        if let Err(err) = store.replace(&path, &text) {
+            return Err(if record.wrote() {
+                cut_off(record, err.into())
+            } else {
+                err.into()
+            });
+        }
     }
-    Ok(Record::new(done, ignored, false, None))
+    Ok(record)
 }
 
 /// The folder of the pair of places at addresses `a` and `b`, named as
@@ -329,48 +359,212 @@ fn stamps(
     Ok(found)
 }
 
-/// [`carry`] each way: `to_target` from the source, then `to_source` from the
-/// target.
-fn carry_both(
-    table: &Table,
-    source: &mut dyn Place,
-    target: &mut dyn Place,
-    to_target: &[Write],
-    to_source: &[Write],
-    max_value: u64,
-) -> Result<(Vec<Write>, Vec<Key>), Error> {
-    let (mut made, mut mismatched) = carry(table, source, target, to_target, max_value)?;
-    let (made_back, mismatched_back) = carry(table, target, source, to_source, max_value)?;
-    made.extend(made_back);
-    mismatched.extend(mismatched_back);
-    Ok((made, mismatched))
+/// What a run has carried so far, kept as it goes so a run that cannot go
+/// on can say what it wrote.
+#[derive(Debug, Default)]
+struct Carried {
+    /// A write was sent: from here on a row may have been written, even when
+    /// no write has answered yet.
+    begun: bool,
+    /// The writes the place answered as made in the table being written.
+    made: Vec<Write>,
+    /// The keys of the rows in that table that did not read back as written.
+    unread: Vec<Key>,
+    /// The rows not moved for a value over the value limit.
+    refused: Vec<Refused>,
 }
 
-/// Writes `writes` in `to` with `from`'s copy of each row, reads back every
-/// row written, and returns the writes made and the keys of the rows that
-/// did not read back as written.
+/// Writes `writes` in `to` with `from`'s copy of each row and reads back
+/// every row written, noting in `carried` each write made, each row that
+/// did not read back as written, and each row refused for its value.
 fn carry(
     table: &Table,
     from: &mut dyn Place,
     to: &mut dyn Place,
     writes: &[Write],
     max_value: u64,
-) -> Result<(Vec<Write>, Vec<Key>), Error> {
-    let (mut made_all, mut mismatched) = (Vec::new(), Vec::new());
+    carried: &mut Carried,
+) -> Result<(), Error> {
     for writes in writes.chunks(CHUNK) {
         let (limit, place) = limit(from, to, max_value);
         let place = place.to_owned();
-        let (changes, _) = changes(table, from, writes, (limit, &place))?;
+        let (changes, refused) = changes(table, from, writes, (limit, &place))?;
+        carried.refused.extend(refused);
+        carried.begun |= !changes.is_empty();
         let made = to.write(table, &changes)?;
         let made_keys: HashSet<&Key> = made.iter().collect();
-        let written: Vec<Write> = writes
-            .iter()
-            .filter(|write| made_keys.contains(&write.key))
-            .cloned()
-            .collect();
+        let start = carried.made.len();
+        carried.made.extend(
+            writes
+                .iter()
+                .filter(|write| made_keys.contains(&write.key))
+                .cloned(),
+        );
         let read_back = read_hashes(table, to, &made)?;
-        mismatched.extend(not_read_back(&written, &read_back));
-        made_all.extend(written);
+        carried
+            .unread
+            .extend(not_read_back(&carried.made[start..], &read_back));
     }
-    Ok((made_all, mismatched))
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use rusqlite::Connection;
+    use smugglr_core::change::Change;
+    use smugglr_core::record::Table as Entry;
+    use smugglr_memory::{Error as MemoryError, Files, Store};
+    use smugglr_place::{Error as PlaceError, Key, LocalFile, Place, Table};
+
+    use super::super::{Engine, Error, Options, sync};
+
+    /// A target that drops its connection once it has answered `writes`
+    /// writes: every later call fails, the read-back of the last write
+    /// among them.
+    #[derive(Debug)]
+    struct Dropping {
+        file: LocalFile,
+        writes: usize,
+    }
+
+    impl Dropping {
+        fn answer(&self) -> Result<(), PlaceError> {
+            if self.writes == 0 {
+                Err(PlaceError::Adapter("the connection dropped".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Place for Dropping {
+        fn address(&self) -> &str {
+            self.file.address()
+        }
+        fn value_limit(&self) -> u64 {
+            self.file.value_limit()
+        }
+        fn tables(&mut self) -> Result<Vec<Table>, PlaceError> {
+            self.answer()?;
+            self.file.tables()
+        }
+        fn hashes(&mut self, table: &Table) -> Result<Vec<(Key, [u8; 16])>, PlaceError> {
+            self.answer()?;
+            self.file.hashes(table)
+        }
+        fn rows(&mut self, table: &Table, keys: &[Key]) -> Result<Vec<Vec<String>>, PlaceError> {
+            self.answer()?;
+            self.file.rows(table, keys)
+        }
+        fn write(&mut self, table: &Table, changes: &[Change]) -> Result<Vec<Key>, PlaceError> {
+            self.answer()?;
+            self.writes -= 1;
+            self.file.write(table, changes)
+        }
+    }
+
+    /// A store that cannot replace a file, so the cursor is never kept.
+    #[derive(Debug)]
+    struct NoCursor(Files);
+
+    impl Store for NoCursor {
+        fn read(&self, path: &str) -> Result<Option<String>, MemoryError> {
+            self.0.read(path)
+        }
+        fn replace(&self, _: &str, _: &str) -> Result<(), MemoryError> {
+            Err(MemoryError::Store("the disk is full".to_owned()))
+        }
+        fn append(&self, path: &str, text: &str) -> Result<(), MemoryError> {
+            self.0.append(path, text)
+        }
+        fn remove(&self, path: &str) -> Result<(), MemoryError> {
+            self.0.remove(path)
+        }
+    }
+
+    /// A fresh folder holding a source with rows in `a` and `b` and an
+    /// empty target of the same shape.
+    fn folder(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let folder =
+            std::env::temp_dir().join(format!("smugglr-2jz-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder)?;
+        let shape = "CREATE TABLE a (id TEXT PRIMARY KEY); CREATE TABLE b (id TEXT PRIMARY KEY);";
+        Connection::open(folder.join("source.db"))?.execute_batch(&format!(
+            "{shape} INSERT INTO a VALUES ('a1'), ('a2'); INSERT INTO b VALUES ('b1');"
+        ))?;
+        Connection::open(folder.join("target.db"))?.execute_batch(shape)?;
+        Ok(folder)
+    }
+
+    fn held(path: &Path, table: &str) -> Result<Vec<Vec<String>>, Box<dyn std::error::Error>> {
+        Ok(Connection::open(path)?
+            .prepare(&format!("SELECT quote(id) FROM {table} ORDER BY id"))?
+            .query_map([], |row| Ok(vec![row.get::<_, String>(0)?]))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// A run that loses its target after writing keeps the table it finished
+    /// and stops the one it was writing, naming the rows it wrote there
+    /// (FR-SMUGGLR-060, #703).
+    #[test]
+    fn a_run_that_wrote_then_lost_its_target_names_what_it_wrote()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = folder("lost")?;
+        let mut source = LocalFile::open(folder.join("source.db"))?;
+        let mut target = Dropping {
+            file: LocalFile::open(folder.join("target.db"))?,
+            writes: 2,
+        };
+        let options = Options {
+            config_dir: Some(folder.join("config")),
+            engine: Engine::TwoJzGte,
+            ..Options::default()
+        };
+        let run = sync(&mut source, &mut target, &options);
+        let Err(Error::CutOff { record, cause }) = run else {
+            return Err(format!("{run:?}").into());
+        };
+        assert!(cause.to_string().contains("dropped"), "{cause}");
+        assert!(
+            matches!(&record.tables["a"], Entry::Moved(moves) if moves.to_target == 2),
+            "{record:?}"
+        );
+        let Entry::Stopped { rows, .. } = &record.tables["b"] else {
+            return Err(format!("{record:?}").into());
+        };
+        let named: Vec<Vec<String>> = rows.iter().map(|key| key.0.clone()).collect();
+        drop((source, target));
+        assert_eq!(named, held(&folder.join("target.db"), "b")?);
+        assert_eq!(named, [["'b1'"]]);
+        let _ = std::fs::remove_dir_all(&folder);
+        Ok(())
+    }
+
+    /// A run that wrote and then cannot keep its cursor is not done, and its
+    /// record says what it wrote (FR-SMUGGLR-060, #703).
+    #[test]
+    fn a_run_that_wrote_then_could_not_keep_its_cursor_says_what_it_wrote()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = folder("cursor")?;
+        let mut source = LocalFile::open(folder.join("source.db"))?;
+        let mut target = LocalFile::open(folder.join("target.db"))?;
+        let options = Options {
+            memory: Some(Arc::new(NoCursor(Files::new(folder.join("config"))))),
+            engine: Engine::TwoJzGte,
+            ..Options::default()
+        };
+        let run = sync(&mut source, &mut target, &options);
+        let Err(Error::CutOff { record, .. }) = run else {
+            return Err(format!("{run:?}").into());
+        };
+        assert!(record.wrote(), "{record:?}");
+        assert!(matches!(&record.tables["b"], Entry::Moved(_)), "{record:?}");
+        drop((source, target));
+        let _ = std::fs::remove_dir_all(&folder);
+        Ok(())
+    }
 }

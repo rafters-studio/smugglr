@@ -2,7 +2,7 @@
 //! `quote()` text, as D1 cannot past its 2,000,000-byte strings: a sync
 //! refuses and names the value over the service's value limit, and moves
 //! every other row, instead of the service failing the whole read
-//! (FR-SMUGGLR-071 rev 11).
+//! (FR-SMUGGLR-071 rev 11), on either engine (#703).
 
 use std::path::PathBuf;
 
@@ -11,6 +11,7 @@ use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value as Json, json};
 use smugglr::{Options, sync};
 use smugglr_place::{HttpSql, LocalFile, Transport};
+use smugglr_sync::Engine;
 
 /// The longest string the service builds, as D1's limit.
 const STRINGS: usize = 1_000_000;
@@ -97,39 +98,42 @@ impl Transport for Small {
 #[test]
 fn a_value_a_service_cannot_quote_is_refused_and_named_and_the_rest_moves()
 -> Result<(), Box<dyn std::error::Error>> {
-    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("http-sql-limit-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder)?;
-    let shape = "CREATE TABLE files (id TEXT PRIMARY KEY, data BLOB);";
-    let service = Connection::open(folder.join("service.db"))?;
-    // A 700 kB blob, whose quote() text is 1.4 MB: more than the service's
-    // strings.
-    service.execute_batch(&format!(
-        "{shape} INSERT INTO files VALUES ('big', randomblob(700000)), ('small', X'01');"
-    ))?;
-    Connection::open(folder.join("file.db"))?.execute_batch(shape)?;
-    let mut remote = HttpSql::through("http://small.example/", Box::new(Small(service)));
-    let mut file = LocalFile::open(folder.join("file.db"))?;
-    let options = Options {
-        config_dir: Some(folder.join("config")),
-        ..Options::default()
-    };
-    let record = sync(&mut remote, &mut file, &options)?;
-    let named: Vec<String> = record.refused.iter().map(ToString::to_string).collect();
-    assert_eq!(named.len(), 1, "{record}");
-    assert!(
-        named[0].contains("refused: files big: a value of 700000 bytes in data")
-            && named[0].contains("value limit of 475000 bytes for http://small.example/"),
-        "{}",
-        named[0]
-    );
-    let held: Vec<String> = Connection::open(folder.join("file.db"))?
-        .prepare("SELECT id FROM files")?
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    assert_eq!(held, ["small"]);
-    drop(file);
-    let _ = std::fs::remove_dir_all(&folder);
+    for (name, engine) in [("b48", Engine::B48), ("2jz-gte", Engine::TwoJzGte)] {
+        let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("http-sql-limit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder)?;
+        let shape = "CREATE TABLE files (id TEXT PRIMARY KEY, data BLOB);";
+        let service = Connection::open(folder.join("service.db"))?;
+        // A 700 kB blob, whose quote() text is 1.4 MB: more than the
+        // service's strings.
+        service.execute_batch(&format!(
+            "{shape} INSERT INTO files VALUES ('big', randomblob(700000)), ('small', X'01');"
+        ))?;
+        Connection::open(folder.join("file.db"))?.execute_batch(shape)?;
+        let mut remote = HttpSql::through("http://small.example/", Box::new(Small(service)));
+        let mut file = LocalFile::open(folder.join("file.db"))?;
+        let options = Options {
+            config_dir: Some(folder.join("config")),
+            engine,
+            ..Options::default()
+        };
+        let record = sync(&mut remote, &mut file, &options)?;
+        let named: Vec<String> = record.refused.iter().map(ToString::to_string).collect();
+        assert_eq!(named.len(), 1, "{name}: {record}");
+        assert!(
+            named[0].contains("refused: files big: a value of 700000 bytes in data")
+                && named[0].contains("value limit of 475000 bytes for http://small.example/"),
+            "{name}: {}",
+            named[0]
+        );
+        let held: Vec<String> = Connection::open(folder.join("file.db"))?
+            .prepare("SELECT id FROM files")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(held, ["small"], "{name}");
+        drop(file);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
     Ok(())
 }
