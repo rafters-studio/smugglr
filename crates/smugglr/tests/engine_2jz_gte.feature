@@ -1,6 +1,6 @@
 # Generated from the legion requirement. Do not hand-edit this file.
-# FR-SMUGGLR-087 rev 4 holds the 2jz-gte engine's scenarios; these are the criteria #697 traces to.
-Feature: the 2jz-gte engine compares the two places and keeps one cursor per table, beside b48 (FR-SMUGGLR-087)
+# FR-SMUGGLR-087 rev 6 holds the 2jz-gte engine's scenarios; the one left out, the default engine, is #696.
+Feature: the 2jz-gte engine compares the two places and keeps one cursor per table, last_sync in the config, beside b48 (FR-SMUGGLR-087)
 
   @criterion-01a233fe-6375-7f49-a53b-2654cae5ffa4 @module-sync
   Scenario: rows added and edited in the source reach the target
@@ -41,11 +41,12 @@ Feature: the 2jz-gte engine compares the two places and keeps one cursor per tab
     Then both places hold the source's copy of that row
 
   @criterion-01a233fe-637b-7bee-bfad-bb15ded6ab36 @module-sync
-  Scenario: nothing is kept between runs but a cursor for each table
+  Scenario: nothing is kept between runs but a last_sync for each table, in the config
     Given two places synced on the 2jz-gte engine, with a steering column named
     When the agent looks at what smugglr keeps for the pair
-    Then it holds one line for each table with a steering column
-    And it holds no key of any row
+    Then the config holds one last_sync for each table with a steering column, under the two places
+    And smugglr keeps no other file for the pair
+    And nothing it keeps holds the key of any row
 
   @criterion-01a233fe-637c-7b60-bdcd-db4778b609d1 @module-sync
   Scenario: a lost cursor costs a full read and nothing else
@@ -82,3 +83,56 @@ Feature: the 2jz-gte engine compares the two places and keeps one cursor per tab
     When the agent runs smugglr sync on two places
     Then smugglr exits 2 before reading either place
     And the error names 2jz-gte and b48
+
+  @criterion-01a2a545-3a2f-721f-bf6f-775e7eb6d1c7 @module-sync
+  Scenario: a row added with no steering value is carried
+    Given two places synced on the 2jz-gte engine, with a steering column named
+    And a row with no steering value is then added in the source
+    When the agent runs smugglr sync on them
+    Then both places hold the same rows
+
+  @criterion-01a2a545-3a31-7680-b443-69eab301765e @module-sync
+  Scenario: an edit that clears the steering value is never passed over or overwritten
+    Given two places synced on the 2jz-gte engine, with a steering column named
+    And a row is then edited in the source and its steering value cleared
+    When the agent runs smugglr sync on them
+    Then the record names that row as stopped
+    And each place holds its own copy of that row
+
+  @criterion-01a2a545-3a34-7768-8a68-bd1a55dd85a5 @module-sync
+  Scenario: the record says why a table was read whole
+    Given two places synced on the 2jz-gte engine, with a steering column named
+    And a row with no steering value is then added in the source
+    When the agent runs smugglr sync on them
+    Then the record says that table was read whole because a row has no steering value
+    And the config holds no last_sync for that table
+
+  @criterion-01a2a545-3a36-74b7-819d-a3f1b1afc14a @module-sync
+  Scenario: last_sync set back has rows read again
+    Given two places synced on the 2jz-gte engine, with a steering column named
+    And a row stamped behind last_sync is then added in the source
+    And that table's last_sync is set back to before that row
+    When the agent runs smugglr sync on them
+    Then both places hold the same rows
+
+  @criterion-01a2a545-3a39-78d6-8740-560d8ffcff50 @module-sync
+  Scenario: the rest of the config is left as it was
+    Given a config holding settings and comments the person wrote
+    When the agent runs smugglr sync on two places on the 2jz-gte engine, with a steering column named
+    Then every line the person wrote is in the config unchanged
+
+  @criterion-01a2b8d7-48fc-7366-a435-3395ec130f31 @module-sync
+  Scenario: a last_sync that is not a timestamp costs a full read
+    Given two places synced on the 2jz-gte engine, with a steering column named
+    And rows are then edited in the source and that table's last_sync is set to text that is not a timestamp
+    When the agent runs smugglr sync on them
+    Then both places hold the same rows
+
+  @criterion-01a2b8d7-48fe-7b7d-85ad-bf86e0646839 @module-sync
+  Scenario: a row stamped in the future hides no other row
+    Given two places synced on the 2jz-gte engine, with a steering column named
+    And a row stamped later than now is then added in the source and synced
+    And a row stamped now is then added in the target
+    When the agent runs smugglr sync on them
+    Then both places hold the same rows
+    And the config holds no last_sync later than now

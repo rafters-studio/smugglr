@@ -9,13 +9,19 @@
 //! between them follow `--sync-mode`, and under `stop` or `last` halt the
 //! whole run before a row is written.
 //!
-//! The one thing kept between runs is a cursor per table: the furthest
-//! steering value either place held when the last done run began. With it, a
-//! run asks each place only for the rows at or past the cursor and looks each
-//! one up by key in the other place. Without it the run reads every row's
-//! hash. Every place is asked the same statements and the engine does the
-//! hashing, so no kind of place is better served than another. A lost cursor
-//! costs one full read and never a wrong answer.
+//! The one thing kept between runs is a cursor per table, `last_sync` in the
+//! config file: the furthest steering value either place held when the last
+//! done run began. With it, a run asks each place only for the rows at or
+//! past the cursor and looks each one up by key in the other place. Without
+//! it the run reads every row's hash. Every place is asked the same
+//! statements and the engine does the hashing, so no kind of place is better
+//! served than another. A lost cursor costs one full read and never a wrong
+//! answer.
+//!
+//! A cursor is trusted only when it is a timestamp not later than now, and
+//! only for a table where every row has a steering value: a row with none is
+//! never at or past anything, so a table that holds one is read whole on
+//! every run, keeps no cursor, and is named in the record (#705).
 //!
 //! A delete is data: a row the person marks, in a column of their
 //! own, is an edit and travels as one. The steering setting may name several
@@ -26,28 +32,21 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt::Write as _;
-use std::sync::Arc;
 
 use smugglr_core::change::op;
-use smugglr_core::hex::hex;
 use smugglr_core::plan::{Hashes, Plan, Side, SyncMode, Write, not_read_back};
-use smugglr_core::record::{self, Record, Refused};
-use smugglr_core::row_hash::row_hash;
+use smugglr_core::record::{self, NO_STEERING_VALUE, Record, Refused};
 use smugglr_core::steering::further_on;
 use smugglr_core::weight::DEFAULT_MAX_VALUE;
-use smugglr_memory::{Files, Store};
 use smugglr_place::{Place, Table};
 
+use super::last_sync::{self, Cursors, trusted};
 use super::{
     CHUNK, Error, Options, Wrote, changes, cut_off, ignore, key_of, limit, parents_first,
-    read_hashes, shape, would_carry,
+    read_hashes, shape, store, would_carry,
 };
 
 type Key = Vec<String>;
-
-/// The file, in the pair's folder, that holds each table's cursor.
-const CURSORS: &str = "cursors";
 
 /// Syncs `source` and `target` once on the 2jz-gte engine.
 #[allow(clippy::too_many_lines)] // One run, top to bottom, as the operator locked it.
@@ -60,28 +59,20 @@ pub(crate) fn sync(
     let (every, mut ignored) = ignore.split(source.tables()?, |table| &table.name);
     let (theirs_every, ignored_there) = ignore.split(target.tables()?, |table| &table.name);
     ignored.extend(ignored_there);
-    let store: Arc<dyn Store> = match (&options.memory, &options.config_dir) {
-        (Some(store), _) => Arc::clone(store),
-        (None, Some(dir)) => Arc::new(Files::new(dir)),
-        (None, None) => Arc::new(Files::new(
-            smugglr_memory::config_dir().ok_or(Error::NoConfigDir)?,
-        )),
-    };
-    let path = format!("{}/{CURSORS}", pair(source.address(), target.address()));
-    let kept = store.read(&path)?;
+    let store = store(options)?;
+    let pair = last_sync::pair(source.address(), target.address());
+    let kept = last_sync::read(&*store, &pair)?;
     if let Some(mismatch) = shape::check(source.address(), target.address(), &every, &theirs_every)?
     {
-        return Ok(Record::shape_mismatch(mismatch, ignored, kept.is_none()));
+        return Ok(Record::shape_mismatch(mismatch, ignored, kept.is_empty()));
     }
-    let mut cursors: BTreeMap<String, String> = kept
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(table, value)| (table.to_owned(), value.to_owned()))
-        .collect();
     let named = |table: &Table| options.tables.is_empty() || options.tables.contains(&table.name);
     let mut plans = Vec::new();
-    let mut tops = BTreeMap::new();
+    // What the run leaves in the config, once done, and what it takes out
+    // before it writes a row.
+    let mut tops = Cursors::new();
+    let mut untrue = Cursors::new();
+    let mut read_whole = BTreeMap::new();
     for table in every.into_iter().filter(named) {
         if !theirs_every.iter().any(|other| other.name == table.name) {
             continue;
@@ -95,10 +86,23 @@ pub(crate) fn sync(
             .filter(|column| table.columns.iter().any(|c| c == column))
             .map(str::to_owned)
             .collect();
-        let cursor = cursors.get(&table.name).cloned();
-        let (here, there, top) = read(&table, &columns, cursor.as_deref(), source, target)?;
-        if let Some(top) = top {
-            tops.insert(table.name.clone(), top);
+        let held = kept.get(&table.name);
+        let cursor = held
+            .and_then(Option::as_deref)
+            .filter(|cursor| !columns.is_empty() && trusted(cursor));
+        let Read {
+            here,
+            there,
+            top,
+            valueless,
+        } = read(&table, &columns, cursor, source, target)?;
+        if valueless {
+            read_whole.insert(table.name.clone(), NO_STEERING_VALUE.to_owned());
+        }
+        if let Some(top) = top.filter(|top| !valueless && trusted(top)) {
+            tops.insert(table.name.clone(), Some(top));
+        } else if held.is_some() && !columns.is_empty() && (valueless || cursor.is_none()) {
+            untrue.insert(table.name.clone(), None);
         }
         let planned = classify(
             &table,
@@ -135,8 +139,13 @@ pub(crate) fn sync(
         // (FR-SMUGGLR-060).
         let mut record = Record::new(done, ignored, options.dryrun, None);
         record.refused = would.refused;
+        record.read_whole = read_whole;
+        if !options.dryrun {
+            last_sync::keep(&*store, &pair, &untrue)?;
+        }
         return Ok(record);
     }
+    last_sync::keep(&*store, &pair, &untrue)?;
     let mut done = BTreeMap::new();
     let mut carried = Carried::default();
     let mut unmatched = false;
@@ -162,6 +171,7 @@ pub(crate) fn sync(
             done.insert(table.name.clone(), record::lost(keys, &cause.to_string()));
             let mut record = Record::new(done, ignored, false, None);
             record.refused = carried.refused;
+            record.read_whole = read_whole;
             return Err(cut_off(record, cause));
         }
         let unread = std::mem::take(&mut carried.unread);
@@ -181,52 +191,55 @@ pub(crate) fn sync(
     }
     let mut record = Record::new(done, ignored, false, None);
     record.refused = carried.refused;
+    record.read_whole = read_whole;
     // The cursor moves only after a run whose every row read back as written.
-    if !unmatched {
-        cursors.extend(tops);
-        let text = cursors
-            .iter()
-            .fold(String::new(), |mut text, (table, value)| {
-                let _ = writeln!(text, "{table}\t{value}");
-                text
-            });
-        if let Err(err) = store.replace(&path, &text) {
-            return Err(if record.wrote() {
-                cut_off(record, err.into())
-            } else {
-                err.into()
-            });
-        }
+    if !unmatched && let Err(err) = last_sync::keep(&*store, &pair, &tops) {
+        return Err(if record.wrote() {
+            cut_off(record, err)
+        } else {
+            err
+        });
     }
     Ok(record)
 }
 
-/// The folder of the pair of places at addresses `a` and `b`, named as
-/// memory names it.
-fn pair(a: &str, b: &str) -> String {
-    let (first, second) = if a <= b { (a, b) } else { (b, a) };
-    hex(&row_hash(&[first, second]))
+/// What a run read of one table.
+struct Read {
+    /// The source's hashes.
+    here: Hashes,
+    /// The target's.
+    there: Hashes,
+    /// The furthest value either place holds.
+    top: Option<String>,
+    /// A row in either place has a value in none of the steering columns.
+    valueless: bool,
 }
 
-/// Each place's hashes for the table, and the cursor a done run leaves:
-/// the furthest value either place holds. With a cursor, only the rows at or
-/// past it in either place are read, each looked up by key in the other, and
-/// the furthest value is the furthest among them, so the table is read once.
-/// Without one, the furthest value is asked for before any row is read, so a
-/// row written during the run is at or past the cursor the run leaves, and
-/// then every row is read.
+/// Each place's hashes for the table, and the cursor a done run leaves: the
+/// furthest value either place holds. With a cursor, only the rows at or past
+/// it in either place are read, each looked up by key in the other, and the
+/// furthest value is the furthest among them, so the table is read once. The
+/// same statement returns any row the cursor says nothing of, one with no
+/// steering value or with another form of timestamp; such a table is then
+/// read whole, as one without a cursor is. There the furthest value is asked
+/// for before any row is read, so a row written during the run is at or past
+/// the cursor the run leaves.
 fn read(
     table: &Table,
     columns: &[String],
     cursor: Option<&str>,
     source: &mut dyn Place,
     target: &mut dyn Place,
-) -> Result<(Hashes, Hashes, Option<String>), Error> {
-    if let Some(cursor) = cursor.filter(|_| !columns.is_empty()) {
+) -> Result<Read, Error> {
+    let mut valueless = false;
+    if let Some(cursor) = cursor {
         let (mut here, mut there) = (Hashes::new(), Hashes::new());
         let mut top = cursor.to_owned();
+        let mut behind = false;
         let mut take = |rows: Vec<(Key, [u8; 16], String)>, hashes: &mut Hashes| {
             for (key, hash, furthest) in rows {
+                valueless |= furthest == "NULL";
+                behind |= further_on(&furthest, cursor) == Ordering::Less;
                 if further_on(&furthest, &top) == Ordering::Greater {
                     top = furthest;
                 }
@@ -235,33 +248,40 @@ fn read(
         };
         take(source.hashes_from(table, columns, cursor)?, &mut here);
         take(target.hashes_from(table, columns, cursor)?, &mut there);
-        let absent = |from: &Hashes, of: &Hashes| -> Vec<Key> {
-            from.keys()
-                .filter(|key| !of.contains_key(*key))
-                .cloned()
-                .collect()
-        };
-        let (ask_target, ask_source) = (absent(&here, &there), absent(&there, &here));
-        there.extend(read_hashes(table, target, &ask_target)?);
-        here.extend(read_hashes(table, source, &ask_source)?);
-        return Ok((here, there, Some(top)));
+        if !behind {
+            let absent = |from: &Hashes, of: &Hashes| -> Vec<Key> {
+                from.keys()
+                    .filter(|key| !of.contains_key(*key))
+                    .cloned()
+                    .collect()
+            };
+            let (ask_target, ask_source) = (absent(&here, &there), absent(&there, &here));
+            there.extend(read_hashes(table, target, &ask_target)?);
+            here.extend(read_hashes(table, source, &ask_source)?);
+            return Ok(Read {
+                here,
+                there,
+                top: Some(top),
+                valueless,
+            });
+        }
     }
-    let top = if columns.is_empty() {
-        None
-    } else {
-        [
-            source.furthest(table, columns)?,
-            target.furthest(table, columns)?,
-        ]
-        .into_iter()
-        .flatten()
-        .max_by(|a, b| further_on(a, b))
-    };
-    Ok((
-        source.hashes(table)?.into_iter().collect(),
-        target.hashes(table)?.into_iter().collect(),
+    let mut top = None;
+    if !columns.is_empty() {
+        let (ours, lacking) = source.furthest(table, columns)?;
+        let (theirs, lacking_too) = target.furthest(table, columns)?;
+        valueless |= lacking || lacking_too;
+        top = [ours, theirs]
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| further_on(a, b));
+    }
+    Ok(Read {
+        here: source.hashes(table)?.into_iter().collect(),
+        there: target.hashes(table)?.into_iter().collect(),
         top,
-    ))
+        valueless,
+    })
 }
 
 /// What the run does to the table: the engine's groups, as writes.
@@ -415,7 +435,8 @@ mod tests {
 
     use rusqlite::Connection;
     use smugglr_core::change::Change;
-    use smugglr_core::record::Table as Entry;
+    use smugglr_core::record::{NO_STEERING_VALUE, Record, Table as Entry};
+    use smugglr_core::steering::Steering;
     use smugglr_memory::{Error as MemoryError, Files, Store};
     use smugglr_place::{Error as PlaceError, Key, LocalFile, Place, Table};
 
@@ -464,6 +485,310 @@ mod tests {
             self.writes -= 1;
             self.file.write(table, changes)
         }
+    }
+
+    /// A file that keeps every question it is asked about rows.
+    #[derive(Debug)]
+    struct Asked {
+        file: LocalFile,
+        asked: Vec<String>,
+    }
+
+    impl Place for Asked {
+        fn address(&self) -> &str {
+            self.file.address()
+        }
+        fn tables(&mut self) -> Result<Vec<Table>, PlaceError> {
+            self.file.tables()
+        }
+        fn hashes(&mut self, table: &Table) -> Result<Vec<(Key, [u8; 16])>, PlaceError> {
+            self.asked.push(format!("every row of {}", table.name));
+            self.file.hashes(table)
+        }
+        fn select(&mut self, sql: &str, params: &[String]) -> Result<Vec<Vec<String>>, PlaceError> {
+            self.asked.push(sql.to_owned());
+            self.file.select(sql, params)
+        }
+        fn rows(&mut self, table: &Table, keys: &[Key]) -> Result<Vec<Vec<String>>, PlaceError> {
+            self.asked.push(format!("{} rows by key", keys.len()));
+            self.file.rows(table, keys)
+        }
+        fn write(&mut self, table: &Table, changes: &[Change]) -> Result<Vec<Key>, PlaceError> {
+            self.file.write(table, changes)
+        }
+    }
+
+    /// One pair of files, each table `notes (id, body, at)`, and its config.
+    struct Pair {
+        folder: PathBuf,
+        source: Asked,
+        target: Asked,
+    }
+
+    impl Pair {
+        /// `column` is `at`'s type, `rows` what both files hold.
+        fn new(name: &str, column: &str, rows: &str) -> Result<Self, Box<dyn std::error::Error>> {
+            let folder =
+                std::env::temp_dir().join(format!("smugglr-pair-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(folder.join("config"))?;
+            let open = |file: &str| -> Result<Asked, Box<dyn std::error::Error>> {
+                Connection::open(folder.join(file))?.execute_batch(&format!(
+                    "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT, at {column}); \
+                     INSERT INTO notes VALUES {rows};"
+                ))?;
+                Ok(Asked {
+                    file: LocalFile::open(folder.join(file))?,
+                    asked: Vec::new(),
+                })
+            };
+            let (source, target) = (open("source.db")?, open("target.db")?);
+            Ok(Self {
+                folder,
+                source,
+                target,
+            })
+        }
+
+        fn run(&mut self, dryrun: bool) -> Result<Record, Error> {
+            self.source.asked.clear();
+            self.target.asked.clear();
+            let options = Options {
+                config_dir: Some(self.folder.join("config")),
+                engine: Engine::TwoJzGte,
+                steering: steering("at"),
+                dryrun,
+                ..Options::default()
+            };
+            sync(&mut self.source, &mut self.target, &options)
+        }
+
+        fn sql(&self, file: &str, sql: &str) -> rusqlite::Result<()> {
+            Connection::open(self.folder.join(file))?.execute_batch(sql)
+        }
+
+        /// The lines the config holds under the pair's heading.
+        fn kept(&self) -> String {
+            std::fs::read_to_string(self.folder.join("config/config.toml"))
+                .unwrap_or_default()
+                .split_once('\n')
+                .map_or_else(String::new, |(_, lines)| lines.to_owned())
+        }
+
+        /// Writes `line` as the only one under the pair's heading.
+        fn keep(&self, line: &str) -> std::io::Result<()> {
+            let config = self.folder.join("config/config.toml");
+            let text = std::fs::read_to_string(&config)?;
+            let heading = text.lines().next().unwrap_or_default();
+            std::fs::write(&config, format!("{heading}\n{line}\n"))
+        }
+
+        fn alike(&self) -> Result<bool, Box<dyn std::error::Error>> {
+            Ok(held(&self.folder.join("source.db"), "notes")?
+                == held(&self.folder.join("target.db"), "notes")?)
+        }
+    }
+
+    impl Drop for Pair {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    fn steering(column: &str) -> Steering {
+        Steering {
+            all: Some(column.to_owned()),
+            ..Steering::default()
+        }
+    }
+
+    const STAMPED: &str = "('n1', 'one', 1700000001), ('n2', 'two', 1700000002)";
+
+    /// With a cursor held and every row stamped, each place is asked one
+    /// question for the table, and the furthest value comes from its answer
+    /// (criterion 01a233fe-6387-74ab-aa74-f4f6dbe66088).
+    #[test]
+    fn a_table_is_read_once_in_each_place_with_a_cursor() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut pair = Pair::new("once", "INTEGER", STAMPED)?;
+        pair.run(false)?;
+        assert_eq!(pair.kept(), "notes = 1700000002\n");
+        pair.run(false)?;
+        for place in [&pair.source, &pair.target] {
+            assert_eq!(place.asked.len(), 1, "{:?}", place.asked);
+            assert!(place.asked[0].contains(">= ?1"), "{:?}", place.asked);
+        }
+        // Rows changed alike in both places move the cursor by that one read.
+        for file in ["source.db", "target.db"] {
+            pair.sql(file, "UPDATE notes SET at = 1700000009 WHERE id = 'n1'")?;
+        }
+        pair.run(false)?;
+        assert_eq!((pair.source.asked.len(), pair.target.asked.len()), (1, 1));
+        assert_eq!(pair.kept(), "notes = 1700000009\n");
+        // A new row costs the other place a look by its key, and its
+        // read-back.
+        pair.sql(
+            "source.db",
+            "INSERT INTO notes VALUES ('n3', 'three', 1700000010)",
+        )?;
+        pair.run(false)?;
+        assert_eq!(pair.target.asked[1..], ["1 rows by key", "1 rows by key"]);
+        assert_eq!(pair.source.asked[1..], ["1 rows by key"]);
+        assert!(pair.alike()?);
+        Ok(())
+    }
+
+    /// A row that lost its stamp stops the run, and the table's cursor goes
+    /// even so: stamped again behind it, the row is still found.
+    #[test]
+    fn a_halted_run_keeps_no_cursor_for_a_table_with_a_row_without_a_value()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut pair = Pair::new("halted", "INTEGER", STAMPED)?;
+        pair.run(false)?;
+        pair.sql(
+            "source.db",
+            "UPDATE notes SET body = 'edited', at = NULL WHERE id = 'n1'",
+        )?;
+        let preview = pair.run(true)?;
+        assert_eq!(preview.read_whole.len(), 1, "{preview:?}");
+        assert_eq!(pair.kept(), "notes = 1700000002\n");
+        let halted = pair.run(false)?;
+        assert!(matches!(halted.tables["notes"], Entry::Stopped { .. }));
+        assert_eq!(halted.read_whole["notes"], NO_STEERING_VALUE);
+        assert_eq!(pair.kept(), "");
+        pair.sql(
+            "source.db",
+            "UPDATE notes SET at = 1700000001 WHERE id = 'n1'",
+        )?;
+        let again = pair.run(false)?;
+        assert!(matches!(again.tables["notes"], Entry::Stopped { .. }));
+        Ok(())
+    }
+
+    /// On a first sync too, with no cursor to ask from.
+    #[test]
+    fn a_first_sync_keeps_no_cursor_for_a_table_with_a_row_without_a_value()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut pair = Pair::new("first", "INTEGER", STAMPED)?;
+        pair.sql(
+            "target.db",
+            "INSERT INTO notes VALUES ('n3', 'three', NULL)",
+        )?;
+        let record = pair.run(false)?;
+        assert_eq!(record.read_whole["notes"], NO_STEERING_VALUE);
+        assert_eq!(pair.kept(), "");
+        assert!(pair.alike()?);
+        Ok(())
+    }
+
+    /// A `last_sync` that is text over a column of numbers, a number over
+    /// one of text, or milliseconds over one of seconds hides no row, and
+    /// the run puts the column's own form back.
+    #[test]
+    fn a_cursor_in_another_form_than_the_column_hides_no_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let text = "('n1', 'one', '2026-01-01 10:00:00'), ('n2', 'two', '2026-01-02 10:00:00')";
+        for (name, column, rows, line, new, top) in [
+            (
+                "int-text",
+                "INTEGER",
+                STAMPED,
+                "\"2026-01-01\"",
+                "1700000003",
+                "1700000003",
+            ),
+            (
+                "int-ms",
+                "INTEGER",
+                STAMPED,
+                "1700000000000",
+                "1700000003",
+                "1700000003",
+            ),
+            (
+                "text-int",
+                "TEXT",
+                text,
+                "3",
+                "'2026-01-03 10:00:00'",
+                "\"2026-01-03 10:00:00\"",
+            ),
+        ] {
+            let mut pair = Pair::new(name, column, rows)?;
+            pair.run(false)?;
+            pair.keep(&format!("notes = {line}"))?;
+            pair.sql(
+                "target.db",
+                &format!("INSERT INTO notes VALUES ('n3', 'three', {new})"),
+            )?;
+            let record = pair.run(false)?;
+            assert!(pair.alike()?, "{name}: {record:?}");
+            assert!(record.read_whole.is_empty(), "{name}: {record:?}");
+            assert_eq!(pair.kept(), format!("notes = {top}\n"), "{name}");
+        }
+        Ok(())
+    }
+
+    /// TOML's own date does not say how the column writes one, a space or a
+    /// `T`, so it is no cursor: a later row of that day is still found.
+    #[test]
+    fn a_date_set_back_without_quotes_hides_no_row() -> Result<(), Box<dyn std::error::Error>> {
+        let rows = "('n1', 'one', '2026-12-21 09:00:00'), ('n2', 'two', '2026-12-22 09:00:00')";
+        for (i, line) in ["2026-12-21 10:00:00", "2026-12-21T10:00:00Z", "2026-12-21"]
+            .iter()
+            .enumerate()
+        {
+            let mut pair = Pair::new(&format!("bare-{i}"), "TEXT", rows)?;
+            pair.run(false)?;
+            pair.keep(&format!("notes = {line}"))?;
+            pair.sql(
+                "source.db",
+                "INSERT INTO notes VALUES ('n3', 'three', '2026-12-21 12:00:00')",
+            )?;
+            pair.run(false)?;
+            assert!(pair.alike()?, "{line}");
+            assert_eq!(pair.kept(), "notes = \"2026-12-22 09:00:00\"\n");
+        }
+        Ok(())
+    }
+
+    /// Seconds with a fraction, as many a program stamps a row: kept as
+    /// `quote()` gives them, whatever digits those are.
+    #[test]
+    fn a_real_cursor_is_kept_and_read_back() -> Result<(), Box<dyn std::error::Error>> {
+        for (i, at) in ["1700000001.1", "1700000001.8518519", "1700000000.4938271"]
+            .iter()
+            .enumerate()
+        {
+            let rows = format!("('n1', 'one', 1700000000.5), ('n2', 'two', {at})");
+            let mut pair = Pair::new(&format!("real-{i}"), "REAL", &rows)?;
+            pair.run(false)?;
+            let kept = pair.kept();
+            assert!(kept.starts_with("notes = 1"), "{kept}");
+            pair.run(false)?;
+            assert_eq!((pair.source.asked.len(), pair.target.asked.len()), (1, 1));
+            assert_eq!(pair.kept(), kept);
+        }
+        Ok(())
+    }
+
+    /// A `last_sync` later than now goes, even when the table's furthest
+    /// value cannot take its place; one the table still agrees with stays.
+    #[test]
+    fn no_cursor_later_than_now_is_kept() -> Result<(), Box<dyn std::error::Error>> {
+        let mut pair = Pair::new("future", "INTEGER", STAMPED)?;
+        pair.run(false)?;
+        pair.sql(
+            "source.db",
+            "INSERT INTO notes VALUES ('n3', 'three', 253402300799)",
+        )?;
+        pair.run(false)?;
+        assert_eq!(pair.kept(), "notes = 1700000002\n");
+        pair.keep("notes = 253402300799")?;
+        pair.run(false)?;
+        assert_eq!(pair.kept(), "");
+        assert!(pair.alike()?);
+        Ok(())
     }
 
     /// A store that cannot replace a file, so the cursor is never kept.
@@ -550,11 +875,16 @@ mod tests {
     fn a_run_that_wrote_then_could_not_keep_its_cursor_says_what_it_wrote()
     -> Result<(), Box<dyn std::error::Error>> {
         let folder = folder("cursor")?;
+        for place in ["source.db", "target.db"] {
+            Connection::open(folder.join(place))?
+                .execute_batch("ALTER TABLE a ADD COLUMN at INTEGER; UPDATE a SET at = 1")?;
+        }
         let mut source = LocalFile::open(folder.join("source.db"))?;
         let mut target = LocalFile::open(folder.join("target.db"))?;
         let options = Options {
             memory: Some(Arc::new(NoCursor(Files::new(folder.join("config"))))),
             engine: Engine::TwoJzGte,
+            steering: steering("at"),
             ..Options::default()
         };
         let run = sync(&mut source, &mut target, &options);

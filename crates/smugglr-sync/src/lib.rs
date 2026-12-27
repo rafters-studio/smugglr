@@ -4,6 +4,7 @@
 //! (FR-SMUGGLR-058).
 
 mod engine_2jz_gte;
+mod last_sync;
 mod shape;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};

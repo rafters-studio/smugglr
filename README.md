@@ -171,21 +171,41 @@ smugglr sync: too much
 
 ### Engine
 
-`engine` chooses what `smugglr sync` compares with: `b48`, the default, or `2jz-gte`. b48 reads every row of both places on every run and keeps a hash for each. 2jz-gte keeps one cursor per table, the furthest steering value it has seen, in a `cursors` file in the pair's folder, and with a cursor asks each place only for the rows at or past it. Steering may name several columns, comma-separated. It runs only when the config names it:
+`engine` chooses what `smugglr sync` compares with: `b48`, the default, or `2jz-gte`. b48 reads every row of both places on every run and keeps a hash for each. 2jz-gte keeps one cursor per table, `last_sync` in this config file: the furthest steering value either place held. With it, a run asks each place only for the rows at or past it. Steering may name several columns, comma-separated. 2jz-gte runs only when the config names it:
 
 ```toml
 engine = "2jz-gte"
 steering = "updated_at"
 ```
 
-2jz-gte carries no deletes. A row removed with `DELETE` is not removed from the other place. Behind the cursor the row is not read, and the places stay different; at or past the cursor it is a row one place alone holds, and it is copied back. Here `laptop/shop.db` holds `n1`, `n2` and `n3` stamped 1, 2 and 3, and `n1` and `n3` are deleted there after the first sync:
+smugglr writes `last_sync` after a run that is done, under a heading for the two places, and leaves the rest of the file as you wrote it. Here `laptop/shop.db` holds `n1`, `n2` and `n3`, stamped a day apart:
 
 ```
 $ smugglr sync laptop/shop.db server/shop.db
 smugglr sync: done
   notes: moved, 3 to target, 0 to source, 0 deleted in target, 0 deleted in source, 0 overwritten in target, 0 overwritten in source
-$ sqlite3 laptop/shop.db "select id from notes"
-n2
+$ sed "s#$PWD#.#g" cfg/smugglr/config.toml
+engine = "2jz-gte"
+steering = "updated_at"
+
+[last_sync."./laptop/shop.db <> ./server/shop.db"]
+notes = "2026-12-22T09:00:00Z"
+```
+
+The heading holds each place's address, a file's as its full path, and is the same whichever place is named first. Do not put credentials in a place's address: the address is written to the config.
+
+`last_sync` is a timestamp in the form the steering column holds: date and time text, or seconds or milliseconds since 1970. Set it back, and the next run reads the rows from there on again. That finds a row stamped behind it, which otherwise only a read of the whole table finds. Remove the line, and the next run reads every row.
+
+A table is read whole, every row in both places, when:
+
+- it has no `last_sync` yet, or no steering column;
+- its `last_sync` is not a timestamp, or is later than now. Text goes in quotes: a date without them is not one a column holds. smugglr writes none like that, so a row stamped in the future hides no other row;
+- a row in either place is stamped in another form than `last_sync`: numbers where it is text, or seconds where it is milliseconds;
+- a row in either place has no value in any steering column. Such a row is never at or past a `last_sync`, so it would be missed. The table keeps no `last_sync` while it holds one, and the record names it.
+
+2jz-gte carries no deletes. When rows are deleted with `DELETE`, use `b48`. On 2jz-gte a row removed with `DELETE` stays in the other place. Behind `last_sync` it is not read, and the places stay different; at or past it, it is a row one place alone holds, and it is copied back. When a table is read whole, every such row is copied back. Here `n1` and `n3` are deleted on the laptop after the first sync:
+
+```
 $ smugglr sync laptop/shop.db server/shop.db
 smugglr sync: done
   notes: moved, 0 to target, 1 to source, 0 deleted in target, 0 deleted in source, 0 overwritten in target, 0 overwritten in source
@@ -198,9 +218,23 @@ n2
 n3
 ```
 
-`n3` was at the cursor and came back; `n1` was behind it and stays gone from the laptop and present on the server. A row marked deleted in a column of its own, named in `steering`, travels as an edit.
+`n3` was at `last_sync` and came back; `n1` was behind it and stays gone from the laptop and present on the server. Then `n4` is added on the laptop with no `updated_at`, the table is read whole, and `n1` comes back too:
 
-Two defects are open, so name it knowing them. It does not always say what a run did (#703): a value over a place's limit is skipped without being named, an error after rows are written exits 3 with no record where b48 exits 4, and an adapter written outside smugglr without `Place::select` cannot be synced on it. And once it holds a cursor, a row whose steering columns are all NULL is never read, so a row added without a stamp never syncs and the run says `in step` (#705). It also finds a row stamped behind the cursor only on a run that reads every row, and the browser and the mesh do not use it.
+```
+$ smugglr sync laptop/shop.db server/shop.db
+smugglr sync: done
+  read whole: notes (a row has no steering value)
+  notes: moved, 1 to target, 1 to source, 0 deleted in target, 0 deleted in source, 0 overwritten in target, 0 overwritten in source
+$ sqlite3 laptop/shop.db "select id from notes"
+n1
+n2
+n3
+n4
+```
+
+A row marked deleted in a column of its own, named in `steering`, travels as an edit.
+
+An adapter written outside smugglr without `Place::select` cannot be synced on 2jz-gte (#703), and the browser and the mesh do not use it.
 
 An engine smugglr does not know is a usage error, exit 2, before a place is opened:
 

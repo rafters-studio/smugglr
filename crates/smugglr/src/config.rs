@@ -16,7 +16,8 @@
 //! (FR-SMUGGLR-078); and `max_value`, the largest value a row may hold to
 //! move, in bytes or text like `max_wire` (FR-SMUGGLR-071); and `[migratr]`,
 //! its `dir` of migrations and whether it is `safe` (FR-SMUGGLR-083). Other
-//! settings are left alone.
+//! settings are left alone, `last_sync` among them: the 2jz-gte engine reads
+//! and writes it (FR-SMUGGLR-087).
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -128,11 +128,160 @@ pub fn further_on(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// The last second SQLite's date functions read, 9999-12-31 23:59:59. A
+/// number up to it is seconds since 1970, and one past it milliseconds, so a
+/// far-off date in seconds is never taken for a past one in milliseconds.
+pub const LAST_SECOND: i64 = 253_402_300_799;
+
+/// The milliseconds since 1970 the steering value `quoted`, SQLite `quote()`
+/// text, stands for (FR-SMUGGLR-087): date and time text SQLite's date
+/// functions read, or a number of seconds or milliseconds. `None` when it is
+/// not a timestamp.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn timestamp(quoted: &str) -> Option<f64> {
+    let last = LAST_SECOND as f64;
+    let number = match Value::parse(quoted) {
+        Value::Text(text) => return date_and_time(&text),
+        Value::Integer(n) => n as f64,
+        // A real in the range SQLite reads as a Julian day is one, not
+        // seconds in early 1970.
+        Value::Real(n) if n.is_finite() && !(0.0..5_373_484.5).contains(&n) => n,
+        Value::Real(_) | Value::Null | Value::Blob(_) => return None,
+    };
+    Some(if number <= last {
+        number * 1000.0
+    } else {
+        number
+    })
+}
+
+/// `YYYY-MM-DD`, then a time or none, as milliseconds since 1970. The time
+/// is `HH:MM`, `HH:MM:SS` or `HH:MM:SS.SSS`, after a space or a `T`, and may
+/// end in `Z` or an offset such as `+02:00`; UTC when it has none.
+fn date_and_time(text: &str) -> Option<f64> {
+    let (year, rest) = digits(text, 4, 0..=9999)?;
+    let (month, rest) = digits(rest.strip_prefix('-')?, 2, 1..=12)?;
+    let (day, rest) = digits(rest.strip_prefix('-')?, 2, 1..=31)?;
+    // Days since 1970 in the Gregorian calendar, counting years from March.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days =
+        365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day
+            - 719_469;
+    let midnight = f64::from(days) * 86_400.0;
+    if rest.is_empty() {
+        return Some(midnight * 1000.0);
+    }
+    let rest = rest.strip_prefix([' ', 'T'])?;
+    let (hours, rest) = digits(rest, 2, 0..=24)?;
+    let (minutes, mut rest) = digits(rest.strip_prefix(':')?, 2, 0..=59)?;
+    let mut seconds = 0.0;
+    if let Some(after) = rest.strip_prefix(':') {
+        digits(after, 2, 0..=59)?;
+        let end = match after[2..].strip_prefix('.') {
+            Some(part) => {
+                let part = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                if part == 0 {
+                    return None;
+                }
+                3 + part
+            }
+            None => 2,
+        };
+        seconds = after[..end].parse().ok()?;
+        rest = &after[end..];
+    }
+    let rest = rest.trim_start_matches(' ');
+    let offset = if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let (sign, rest) = match rest.split_at_checked(1)? {
+            ("+", rest) => (1, rest),
+            ("-", rest) => (-1, rest),
+            _ => return None,
+        };
+        let (hours, rest) = digits(rest, 2, 0..=14)?;
+        let (minutes, rest) = digits(rest.strip_prefix(':')?, 2, 0..=59)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        sign * (hours * 60 + minutes)
+    };
+    let minutes = hours * 60 + minutes - offset;
+    Some((midnight + f64::from(minutes) * 60.0 + seconds) * 1000.0)
+}
+
+/// The number the first `n` characters of `text` are, all digits and in
+/// `range`, and the text after them.
+fn digits(text: &str, n: usize, range: std::ops::RangeInclusive<i32>) -> Option<(i32, &str)> {
+    let (number, rest) = text.split_at_checked(n)?;
+    let number = number
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| number.parse().ok())??;
+    range.contains(&number).then_some((number, rest))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
 
-    use super::{Steering, further_on, needs_steering};
+    use super::{Steering, further_on, needs_steering, timestamp};
+
+    #[test]
+    fn a_timestamp_is_date_and_time_text_or_seconds_or_milliseconds() {
+        // 2026-12-23T20:12:00Z.
+        let at = 1_798_056_720_000.0;
+        for quoted in [
+            "'2026-12-23T20:12:00Z'",
+            "'2026-12-23 20:12:00'",
+            "'2026-12-23 20:12'",
+            "'2026-12-23T20:12:00.000z'",
+            "'2026-12-23T22:42:00+02:30'",
+            "'2026-12-23 15:12:00 -05:00'",
+            "1798056720",
+            "1798056720000",
+            "1798056720.0",
+        ] {
+            assert_eq!(timestamp(quoted), Some(at), "{quoted}");
+        }
+        assert_eq!(timestamp("'2026-12-23T20:12:00.250Z'"), Some(at + 250.0));
+        assert_eq!(timestamp("'1970-01-01'"), Some(0.0));
+        assert_eq!(timestamp("'2000-02-29'"), Some(951_782_400_000.0));
+        // The last second SQLite reads is seconds, not a day in 1978.
+        assert_eq!(timestamp("253402300799"), Some(253_402_300_799_000.0));
+    }
+
+    #[test]
+    fn what_is_neither_is_not_a_timestamp() {
+        for quoted in [
+            "NULL",
+            "X'00'",
+            "''",
+            "'now'",
+            "'version 7'",
+            "'1798056720'",
+            "'20:12:00'",
+            "'2026-13-01'",
+            "'2026-12-23T'",
+            "'2026-12-23T20'",
+            "'2026-12-23T20:12:0'",
+            "'2026-12-23T20:12:00.'",
+            "'2026-12-23T20:12:00Zulu'",
+            "'2026-12-23T20:12:00+0200'",
+            "'2026-12-2\u{e9}'",
+            // A Julian day.
+            "2461398.34",
+            "nan",
+            "inf",
+        ] {
+            assert_eq!(timestamp(quoted), None, "{quoted}");
+        }
+    }
 
     #[test]
     fn numbers_compare_by_value_not_by_text() {

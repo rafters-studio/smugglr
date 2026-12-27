@@ -1,6 +1,10 @@
 //! The SQL the places run. Names pass through [`ident`]; values are always
 //! parameters.
 
+use std::cmp::Ordering;
+
+use smugglr_core::steering::{LAST_SECOND, further_on};
+
 use crate::Table;
 
 /// The name of the row-hash function registered on each connection.
@@ -175,24 +179,44 @@ fn furthest_of(columns: &[String]) -> String {
 }
 
 /// [`quoted_rows`], for only the rows whose furthest of `columns` is at or
-/// past the value bound as `?1`, each followed by that furthest value's
-/// `quote()` text.
-pub(crate) fn quoted_rows_from(table: &Table, limit: u64, columns: &[String]) -> String {
+/// past `from`, `quote()` text bound as `?1`, each followed by that furthest
+/// value's `quote()` text. With them come the rows `from` says nothing of,
+/// so they are never passed over unseen: those with no value in any of
+/// `columns`, and those whose value is another form of timestamp than `from`
+/// (text and numbers, seconds and milliseconds).
+pub(crate) fn quoted_rows_from(
+    table: &Table,
+    limit: u64,
+    columns: &[String],
+    from: &str,
+) -> String {
+    let furthest = furthest_of(columns);
+    // A number is before any text, and seconds are before any milliseconds.
+    // A column of type TEXT compares a number as text, so with a number every
+    // text value is asked for by name.
+    let other = if from.starts_with('\'') {
+        format!("{furthest} < ''")
+    } else if further_on(from, &LAST_SECOND.to_string()) == Ordering::Greater {
+        format!("{furthest} >= '' OR {furthest} <= {LAST_SECOND}")
+    } else {
+        format!("{furthest} >= ''")
+    };
     format!(
-        "SELECT {}, {}, quote({furthest}) FROM {} WHERE {furthest} >= ?1",
+        "SELECT {}, {}, quote({furthest}) FROM {} \
+         WHERE {furthest} >= ?1 OR {furthest} IS NULL OR {other}",
         quoted(&table.key),
         quoted_within(table, limit),
-        ident(&table.name),
-        furthest = furthest_of(columns)
+        ident(&table.name)
     )
 }
 
-/// The `quote()` text of the furthest value `columns` hold in the table.
+/// The `quote()` text of the furthest value `columns` hold in the table, and
+/// 1 when a row has a value in none of them, else 0.
 pub(crate) fn furthest(table: &Table, columns: &[String]) -> String {
     format!(
-        "SELECT quote(max({})) FROM {}",
-        furthest_of(columns),
-        ident(&table.name)
+        "SELECT quote(max({furthest})), quote(count(*) > count({furthest})) FROM {}",
+        ident(&table.name),
+        furthest = furthest_of(columns)
     )
 }
 
@@ -527,19 +551,61 @@ mod tests {
                  INSERT INTO notes VALUES ('moved', 5, NULL), ('marked', 2, 9),
                      ('only marked', NULL, 7), ('neither', NULL, NULL), ('behind', 1, 3)",
         )?;
-        // Each row at or past 5, with how far on it is: the last column.
-        let mut statement = connection.prepare(&quoted_rows_from(&table, 1 << 20, &columns))?;
+        // Each row at or past 5, with how far on it is, the last column, and
+        // the row that is nowhere.
+        let mut statement =
+            connection.prepare(&quoted_rows_from(&table, 1 << 20, &columns, "5"))?;
         let last = statement.column_count() - 1;
         let mut found: Vec<(String, String)> = statement
             .query_map([5], |row| Ok((row.get(0)?, row.get(last)?)))?
             .collect::<rusqlite::Result<_>>()?;
         found.sort();
-        let want = [("'marked'", "9"), ("'moved'", "5"), ("'only marked'", "7")]
-            .map(|(key, at)| (key.to_owned(), at.to_owned()));
+        let want = [
+            ("'marked'", "9"),
+            ("'moved'", "5"),
+            ("'neither'", "NULL"),
+            ("'only marked'", "7"),
+        ]
+        .map(|(key, at)| (key.to_owned(), at.to_owned()));
         assert_eq!(found, want);
-        let top: String =
-            connection.query_row(&furthest(&table, &columns), [], |row| row.get(0))?;
-        assert_eq!(top, "9");
+        let ask = furthest(&table, &columns);
+        let top = |connection: &rusqlite::Connection| -> rusqlite::Result<(String, String)> {
+            connection.query_row(&ask, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        };
+        assert_eq!(top(&connection)?, ("9".to_owned(), "1".to_owned()));
+        connection.execute("DELETE FROM notes WHERE id = 'neither'", [])?;
+        assert_eq!(top(&connection)?, ("9".to_owned(), "0".to_owned()));
+        Ok(())
+    }
+
+    /// A cursor in another form than a row's value never hides the row,
+    /// whatever the column's type (FR-SMUGGLR-087).
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_row_in_another_form_than_the_cursor_is_returned() -> rusqlite::Result<()> {
+        use super::quoted_rows_from;
+        let table = notes();
+        for (declared, value, cursor) in [
+            ("INTEGER", "1700000000", "'2026-01-01'"),
+            ("INTEGER", "1700000000", "1600000000000"),
+            ("TEXT", "'2026-01-01'", "3"),
+            ("TEXT", "'2026-01-01'", "1600000000000"),
+            ("", "'2026-01-01'", "3"),
+        ] {
+            let connection = rusqlite::Connection::open_in_memory()?;
+            connection.execute_batch(&format!(
+                "CREATE TABLE notes (id TEXT PRIMARY KEY, body {declared}); \
+                 INSERT INTO notes VALUES ('n1', {value})"
+            ))?;
+            let sql = quoted_rows_from(&table, 1 << 20, &["body".to_owned()], cursor);
+            let bound: rusqlite::types::Value =
+                connection.query_row(&format!("SELECT {cursor}"), [], |row| row.get(0))?;
+            let found = connection
+                .prepare(&sql)?
+                .query_map([bound], |_| Ok(()))?
+                .count();
+            assert_eq!(found, 1, "{declared} {value} from {cursor}");
+        }
         Ok(())
     }
 
