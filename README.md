@@ -194,7 +194,7 @@ notes = "2026-12-22T09:00:00Z"
 
 The heading holds each place's address, a file's as its full path, and is the same whichever place is named first. Do not put credentials in a place's address: the address is written to the config.
 
-`last_sync` is a timestamp in the form the steering column holds: date and time text, or seconds or milliseconds since 1970. Set it back, and the next run reads the rows from there on again. That finds a row stamped behind it, which no run finds otherwise. Remove the line, and the next run reads every row.
+`last_sync` is a timestamp in the form the steering column holds: date and time text, or seconds or milliseconds since 1970. Set it back, and the next run reads the rows from there on again. That finds a row stamped behind it, which otherwise only a read of the whole table finds. Remove the line, and the next run reads every row.
 
 A table is read whole, every row in both places, when:
 
