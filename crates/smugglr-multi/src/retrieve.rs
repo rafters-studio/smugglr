@@ -5,12 +5,14 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use smugglr_core::change::{Change, op};
-use smugglr_core::envelope::{self, Arrival, Envelope, Here, receive, receive_replayed};
+use smugglr_core::envelope::{
+    self, Arrival, Envelope, Here, Steered, receive, receive_replayed, unread_between,
+};
 use smugglr_core::hex::{hex, unhex};
 use smugglr_core::plan::{Hashes, Side, SyncMode};
 use smugglr_core::record::{
     self, CHANGED_HERE_AND_IN_BLOB, Dropped, EDIT_VERSUS_DELETE, Key as Named, Moves, PAST_SUNSET,
-    REFUSED, Record, WAITING,
+    REFUSED, Record, WAITING, with_unread,
 };
 use smugglr_core::shape::Mismatch;
 use smugglr_core::steering::further_on;
@@ -151,7 +153,8 @@ impl Run {
             done.entry(name).or_insert(record::Table::Moved(moves));
         }
         for (name, named) in std::mem::take(&mut run.named) {
-            let why = named.first().map_or(WAITING, |(_, why)| why).to_owned();
+            let why = named.first().map_or(WAITING, |(_, why)| why);
+            let why = with_unread(why, run.unread.get(&name).map(String::as_str));
             let rows = named
                 .into_iter()
                 .filter(|(key, _)| !key.is_empty())
@@ -240,6 +243,9 @@ struct Run {
     moves: BTreeMap<String, Moves>,
     /// Rows not done, by table, each with why.
     named: BTreeMap<String, Vec<(Key, &'static str)>>,
+    /// The tables where a row stopped on a steering value that cannot be
+    /// read, each with why (FR-SMUGGLR-088).
+    unread: BTreeMap<String, String>,
     /// Each row written and the hash it must read back with.
     expected: BTreeMap<String, BTreeMap<Key, Option<[u8; 16]>>>,
     dropped: Vec<Dropped>,
@@ -281,6 +287,15 @@ impl Run {
             .entry(table.to_owned())
             .or_default()
             .push((key.to_vec(), why));
+    }
+
+    /// Notes when `change` stopped because its steering value or the one
+    /// `here` cannot be read.
+    fn note_unread(&mut self, change: &Change, here: Option<&Steered>, settings: &Settings) {
+        let column = settings.steering.column(&change.table).unwrap_or_default();
+        if let Some(why) = here.and_then(|here| unread_between(change, here, column)) {
+            self.unread.entry(change.table.clone()).or_insert(why);
+        }
     }
 
     /// Writes `changes` to `name`, and returns those written.
@@ -461,9 +476,12 @@ impl Run {
         for envelope in conflicts {
             let change = &envelope.change;
             let row: Row = (name.to_owned(), change.key.clone());
-            let further = steering
-                .get(&row)
-                .and_then(|(at, mine)| Some(further_on(change.values.get(*at)?, mine)));
+            let further = steering.get(&row).and_then(|(at, mine, format)| {
+                further_on(change.values.get(*at)?, mine, format.as_ref())
+            });
+            if further.is_none() {
+                self.note_unread(change, steering.get(&row), settings);
+            }
             match further {
                 Some(Ordering::Greater) => drop(overwriting.insert(change.key.clone())),
                 Some(Ordering::Less) => {}
@@ -517,6 +535,7 @@ impl Run {
                     }
                     Arrival::Hold => waiting.push(envelope.clone()),
                     Arrival::Stop => {
+                        self.note_unread(change, steering.get(&row), settings);
                         let gone = self
                             .here
                             .get(&row.0)
@@ -592,7 +611,7 @@ impl Run {
     /// The row a change arrives at: its hash here; the `from` of this
     /// device's own change since its last stash, or else of the last change
     /// applied here; its steering value; and its tombstone.
-    fn arrives_at(&self, change: &Change, steering: &BTreeMap<Row, (usize, String)>) -> Here {
+    fn arrives_at(&self, change: &Change, steering: &BTreeMap<Row, Steered>) -> Here {
         let row: Row = (change.table.clone(), change.key.clone());
         let hash = self
             .here
@@ -618,14 +637,13 @@ impl Run {
         }
     }
 
-    /// Under `--sync-mode last`, each pending row's steering column position
-    /// and its value here.
+    /// Under `--sync-mode last`, each pending row's steering value here.
     fn steering(
         &self,
         place: &mut dyn Place,
         pending: &[Envelope],
         settings: &Settings,
-    ) -> Result<BTreeMap<Row, (usize, String)>, Error> {
+    ) -> Result<BTreeMap<Row, Steered>, Error> {
         let mut steering = BTreeMap::new();
         if settings.sync_mode != SyncMode::Last {
             return Ok(steering);
@@ -650,7 +668,8 @@ impl Run {
             };
             for (key, row) in rows(place, table, &keys)? {
                 if let Some(value) = row.get(at) {
-                    steering.insert((name.to_owned(), key), (at, value.clone()));
+                    let format = settings.steering.format(name).cloned();
+                    steering.insert((name.to_owned(), key), (at, value.clone(), format));
                 }
             }
         }

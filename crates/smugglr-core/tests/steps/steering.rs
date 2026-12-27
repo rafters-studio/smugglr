@@ -87,6 +87,7 @@ fn per_table_later_in_target(pair: &Pair) -> Result<(), String> {
     let steering = Steering {
         all: None,
         tables: [("orders".to_owned(), "modified".to_owned())].into(),
+        ..Steering::default()
     };
     order_changed_in_both(
         pair,

@@ -1207,6 +1207,10 @@ fn plan_tables(
             &last,
             options.sync_mode,
             &steered,
+            (
+                options.steering.column(&table.name).unwrap_or_default(),
+                options.steering.format(&table.name),
+            ),
         );
         if let Plan::Stop { .. } = planned {
             memory.set_table(&table.name, agreed(&here, &there, last.clone()));

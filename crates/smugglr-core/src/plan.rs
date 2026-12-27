@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::change::{Change, Decision, Op, decide, op};
-use crate::steering::further_on;
+use crate::record::unread;
+use crate::steering::{Format, further_on, unreadable};
 
 /// Each row's hash by key, the key as SQLite's `quote()` text of each key
 /// column.
@@ -83,6 +84,9 @@ pub enum Plan {
     Stop {
         /// The rows' keys.
         rows: Vec<Vec<String>>,
+        /// Why they could not be ordered, when a steering value of one is
+        /// there and cannot be read (FR-SMUGGLR-088).
+        unread: Option<String>,
     },
 }
 
@@ -101,7 +105,15 @@ pub fn plan(
     memory: &Hashes,
     mode: SyncMode,
 ) -> Plan {
-    plan_steered(table, source, target, memory, mode, &Steered::new())
+    plan_steered(
+        table,
+        source,
+        target,
+        memory,
+        mode,
+        &Steered::new(),
+        ("", None),
+    )
 }
 
 /// Each key of the table and what the one decision path makes of it, with
@@ -161,8 +173,9 @@ pub fn changed_in_both(source: &Hashes, target: &Hashes, memory: &Hashes) -> Vec
 
 /// [`plan`], with each row's steering values for [`SyncMode::Last`]: of a
 /// row changed in both places it keeps the copy whose steering value is
-/// further on, and stops on a row whose two values are equal or that has
-/// none in `steered` (a row deleted on one side has none there).
+/// further on, and stops on a row whose two values are equal, have no order
+/// between them, or are not in `steered` (a row deleted on one side has none
+/// there). `column` is the steering column and how its text writes a date.
 #[must_use]
 pub fn plan_steered(
     table: &str,
@@ -171,6 +184,7 @@ pub fn plan_steered(
     memory: &Hashes,
     mode: SyncMode,
     steered: &Steered,
+    (column, format): (&str, Option<&Format>),
 ) -> Plan {
     let mut writes = Vec::new();
     // Gathered in key order and built into a map at once, so its nodes are
@@ -181,7 +195,7 @@ pub fn plan_steered(
         let (s, t) = (source.get(key).copied(), target.get(key).copied());
         let last = || {
             let (here, there) = steered.get(key)?;
-            match further_on(here, there) {
+            match further_on(here, there, format)? {
                 Ordering::Greater => Some(Side::Target),
                 Ordering::Less => Some(Side::Source),
                 Ordering::Equal => None,
@@ -229,7 +243,15 @@ pub fn plan_steered(
             memory: next.into_iter().collect(),
         }
     } else {
-        Plan::Stop { rows: stopped }
+        let unread = stopped
+            .iter()
+            .filter_map(|key| steered.get(key))
+            .any(|(here, there)| unreadable(here, format) || unreadable(there, format))
+            .then(|| unread(column, format));
+        Plan::Stop {
+            rows: stopped,
+            unread,
+        }
     }
 }
 
@@ -321,7 +343,10 @@ mod tests {
                 memory: next,
             }
         } else {
-            Plan::Stop { rows: stopped }
+            Plan::Stop {
+                rows: stopped,
+                unread: None,
+            }
         }
     }
 
@@ -408,7 +433,15 @@ mod tests {
             std::slice::from_ref(&key)
         );
         let steered = Steered::from([(key.clone(), ("9".to_owned(), "10".to_owned()))]);
-        let planned = plan_steered("t", &source, &target, &memory, SyncMode::Last, &steered);
+        let planned = plan_steered(
+            "t",
+            &source,
+            &target,
+            &memory,
+            SyncMode::Last,
+            &steered,
+            ("at", None),
+        );
         let kept = match &planned {
             Plan::Move { writes, .. } => writes
                 .iter()
@@ -423,12 +456,24 @@ mod tests {
     fn last_stops_on_equal_or_missing_steering_values() {
         let (source, target, memory) = both_changed();
         let key = vec!["'o1'".to_owned()];
-        let equal = Steered::from([(key.clone(), ("'a'".to_owned(), "'a'".to_owned()))]);
+        let equal = Steered::from([(
+            key.clone(),
+            ("'2026-01-01'".to_owned(), "'2026-01-01'".to_owned()),
+        )]);
         for steered in [equal, Steered::new()] {
             assert_eq!(
-                plan_steered("t", &source, &target, &memory, SyncMode::Last, &steered),
+                plan_steered(
+                    "t",
+                    &source,
+                    &target,
+                    &memory,
+                    SyncMode::Last,
+                    &steered,
+                    ("at", None)
+                ),
                 Plan::Stop {
-                    rows: vec![key.clone()]
+                    rows: vec![key.clone()],
+                    unread: None,
                 }
             );
         }

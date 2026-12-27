@@ -139,6 +139,16 @@ fn steered(
     steered
 }
 
+/// The plan of a table whose steering text, if it has any, needs no format.
+fn planned(
+    table: &str,
+    (here, there, last): (&Hashes, &Hashes, &Hashes),
+    mode: SyncMode,
+    steered: &Steered,
+) -> Plan {
+    plan_steered(table, here, there, last, mode, steered, ("", None))
+}
+
 /// One run, or with `dryrun` what it would do, writing nothing.
 fn run_as(pair: &Pair, mode: SyncMode, dryrun: bool) -> Result<(), String> {
     let mut source = pair.source.take().ok_or("no source")?;
@@ -173,7 +183,7 @@ fn run_as(pair: &Pair, mode: SyncMode, dryrun: bool) -> Result<(), String> {
         );
         let (here_hashes, there_hashes) = (hashes(here), hashes(there));
         let steered = steered(pair, mode, &name, (here, there), &last);
-        let planned = plan_steered(&name, &here_hashes, &there_hashes, &last, mode, &steered);
+        let planned = planned(&name, (&here_hashes, &there_hashes, &last), mode, &steered);
         if let (
             Plan::Move {
                 writes,

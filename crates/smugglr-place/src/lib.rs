@@ -22,6 +22,7 @@ mod queries;
 mod value;
 
 use smugglr_core::change::Change;
+use smugglr_core::steering::Moment;
 
 #[cfg(feature = "native")]
 pub use d1::D1;
@@ -209,49 +210,47 @@ pub trait Place {
         )))
     }
 
-    /// [`Place::hashes`] for only the rows whose furthest of `columns` is at
-    /// or past `from`, a value's `quote()` text, each with that furthest
-    /// value. With them, in the same statement, come the rows `from` says
-    /// nothing of: those with no value in any of `columns`, given as `NULL`,
-    /// and those whose value is another form of timestamp than `from`.
+    /// [`Place::hashes`] for only the rows with a value in `columns` at or
+    /// past the moment `from`, each with the `quote()` text of its values in
+    /// `columns`. With them, in the same statement, come the rows whose values
+    /// do not say so by how they sort: those with no value in any of
+    /// `columns`, and those written in another style than an ISO date, before
+    /// `from` or after it. The engine reads each to tell.
     ///
     /// # Errors
     /// When the place cannot be read.
+    #[allow(clippy::type_complexity)] // A row: its key, its hash, its values.
     fn hashes_from(
         &mut self,
         table: &Table,
         columns: &[String],
-        from: &str,
-    ) -> Result<Vec<(Key, [u8; 16], String)>, Error> {
+        from: Moment,
+    ) -> Result<Vec<(Key, [u8; 16], Vec<String>)>, Error> {
         let width = table.key.len();
+        let at: Vec<usize> = columns
+            .iter()
+            .filter_map(|column| table.columns.iter().position(|c| c == column))
+            .collect();
         let sql = queries::quoted_rows_from(table, self.value_limit(), columns, from);
         Ok(self
-            .select(&sql, &[from.to_owned()])?
+            .select(&sql, &[])?
             .into_iter()
             .map(|mut key| {
-                let furthest = key.pop().unwrap_or_default();
-                let columns = key.split_off(width.min(key.len()));
-                let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
-                (key, smugglr_core::row_hash::row_hash(&columns), furthest)
+                let row = key.split_off(width.min(key.len()));
+                let steering = at.iter().filter_map(|&at| row.get(at).cloned()).collect();
+                let row: Vec<&str> = row.iter().map(String::as_str).collect();
+                (key, smugglr_core::row_hash::row_hash(&row), steering)
             })
             .collect())
     }
 
-    /// The `quote()` text of the furthest value `columns` hold in the table,
-    /// `None` when they hold none, and whether any row has a value in none
-    /// of them.
+    /// The `quote()` text of each row's values in `columns`, for every row of
+    /// the table: which of them is furthest is the engine's to read.
     ///
     /// # Errors
     /// When the place cannot be read.
-    fn furthest(
-        &mut self,
-        table: &Table,
-        columns: &[String],
-    ) -> Result<(Option<String>, bool), Error> {
-        let mut rows = self.select(&queries::furthest(table, columns), &[])?;
-        let mut row = rows.pop().unwrap_or_default().into_iter();
-        let furthest = row.next().filter(|text| text != "NULL");
-        Ok((furthest, row.next().is_some_and(|without| without != "0")))
+    fn values(&mut self, table: &Table, columns: &[String]) -> Result<Vec<Vec<String>>, Error> {
+        self.select(&queries::values(table, columns), &[])
     }
 
     /// The columns of each row whose key is asked for, in column order; a key

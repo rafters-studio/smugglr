@@ -1,9 +1,8 @@
 //! The SQL the places run. Names pass through [`ident`]; values are always
-//! parameters.
+//! parameters, and the only literals are ones smugglr writes itself: limits,
+//! and the numbers and dates of a moment.
 
-use std::cmp::Ordering;
-
-use smugglr_core::steering::{LAST_SECOND, further_on};
+use smugglr_core::steering::{JULIAN_END, LAST_SECOND, Moment};
 
 use crate::Table;
 
@@ -157,67 +156,95 @@ pub(crate) fn hashed(table: &Table, streamed: u64) -> String {
     )
 }
 
-/// The furthest of `columns` in a row, a NULL one passed over: SQLite's
-/// `max(a, b)` is NULL when either is, so each place in it falls back to the
-/// columns after it. A row marked in one column and not moved in another is
-/// then as far on as its mark.
-fn furthest_of(columns: &[String]) -> String {
-    if let [one] = columns {
-        return ident(one);
+/// The condition that finds a value of `column` at or past the moment `from`,
+/// and with them every value whose place among the others does not say when
+/// it is, for the one date reader to decide (RESEARCH
+/// 01a2b8ff-d85b-77a0-9c31-1b4e3a1d4006). Each part is one range of values,
+/// so an index on the column answers it.
+fn at_or_past(column: &str, declared: &str, from: Moment) -> String {
+    let c = ident(column);
+    let day = from.day_before();
+    let year = day.split_at_checked(4).map_or("", |(year, _)| year);
+    let before = year.parse::<i32>().map_or(0, |year| year - 1);
+    // Text: at or past the day before, as an ISO date sorts and as no zone
+    // writes a later moment; and text that is no ISO date and sorts before
+    // it: below the year 1900, about 2000 (`20 Dec 2026`), and in the same
+    // year with something other than a hyphen after it. The last is asked
+    // from the year before and a `~`, since SQLite compares `2026 ` with a
+    // column of numbers as the number.
+    let mut ranges = vec![
+        format!("{c} >= '{day}'"),
+        format!("{c} >= '' AND {c} < '1900-'"),
+        format!("{c} >= '1999-~' AND {c} < '2000-'"),
+        format!("{c} >= '{before:04}~' AND {c} < '{year}-'"),
+    ];
+    // Numbers: seconds, then milliseconds. A TEXT column holds none, and
+    // SQLite would compare these with its text as text.
+    if !holds_text_only(declared) {
+        let seconds = from.seconds();
+        let millis = from.millis().max(LAST_SECOND + 1);
+        ranges.push(format!("{c} >= {seconds} AND {c} <= {LAST_SECOND}"));
+        ranges.push(format!("{c} >= {millis} AND {c} < ''"));
+        // A real too small to be this column's seconds, such as a Julian day.
+        #[allow(clippy::cast_precision_loss)]
+        if seconds as f64 >= JULIAN_END {
+            ranges.push(format!(
+                "{c} >= 0 AND {c} < {JULIAN_END} AND typeof({c}) = 'real'"
+            ));
+        }
     }
-    let turns: Vec<String> = (0..columns.len())
-        .map(|i| {
-            let turned: Vec<String> = columns[i..]
-                .iter()
-                .chain(&columns[..i])
-                .map(|column| ident(column))
-                .collect();
-            format!("coalesce({})", turned.join(", "))
-        })
-        .collect();
-    format!("max({})", turns.join(", "))
+    // `unlikely` tells SQLite each range holds few of the rows, as it does: at
+    // its own guess, the ranges of two columns cost more than every row, and
+    // it leaves the indexes alone.
+    ranges
+        .iter()
+        .map(|range| format!("unlikely({range})"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
-/// [`quoted_rows`], for only the rows whose furthest of `columns` is at or
-/// past `from`, `quote()` text bound as `?1`, each followed by that furthest
-/// value's `quote()` text. With them come the rows `from` says nothing of,
-/// so they are never passed over unseen: those with no value in any of
-/// `columns`, and those whose value is another form of timestamp than `from`
-/// (text and numbers, seconds and milliseconds).
+/// Whether a column declared `declared` has SQLite's TEXT affinity, which
+/// keeps every number written into it as text.
+fn holds_text_only(declared: &str) -> bool {
+    let declared = declared.to_ascii_uppercase();
+    !declared.contains("INT")
+        && ["CHAR", "CLOB", "TEXT"]
+            .iter()
+            .any(|kind| declared.contains(kind))
+}
+
+/// [`quoted_rows`], for only the rows with a value in one of `columns` that
+/// [`at_or_past`] finds, and those with a value in none of them, which no
+/// moment says anything of.
 pub(crate) fn quoted_rows_from(
     table: &Table,
     limit: u64,
     columns: &[String],
-    from: &str,
+    from: Moment,
 ) -> String {
-    let furthest = furthest_of(columns);
-    // A number is before any text, and seconds are before any milliseconds.
-    // A column of type TEXT compares a number as text, so with a number every
-    // text value is asked for by name.
-    let other = if from.starts_with('\'') {
-        format!("{furthest} < ''")
-    } else if further_on(from, &LAST_SECOND.to_string()) == Ordering::Greater {
-        format!("{furthest} >= '' OR {furthest} <= {LAST_SECOND}")
-    } else {
-        format!("{furthest} >= ''")
-    };
+    let past: Vec<String> = columns
+        .iter()
+        .map(|column| {
+            let at = table.columns.iter().position(|c| c == column);
+            let declared = at.and_then(|at| table.types.get(at));
+            at_or_past(column, declared.map_or("", String::as_str), from)
+        })
+        .collect();
+    let empty: Vec<String> = columns
+        .iter()
+        .map(|column| format!("{} IS NULL", ident(column)))
+        .collect();
     format!(
-        "SELECT {}, {}, quote({furthest}) FROM {} \
-         WHERE {furthest} >= ?1 OR {furthest} IS NULL OR {other}",
-        quoted(&table.key),
-        quoted_within(table, limit),
-        ident(&table.name)
+        "{} WHERE {} OR ({})",
+        quoted_rows(table, limit),
+        past.join(" OR "),
+        empty.join(" AND ")
     )
 }
 
-/// The `quote()` text of the furthest value `columns` hold in the table, and
-/// 1 when a row has a value in none of them, else 0.
-pub(crate) fn furthest(table: &Table, columns: &[String]) -> String {
-    format!(
-        "SELECT quote(max({furthest})), quote(count(*) > count({furthest})) FROM {}",
-        ident(&table.name),
-        furthest = furthest_of(columns)
-    )
+/// The `quote()` text of each of `columns`, for every row of the table.
+pub(crate) fn values(table: &Table, columns: &[String]) -> String {
+    format!("SELECT {} FROM {}", quoted(columns), ident(&table.name))
 }
 
 /// One column's `quote()` text, by key, as [`quoted_within`] gives it.
@@ -490,6 +517,9 @@ pub(crate) mod d1 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "native")]
+    use smugglr_core::steering::Moment;
+
     use super::{delete_at_quoted, ident, quoted_rows, update, update_at_quoted};
     use crate::Table;
 
@@ -524,88 +554,133 @@ mod tests {
         );
     }
 
-    /// FR-SMUGGLR-087: a row is as far on as the furthest of its steering
-    /// columns that is not NULL, whichever of them is the NULL one.
+    /// The keys of the rows [`quoted_rows_from`] finds past `cursor` in
+    /// `rows` of a table `notes (id, <columns>)`, and how SQLite finds them.
     #[cfg(feature = "native")]
-    #[test]
-    fn a_row_is_as_far_on_as_its_furthest_steering_column_that_is_not_null() -> rusqlite::Result<()>
-    {
-        use super::{furthest, quoted_rows_from};
+    fn found(
+        columns: &[(&str, &str)],
+        rows: &str,
+        cursor: &str,
+    ) -> Result<(Vec<String>, Vec<String>), Box<dyn std::error::Error>> {
+        let declared: Vec<String> = columns.iter().map(|(n, t)| format!("{n} {t}")).collect();
+        let connection = rusqlite::Connection::open_in_memory()?;
+        connection.execute_batch(&format!(
+            "CREATE TABLE notes (id TEXT PRIMARY KEY, {}); INSERT INTO notes VALUES {rows};",
+            declared.join(", ")
+        ))?;
+        for (name, _) in columns {
+            connection.execute_batch(&format!("CREATE INDEX by_{name} ON notes ({name})"))?;
+        }
+        let every = |at: fn(&(&str, &str)) -> String| -> Vec<String> {
+            [("id", "TEXT")].iter().chain(columns).map(at).collect()
+        };
         let table = Table {
             name: "notes".to_owned(),
-            columns: ["id", "updated_at", "deleted_at"]
-                .map(str::to_owned)
-                .to_vec(),
-            types: vec![
-                "TEXT".to_owned(),
-                "INTEGER".to_owned(),
-                "INTEGER".to_owned(),
-            ],
+            columns: every(|(name, _)| (*name).to_owned()),
+            types: every(|(_, declared)| (*declared).to_owned()),
             key: vec!["id".to_owned()],
             self_keyed: false,
         };
-        let columns = ["updated_at".to_owned(), "deleted_at".to_owned()];
-        let connection = rusqlite::Connection::open_in_memory()?;
-        connection.execute_batch(
-            "CREATE TABLE notes (id TEXT PRIMARY KEY, updated_at INTEGER, deleted_at INTEGER);
-                 INSERT INTO notes VALUES ('moved', 5, NULL), ('marked', 2, 9),
-                     ('only marked', NULL, 7), ('neither', NULL, NULL), ('behind', 1, 3)",
-        )?;
-        // Each row at or past 5, with how far on it is, the last column, and
-        // the row that is nowhere.
-        let mut statement =
-            connection.prepare(&quoted_rows_from(&table, 1 << 20, &columns, "5"))?;
-        let last = statement.column_count() - 1;
-        let mut found: Vec<(String, String)> = statement
-            .query_map([5], |row| Ok((row.get(0)?, row.get(last)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        found.sort();
-        let want = [
-            ("'marked'", "9"),
-            ("'moved'", "5"),
-            ("'neither'", "NULL"),
-            ("'only marked'", "7"),
-        ]
-        .map(|(key, at)| (key.to_owned(), at.to_owned()));
-        assert_eq!(found, want);
-        let ask = furthest(&table, &columns);
-        let top = |connection: &rusqlite::Connection| -> rusqlite::Result<(String, String)> {
-            connection.query_row(&ask, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        let from = Moment::read(cursor, None).ok_or("the cursor is no date")?;
+        let sql = super::quoted_rows_from(&table, 1 << 20, &table.columns[1..], from);
+        let text = |sql: &str, column: usize| -> rusqlite::Result<Vec<String>> {
+            connection
+                .prepare(sql)?
+                .query_map([], |row| row.get(column))?
+                .collect()
         };
-        assert_eq!(top(&connection)?, ("9".to_owned(), "1".to_owned()));
-        connection.execute("DELETE FROM notes WHERE id = 'neither'", [])?;
-        assert_eq!(top(&connection)?, ("9".to_owned(), "0".to_owned()));
+        let mut keys = text(&sql, 0)?;
+        keys.sort();
+        Ok((keys, text(&format!("EXPLAIN QUERY PLAN {sql}"), 3)?))
+    }
+
+    /// FR-SMUGGLR-088: each of the 19 values of RESEARCH
+    /// 01a2b8ff-d85b-77a0-9c31-1b4e3a1d4006 comes back, whatever the column's
+    /// type, dates long past do not, and the index answers every part.
+    #[cfg(feature = "native")]
+    #[test]
+    fn the_question_misses_no_style_and_searches_by_the_index()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let styles = [
+            "2026-12-26T15:00:00.000Z",
+            "2026-12-26 15:00:00",
+            "2026-12-26 15:00",
+            "2026-12-26T07:00:00-08:00",
+            "2026-12-25T20:05:00-12:00",
+            "12/26/2026 3:00 PM",
+            "26/12/2026 15:00",
+            "20/01/2027",
+            "26.12.2026 15:00",
+            "2026/12/26 15:00",
+            "Dec 26, 2026 3:00 PM",
+            "Sat, 26 Dec 2026 15:00:00 GMT",
+            "2 Jan 2027",
+            "2026 Dec 26 15:00",
+            "20261226T150000Z",
+            "2026.12.26 15:00",
+            "1798297200",
+            "",
+            "yesterday",
+        ];
+        for declared in ["TEXT", "", "INTEGER", "DATETIME"] {
+            for style in styles {
+                let rows = format!("('style', '{style}'), ('old', '2026-12-20T15:00:00.000Z')");
+                let (keys, plan) = found(&[("at", declared)], &rows, "'2026-12-26T08:00:00.000Z'")?;
+                assert_eq!(keys, ["'style'"], "{style:?} in a column {declared:?}");
+                assert!(
+                    plan.len() > 5
+                        && plan.iter().all(|step| {
+                            step == "MULTI-INDEX OR"
+                                || step.starts_with("INDEX ")
+                                || step.starts_with("SEARCH notes USING INDEX by_at")
+                        }),
+                    "{declared:?}: {plan:#?}"
+                );
+            }
+        }
         Ok(())
     }
 
-    /// A cursor in another form than a row's value never hides the row,
-    /// whatever the column's type (FR-SMUGGLR-087).
+    /// Numbers, a `UUIDv7` and a missing value come back beside text, and a
+    /// column of numbers is as narrow as one of text.
     #[cfg(feature = "native")]
     #[test]
-    fn a_row_in_another_form_than_the_cursor_is_returned() -> rusqlite::Result<()> {
-        use super::quoted_rows_from;
-        let table = notes();
-        for (declared, value, cursor) in [
-            ("INTEGER", "1700000000", "'2026-01-01'"),
-            ("INTEGER", "1700000000", "1600000000000"),
-            ("TEXT", "'2026-01-01'", "3"),
-            ("TEXT", "'2026-01-01'", "1600000000000"),
-            ("", "'2026-01-01'", "3"),
-        ] {
-            let connection = rusqlite::Connection::open_in_memory()?;
-            connection.execute_batch(&format!(
-                "CREATE TABLE notes (id TEXT PRIMARY KEY, body {declared}); \
-                 INSERT INTO notes VALUES ('n1', {value})"
-            ))?;
-            let sql = quoted_rows_from(&table, 1 << 20, &["body".to_owned()], cursor);
-            let bound: rusqlite::types::Value =
-                connection.query_row(&format!("SELECT {cursor}"), [], |row| row.get(0))?;
-            let found = connection
-                .prepare(&sql)?
-                .query_map([bound], |_| Ok(()))?
-                .count();
-            assert_eq!(found, 1, "{declared} {value} from {cursor}");
+    fn the_question_finds_numbers_in_seconds_and_milliseconds_and_no_past_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rows = "('past s', 1798271999), ('past ms', 1798271999999), \
+             ('now s', 1798272000), ('now ms', 1798272000000), ('later', 1798297200.5), \
+             ('none', NULL), ('julian', 2461401.125), ('small', 7), \
+             ('uuid', '019b5d1c-2a40-7abc-9def-0123456789ab'), \
+             ('blob', X'019B5D1C2A407ABC9DEF0123456789AB')";
+        let cursor = "'2026-12-26T08:00:00.000Z'";
+        for declared in ["", "INTEGER"] {
+            let (keys, _) = found(&[("at", declared)], rows, cursor)?;
+            let want = [
+                "'blob'", "'julian'", "'later'", "'none'", "'now ms'", "'now s'", "'uuid'",
+            ];
+            assert_eq!(keys, want, "{declared:?}");
         }
+        // From a version, those at or past it.
+        let versions = "('v9', 9), ('v10', 10), ('v10.5', 10.5), ('v11', 11)";
+        let (keys, _) = found(&[("at", "INTEGER")], versions, "'1970-01-01T00:00:10Z'")?;
+        assert_eq!(keys, ["'v10'", "'v10.5'", "'v11'"]);
+        Ok(())
+    }
+
+    /// FR-SMUGGLR-087: with several steering columns a row is found by any of
+    /// them, and one missing value beside another says nothing.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_row_is_found_by_any_of_its_steering_columns() -> Result<(), Box<dyn std::error::Error>> {
+        let rows = "('moved', 5, NULL), ('marked', 2, 9), ('only marked', NULL, 7), \
+             ('neither', NULL, NULL), ('behind', 1, 3), ('unmarked', 4, NULL)";
+        let columns = [("updated_at", "INTEGER"), ("deleted_at", "INTEGER")];
+        let (keys, plan) = found(&columns, rows, "5")?;
+        assert_eq!(keys, ["'marked'", "'moved'", "'neither'", "'only marked'"]);
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN")),
+            "{plan:#?}"
+        );
         Ok(())
     }
 

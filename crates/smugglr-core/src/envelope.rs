@@ -30,10 +30,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::change::{Change, Decision, Op, decide};
 use crate::hex::{hex, unhex};
 use crate::plan::SyncMode;
-use crate::record::Reason;
+use crate::record::{Reason, unread};
 use crate::row_hash::row_hash;
 use crate::shape::Stamp;
-use crate::steering::further_on;
+use crate::steering::{Format, further_on, unreadable};
 
 /// The envelope format version, `v`.
 pub const VERSION: u32 = 1;
@@ -239,6 +239,26 @@ fn bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
     unhex(text)?.try_into().ok()
 }
 
+/// A row's steering value where a change arrives: the steering column's
+/// position among the row's columns, the value as SQLite's `quote()` text,
+/// and how the column's text writes a date.
+pub type Steered = (usize, String, Option<Format>);
+
+/// Why `change` and the row `here` have no order by the steering column
+/// `column`, when the value of either is there and cannot be read
+/// (FR-SMUGGLR-088).
+#[must_use]
+pub fn unread_between(change: &Change, here: &Steered, column: &str) -> Option<String> {
+    let (at, mine, format) = here;
+    change
+        .values
+        .get(*at)
+        .into_iter()
+        .chain([mine])
+        .any(|value| unreadable(value, format.as_ref()))
+        .then(|| unread(column, format.as_ref()))
+}
+
 /// A change's row as the place it arrives at holds it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Here {
@@ -247,9 +267,8 @@ pub struct Here {
     /// The `from` of the change that brought the row to `hash` (the last
     /// change applied here, or the place's own change), when there was one.
     pub last_from: Option<Option<[u8; 16]>>,
-    /// The steering column's position among the row's columns and its value
-    /// here, as SQLite's `quote()` text; for [`SyncMode::Last`].
-    pub steering: Option<(usize, String)>,
+    /// The row's steering value here; for [`SyncMode::Last`].
+    pub steering: Option<Steered>,
     /// The key's tombstone: the delete envelope the place keeps for it until
     /// the delete's sunset. A delete applied or skipped here is the key's
     /// tombstone.
@@ -290,7 +309,7 @@ pub enum Arrival {
 /// received again with what arrives next, so a waiting change past its sunset
 /// is dropped. A conflict follows `mode`: under [`SyncMode::Last`] the copy
 /// whose steering value is further on is kept, and a row whose two values are
-/// equal, or that has none, stops; under every other mode the row stops. A
+/// equal or have no order, or that has none, stops; under every other mode the row stops. A
 /// change of a transaction (its maker's `node` and the transaction's `id`) is
 /// applied only when all of the transaction's distinct changes have arrived
 /// unrefused and each is applied or skipped; otherwise it is held, and leaves
@@ -374,7 +393,7 @@ fn in_order(
             row.steering = row
                 .steering
                 .take()
-                .and_then(|(at, _)| Some((at, change.values.get(at)?.clone())));
+                .and_then(|(at, _, format)| Some((at, change.values.get(at)?.clone(), format)));
         }
         if change.to.is_none() && matches!(arrival, Arrival::Apply | Arrival::Skip) {
             row.tombstone = Some(envelope.clone());
@@ -462,11 +481,11 @@ fn arrive(
         Decision::Hold if change.to.is_some() && here.last_from == Some(change.to) => Arrival::Skip,
         Decision::Hold => Arrival::Hold,
         Decision::Conflict => match (mode, &here.steering) {
-            (SyncMode::Last, Some((at, mine))) => {
+            (SyncMode::Last, Some((at, mine, format))) => {
                 match change
                     .values
                     .get(*at)
-                    .map(|theirs| further_on(theirs, mine))
+                    .and_then(|theirs| further_on(theirs, mine, format.as_ref()))
                 {
                     Some(Ordering::Greater) => Arrival::Apply,
                     Some(Ordering::Less) => Arrival::Skip,
@@ -646,7 +665,7 @@ mod tests {
         let here = Here {
             hash: Some(a),
             last_from: Some(Some(f)),
-            steering: Some((9, "'2026'".to_owned())),
+            steering: Some((9, "'2026-01-01'".to_owned(), None)),
             tombstone: None,
         };
         let b = signed(Some(f), &["1", "'b'"]);
@@ -681,15 +700,15 @@ mod tests {
 
     #[test]
     fn a_same_from_conflict_in_one_call_under_last_keeps_the_copy_further_on() {
-        let f = row_hash(&["1", "'f'"]);
+        let f = row_hash(&["1", "'2026-01-01'"]);
         let here = Here {
             hash: Some(f),
             last_from: None,
-            steering: Some((1, "'f'".to_owned())),
+            steering: Some((1, "'2026-01-01'".to_owned(), None)),
             tombstone: None,
         };
-        let a = signed(Some(f), &["1", "'z'"]);
-        let b = from_node(signed(Some(f), &["1", "'m'"]), "b");
+        let a = signed(Some(f), &["1", "'2026-01-03 09:00:00'"]);
+        let b = from_node(signed(Some(f), &["1", "'2026-01-02T09:00:00Z'"]), "b");
         let batch = receive(&[a.clone(), b.clone()], &KEY, SyncMode::Last, 0, |_| {
             here.clone()
         });
@@ -699,7 +718,7 @@ mod tests {
         let after = Here {
             hash: a.change.to,
             last_from: Some(a.change.from),
-            steering: Some((1, "'z'".to_owned())),
+            steering: Some((1, "'2026-01-03 09:00:00'".to_owned(), None)),
             tombstone: None,
         };
         let second = receive(&[b], &KEY, SyncMode::Last, 0, |_| after.clone());

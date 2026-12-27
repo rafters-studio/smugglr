@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use crate::setup::{World, rows_of, sql_on};
 use rstest_bdd_macros::{given, then, when};
+use smugglr_core::steering::Moment;
 
 /// The tables each place holds: notes and orders with a column that moves on
 /// every change, notes with one the person marks a delete in, and products
@@ -21,6 +22,10 @@ const ROWS: &str = "INSERT INTO notes VALUES ('n1', 'first', 1, NULL), ('n2', 's
      ('n3', 'third', 3, NULL); \
      INSERT INTO orders VALUES ('o1', 'tent', 1), ('o2', 'stove', 2), ('o3', 'lamp', 3); \
      INSERT INTO products VALUES ('p1', 'rope')";
+
+/// The `last_sync` lines a sync of [`ROWS`] leaves.
+const NOTES_AT_3: &str = "notes = \"1970-01-01T00:00:03.000Z\"";
+const ORDERS_AT_3: &str = "orders = \"1970-01-01T00:00:03.000Z\"";
 
 /// The key of every row of [`ROWS`].
 const KEYS: [&str; 7] = ["n1", "n2", "n3", "o1", "o2", "o3", "p1"];
@@ -46,13 +51,13 @@ fn moved_to(place: &str) -> [String; 2] {
 }
 
 /// The config: the 2jz-gte engine, and `settings` after it.
-fn engine(world: &World, settings: &str) -> Result<(), String> {
+pub(crate) fn engine(world: &World, settings: &str) -> Result<(), String> {
     crate::cli::config(world, &format!("engine = \"2jz-gte\"\n{settings}"))
 }
 
 /// Two files, the source holding [`ROWS`] and the target none, synced once on
 /// the 2jz-gte engine with `settings`.
-fn synced(world: &World, settings: &str) -> Result<(), String> {
+pub(crate) fn synced(world: &World, settings: &str) -> Result<(), String> {
     world
         .source
         .set(world.place("source.db", &format!("{SHAPE}; {ROWS}"))?);
@@ -61,7 +66,7 @@ fn synced(world: &World, settings: &str) -> Result<(), String> {
     world.sync_ok()
 }
 
-fn places(world: &World) -> Result<(String, String), String> {
+pub(crate) fn places(world: &World) -> Result<(String, String), String> {
     Ok((
         world.source.get().ok_or("no source")?,
         world.target.get().ok_or("no target")?,
@@ -69,7 +74,7 @@ fn places(world: &World) -> Result<(String, String), String> {
 }
 
 /// What smugglr printed and how it exited, for a step that fails.
-fn said(world: &World) -> String {
+pub(crate) fn said(world: &World) -> String {
     world.output.get().map_or_else(String::new, |output| {
         format!(
             " (smugglr exited {:?}, printed {:?} and said {:?})",
@@ -96,7 +101,7 @@ fn snapshot(world: &World) -> Result<String, String> {
 }
 
 /// Names the scenario's row: its table and key.
-fn watch(world: &World, table: &str, id: &str) {
+pub(crate) fn watch(world: &World, table: &str, id: &str) {
     world.new_row.set((
         table.to_owned(),
         format!("SELECT * FROM {table} WHERE id = '{id}'"),
@@ -104,7 +109,7 @@ fn watch(world: &World, table: &str, id: &str) {
 }
 
 /// The scenario's row as the file at `path` holds it; empty when it does not.
-fn watched_in(world: &World, path: &str) -> Result<Vec<Vec<String>>, String> {
+pub(crate) fn watched_in(world: &World, path: &str) -> Result<Vec<Vec<String>>, String> {
     let (_, query) = world.new_row.get().ok_or("no row is watched")?;
     rows_of(path, &query)
 }
@@ -163,7 +168,7 @@ fn says_moved_to_source(world: &World) -> Result<(), String> {
 
 /// Writes one row differently in each place, and keeps each place's copy:
 /// the source's first.
-fn differ(world: &World, table: &str, id: &str, edits: [&str; 2]) -> Result<(), String> {
+pub(crate) fn differ(world: &World, table: &str, id: &str, edits: [&str; 2]) -> Result<(), String> {
     let (source, target) = places(world)?;
     watch(world, table, id);
     let mut copies = Vec::new();
@@ -360,7 +365,7 @@ fn heading(world: &World) -> Result<String, String> {
 }
 
 /// The lines the config holds under the pair's heading.
-fn last_sync(world: &World) -> Result<Vec<String>, String> {
+pub(crate) fn last_sync(world: &World) -> Result<Vec<String>, String> {
     let heading = heading(world)?;
     Ok(config_text(world)?
         .lines()
@@ -387,7 +392,7 @@ fn change_last_sync(world: &World, old: &str, new: &str) -> Result<(), String> {
 fn one_last_sync_per_steered_table(world: &World) -> Result<(), String> {
     let held = last_sync(world)?;
     // products has no steering column, so no line.
-    if held == ["notes = 3", "orders = 3"] {
+    if held == [NOTES_AT_3, ORDERS_AT_3] {
         Ok(())
     } else {
         Err(format!("the config holds {held:?} for the pair"))
@@ -433,7 +438,7 @@ fn edited_and_kept_removed(world: &World) -> Result<(), String> {
     // Behind the cursor, so only a read of every row finds it.
     edit_in_source(world, "2")?;
     let text = config_text(world)?;
-    let section = format!("{}\nnotes = 3\norders = 3\n", heading(world)?);
+    let section = format!("{}\n{NOTES_AT_3}\n{ORDERS_AT_3}\n", heading(world)?);
     if !text.contains(&section) {
         return Err(format!("the config holds no {section:?}: {text:?}"));
     }
@@ -449,7 +454,7 @@ fn edited_and_kept_removed(world: &World) -> Result<(), String> {
 )]
 fn edited_and_last_sync_not_a_timestamp(world: &World) -> Result<(), String> {
     edit_in_source(world, "2")?;
-    change_last_sync(world, "notes = 3", "notes = \"yesterday\"")
+    change_last_sync(world, NOTES_AT_3, "notes = \"yesterday\"")
 }
 
 #[given("a row with no steering value is then added in the source")]
@@ -478,7 +483,8 @@ fn says_read_whole(world: &World) -> Result<(), String> {
 #[then("the config holds no last_sync for that table")]
 fn no_last_sync_for_notes(world: &World) -> Result<(), String> {
     let held = last_sync(world)?;
-    if held == ["orders = 3"] {
+    // Whatever the scenario's other tables leave.
+    if held.iter().all(|line| !line.starts_with("notes")) {
         Ok(())
     } else {
         Err(format!("the config holds {held:?} for the pair"))
@@ -502,10 +508,16 @@ fn names_the_row_stopped(world: &World) -> Result<(), String> {
     names_stopped(world, "notes")?;
     let output = world.output.get().ok_or("smugglr was not run")?;
     let printed = String::from_utf8_lossy(&output.stdout);
-    if output.status.code() == Some(3) && printed.lines().any(|line| line == "    rows: n1") {
+    let (_, query) = world.new_row.get().ok_or("no row is watched")?;
+    let id = query
+        .split('\'')
+        .nth(1)
+        .ok_or("the watched row has no key")?;
+    let named = format!("    rows: {id}");
+    if output.status.code() == Some(3) && printed.lines().any(|line| line == named) {
         Ok(())
     } else {
-        Err(format!("the record does not name n1{}", said(world)))
+        Err(format!("the record does not name {id}{}", said(world)))
     }
 }
 
@@ -541,7 +553,7 @@ fn added_behind_last_sync(world: &World) -> Result<(), String> {
 
 #[given("that table's last_sync is set back to before that row")]
 fn last_sync_set_back(world: &World) -> Result<(), String> {
-    change_last_sync(world, "notes = 3", "notes = 1")
+    change_last_sync(world, NOTES_AT_3, "notes = 1")
 }
 
 /// A config as a person writes one, with nothing smugglr wrote.
@@ -572,7 +584,7 @@ fn sync_with_the_persons_config(world: &World) -> Result<(), String> {
 fn every_line_unchanged(world: &World) -> Result<(), String> {
     let text = config_text(world)?;
     let want = format!(
-        "{WRITTEN}\n\n{}\nnotes = 11\norders = 10\n",
+        "{WRITTEN}\n\n{}\nnotes = \"1970-01-01T00:00:11.000Z\"\norders = \"1970-01-01T00:00:10.000Z\"\n",
         heading(world)?
     );
     if text == want {
@@ -608,7 +620,8 @@ fn no_last_sync_later_than_now(world: &World) -> Result<(), String> {
     for line in last_sync(world)? {
         let at = line
             .split_once(" = ")
-            .and_then(|(_, at)| at.parse::<u64>().ok())
+            .and_then(|(_, at)| Moment::read(&at.replace('"', "'"), None))
+            .and_then(|at| u64::try_from(at.seconds()).ok())
             .ok_or_else(|| format!("the config holds {line:?}"))?;
         if at > now {
             return Err(format!("the config holds {line:?}, later than {now}"));

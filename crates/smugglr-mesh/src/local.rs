@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use smugglr_core::change::{Change, op};
-use smugglr_core::envelope::{self, Arrival, Envelope, Here, VERSION, receive, receive_replayed};
+use smugglr_core::envelope::{
+    self, Arrival, Envelope, Here, VERSION, receive, receive_replayed, unread_between,
+};
 use smugglr_core::hex::{hex, unhex};
 use smugglr_core::ignore::Ignore;
 use smugglr_core::plan::Hashes;
@@ -411,6 +413,7 @@ impl Local {
             let Some(table) = self.tables.get(name) else {
                 continue;
             };
+            let format = settings.steering.format(name);
             let steering = settings
                 .steering
                 .column(name)
@@ -433,7 +436,8 @@ impl Local {
                     Here {
                         hash,
                         last_from: self.last_from.get(&at).copied(),
-                        steering: steering.and_then(|i| Some((i, row?.get(i)?.clone()))),
+                        steering: steering
+                            .and_then(|i| Some((i, row?.get(i)?.clone(), format.cloned()))),
                         tombstone: self.tombstones.get(&at).cloned(),
                     },
                 );
@@ -662,10 +666,15 @@ impl Local {
                 // Decided, so acknowledged, and named once however often
                 // a copy arrives (FR-SMUGGLR-078 rev 24).
                 Arrival::Stop => {
+                    let here = here(change).steering;
+                    let column = settings.steering.column(&change.table).unwrap_or_default();
+                    let why = here
+                        .and_then(|here| unread_between(change, &here, column))
+                        .map_or_else(String::new, |why| format!("; {why}"));
                     self.name(
                         envelope,
                         &format!(
-                            "stopped {} {:?}: changed here and in a change from {}",
+                            "stopped {} {:?}: changed here and in a change from {}{why}",
                             change.table, change.key, envelope.node
                         ),
                     );
@@ -923,7 +932,7 @@ mod tests {
     use smugglr_core::plan::SyncMode;
     use smugglr_core::row_hash::row_hash;
     use smugglr_core::shape::Stamp;
-    use smugglr_core::steering::Steering;
+    use smugglr_core::steering::{Format, Steering};
     use smugglr_memory::Files;
     use smugglr_place::LocalFile;
 
@@ -946,7 +955,7 @@ mod tests {
         row_hash(&columns)
     }
 
-    /// A node whose database holds one row at `row("f", "1")`, and has noted
+    /// A node whose database holds one row at `row("f", "2026-01-01")`, and has noted
     /// it, under `--sync-mode last` steered by `updated`.
     struct Node {
         place: LocalFile,
@@ -966,7 +975,7 @@ mod tests {
             let path = dir.join("node.db");
             Connection::open(&path)?.execute_batch(
                 "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT, updated TEXT);
-                 INSERT INTO notes VALUES ('1', 'f', '1');",
+                 INSERT INTO notes VALUES ('1', 'f', '2026-01-01');",
             )?;
             let settings = Settings {
                 store: Arc::new(Files::new(dir.join("kept"))),
@@ -1055,9 +1064,9 @@ mod tests {
     #[test]
     fn a_conflict_kept_under_last_lands_and_its_next_copy_is_a_repeat() -> Tried {
         let mut node = Node::new()?;
-        let f = hash(&row("f", "1"));
-        node.edit_here("mine", "2")?;
-        let theirs = node.signed(Some(f), row("theirs", "3"));
+        let f = hash(&row("f", "2026-01-01"));
+        node.edit_here("mine", "2026-01-02")?;
+        let theirs = node.signed(Some(f), row("theirs", "2026-01-03"));
 
         let applied = node.take(std::slice::from_ref(&theirs))?;
         assert_eq!(applied.wrote, [theirs.signature]);
@@ -1073,9 +1082,9 @@ mod tests {
     #[test]
     fn a_conflict_not_further_on_leaves_the_row_here() -> Tried {
         let mut node = Node::new()?;
-        let f = hash(&row("f", "1"));
-        node.edit_here("mine", "3")?;
-        let theirs = node.signed(Some(f), row("theirs", "2"));
+        let f = hash(&row("f", "2026-01-01"));
+        node.edit_here("mine", "2026-01-03")?;
+        let theirs = node.signed(Some(f), row("theirs", "2026-01-02"));
 
         let applied = node.take(std::slice::from_ref(&theirs))?;
         assert_eq!(applied.has, [theirs.signature]);
@@ -1088,10 +1097,10 @@ mod tests {
     #[test]
     fn a_kept_conflict_then_its_next_change_in_one_burst_both_land() -> Tried {
         let mut node = Node::new()?;
-        let f = hash(&row("f", "1"));
-        node.edit_here("mine", "2")?;
-        let first = node.signed(Some(f), row("first", "3"));
-        let second = node.signed(first.change.to, row("second", "4"));
+        let f = hash(&row("f", "2026-01-01"));
+        node.edit_here("mine", "2026-01-02")?;
+        let first = node.signed(Some(f), row("first", "2026-01-03"));
+        let second = node.signed(first.change.to, row("second", "2026-01-04"));
 
         let applied = node.take(&[first.clone(), second.clone()])?;
         assert_eq!(applied.wrote, [first.signature, second.signature]);
@@ -1103,11 +1112,11 @@ mod tests {
     #[test]
     fn a_row_that_moved_since_it_was_read_is_held_not_overwritten() -> Tried {
         let mut node = Node::new()?;
-        let f = hash(&row("f", "1"));
-        node.edit_here("mine", "2")?;
-        let theirs = node.signed(Some(f), row("theirs", "3"));
+        let f = hash(&row("f", "2026-01-01"));
+        node.edit_here("mine", "2026-01-02")?;
+        let theirs = node.signed(Some(f), row("theirs", "2026-01-03"));
         // The guard the decision read, which a move since then no longer meets.
-        let stale = Some(hash(&row("gone", "9")));
+        let stale = Some(hash(&row("gone", "2026-01-09")));
         let (mut applied, mut moves) = (Applied::default(), Vec::new());
         node.local.write(
             &mut node.place,
@@ -1125,21 +1134,41 @@ mod tests {
     #[test]
     fn only_a_keys_last_change_in_a_burst_should_read_back_as_its_to() -> Tried {
         let node = Node::new()?;
-        let first = node.signed(None, row("first", "2"));
-        let second = node.signed(first.change.to, row("second", "3"));
+        let first = node.signed(None, row("first", "2026-01-02"));
+        let second = node.signed(first.change.to, row("second", "2026-01-03"));
         let burst = [(&first, None), (&second, first.change.to)];
         let key = vec![ID.to_owned()];
         let landed = BTreeSet::from([key.clone()]);
 
-        let settled = HashMap::from([(key.clone(), hash(&row("second", "3")))]);
+        let settled = HashMap::from([(key.clone(), hash(&row("second", "2026-01-03")))]);
         assert_eq!(misread(&burst, &landed, &settled).len(), 0);
 
-        let other = HashMap::from([(key, hash(&row("other", "4")))]);
+        let other = HashMap::from([(key, hash(&row("other", "2026-01-04")))]);
         let wrong: Vec<[u8; 32]> = misread(&burst, &landed, &other)
             .iter()
             .map(|envelope| envelope.signature)
             .collect();
         assert_eq!(wrong, [second.signature]);
+        Ok(())
+    }
+
+    /// A date the node cannot read has no order against another: the row
+    /// stops here and keeps its copy, on every node that hears the change.
+    #[test]
+    fn a_conflict_whose_dates_cannot_be_read_stops_and_leaves_the_row_here() -> Tried {
+        let mut node = Node::new()?;
+        let f = hash(&row("f", "2026-01-01"));
+        node.edit_here("mine", "03/04/2026")?;
+        let theirs = node.signed(Some(f), row("theirs", "04/03/2026"));
+        let applied = node.take(std::slice::from_ref(&theirs))?;
+        assert_eq!(applied.decided, [theirs.signature]);
+        assert_eq!(node.body()?, "mine");
+        // With a format the dates say which is later.
+        node.settings.steering.format = Some(Format::new("%m/%d/%Y")?);
+        let later = node.signed(Some(f), row("later", "12/31/2026"));
+        let applied = node.take(std::slice::from_ref(&later))?;
+        assert_eq!(applied.wrote, [later.signature]);
+        assert_eq!(node.body()?, "later");
         Ok(())
     }
 }
