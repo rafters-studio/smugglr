@@ -48,7 +48,7 @@ pub(crate) fn trusted(cursor: &str) -> bool {
 }
 
 /// What the config holds under `pair`, table by table: `None` for a value
-/// that is neither text, a number nor a date. No heading, or no config, is
+/// that is neither text nor a number. No heading, or no config, is
 /// none held.
 ///
 /// # Errors
@@ -108,15 +108,17 @@ fn held(text: &str, pair: &str) -> Result<Cursors, String> {
         .collect())
 }
 
-/// A TOML value as SQLite's `quote()` text.
+/// A TOML value as SQLite's `quote()` text; `None` when it is neither text
+/// nor a number.
 fn quote(value: &Value) -> Option<String> {
     let text = |text: &str| format!("'{}'", text.replace('\'', "''"));
     match value {
         Value::String(value) => Some(text(value)),
-        Value::Datetime(value) => Some(text(&value.to_string())),
         Value::Integer(value) => Some(value.to_string()),
         Value::Float(value) => Some(format!("{value:?}")),
-        Value::Boolean(_) | Value::Array(_) | Value::Table(_) => None,
+        // TOML's own date is one a column may write in several ways, so it
+        // does not say which rows are past it.
+        Value::Datetime(_) | Value::Boolean(_) | Value::Array(_) | Value::Table(_) => None,
     }
 }
 
@@ -360,7 +362,7 @@ mod tests {
         assert_eq!(
             held(text, PAIR),
             Ok(cursors(&[
-                ("a", Some("'2026-12-23T20:12:00Z'")),
+                ("a", None),
                 ("b", Some("'it''s'")),
                 ("c", Some("1.5")),
                 ("d", None),

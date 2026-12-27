@@ -199,7 +199,8 @@ The heading holds each place's address, a file's as its full path, and is the sa
 A table is read whole, every row in both places, when:
 
 - it has no `last_sync` yet, or no steering column;
-- its `last_sync` is not a timestamp, or is later than now. smugglr writes none like that, so a row stamped in the future hides no other row;
+- its `last_sync` is not a timestamp, or is later than now. Text goes in quotes: a date without them is not one a column holds. smugglr writes none like that, so a row stamped in the future hides no other row;
+- a row in either place is stamped in another form than `last_sync`: numbers where it is text, or seconds where it is milliseconds;
 - a row in either place has no value in any steering column. Such a row is never at or past a `last_sync`, so it would be missed. The table keeps no `last_sync` while it holds one, and the record names it.
 
 2jz-gte carries no deletes. When rows are deleted with `DELETE`, use `b48`. On 2jz-gte a row removed with `DELETE` stays in the other place. Behind `last_sync` it is not read, and the places stay different; at or past it, it is a row one place alone holds, and it is copied back. When a table is read whole, every such row is copied back. Here `n1` and `n3` are deleted on the laptop after the first sync:

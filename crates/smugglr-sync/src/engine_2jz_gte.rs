@@ -681,8 +681,9 @@ mod tests {
         Ok(())
     }
 
-    /// A `last_sync` a person writes in another form than the column's hides
-    /// no row, and the run puts the column's own form back.
+    /// A `last_sync` that is text over a column of numbers, a number over
+    /// one of text, or milliseconds over one of seconds hides no row, and
+    /// the run puts the column's own form back.
     #[test]
     fn a_cursor_in_another_form_than_the_column_hides_no_row()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -724,6 +725,29 @@ mod tests {
             assert!(pair.alike()?, "{name}: {record:?}");
             assert!(record.read_whole.is_empty(), "{name}: {record:?}");
             assert_eq!(pair.kept(), format!("notes = {top}\n"), "{name}");
+        }
+        Ok(())
+    }
+
+    /// TOML's own date does not say how the column writes one, a space or a
+    /// `T`, so it is no cursor: a later row of that day is still found.
+    #[test]
+    fn a_date_set_back_without_quotes_hides_no_row() -> Result<(), Box<dyn std::error::Error>> {
+        let rows = "('n1', 'one', '2026-12-21 09:00:00'), ('n2', 'two', '2026-12-22 09:00:00')";
+        for (i, line) in ["2026-12-21 10:00:00", "2026-12-21T10:00:00Z", "2026-12-21"]
+            .iter()
+            .enumerate()
+        {
+            let mut pair = Pair::new(&format!("bare-{i}"), "TEXT", rows)?;
+            pair.run(false)?;
+            pair.keep(&format!("notes = {line}"))?;
+            pair.sql(
+                "source.db",
+                "INSERT INTO notes VALUES ('n3', 'three', '2026-12-21 12:00:00')",
+            )?;
+            pair.run(false)?;
+            assert!(pair.alike()?, "{line}");
+            assert_eq!(pair.kept(), "notes = \"2026-12-22 09:00:00\"\n");
         }
         Ok(())
     }
