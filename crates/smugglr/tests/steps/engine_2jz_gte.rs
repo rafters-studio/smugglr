@@ -339,47 +339,282 @@ fn look_at_what_is_kept(world: &World) -> Result<(), String> {
     Ok(())
 }
 
-#[then("it holds one line for each table with a steering column")]
-fn one_line_per_steered_table(world: &World) -> Result<(), String> {
-    let files = world.records.get().ok_or("nobody looked")?;
+/// The config's text.
+fn config_text(world: &World) -> Result<String, String> {
+    let file = world.config()?.join("config.toml");
+    std::fs::read_to_string(&file).map_err(|err| format!("{}: {err}", file.display()))
+}
+
+/// The heading `last_sync` is under for the scenario's two places: their
+/// addresses, a file's in full, in order, as the config holds it.
+fn heading(world: &World) -> Result<String, String> {
+    let (source, target) = places(world)?;
+    let full = |path: &str| -> Result<String, String> {
+        std::fs::canonicalize(path)
+            .map(|path| path.display().to_string().replace('\\', "\\\\"))
+            .map_err(|err| format!("{path}: {err}"))
+    };
+    let mut pair = [full(&source)?, full(&target)?];
+    pair.sort();
+    Ok(format!("[last_sync.\"{} <> {}\"]", pair[0], pair[1]))
+}
+
+/// The lines the config holds under the pair's heading.
+fn last_sync(world: &World) -> Result<Vec<String>, String> {
+    let heading = heading(world)?;
+    Ok(config_text(world)?
+        .lines()
+        .skip_while(|line| *line != heading)
+        .skip(1)
+        .take_while(|line| !line.is_empty() && !line.starts_with('['))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Replaces the line of `last_sync` that is `old` with `new`.
+fn change_last_sync(world: &World, old: &str, new: &str) -> Result<(), String> {
+    let text = config_text(world)?;
+    let line = format!("{old}\n");
+    if text.matches(&line).count() != 1 {
+        return Err(format!("the config has no one line {old:?}: {text:?}"));
+    }
+    crate::cli::config(world, &text.replace(&line, &format!("{new}\n")))
+}
+
+#[then(
+    "the config holds one last_sync for each table with a steering column, under the two places"
+)]
+fn one_last_sync_per_steered_table(world: &World) -> Result<(), String> {
+    let held = last_sync(world)?;
     // products has no steering column, so no line.
-    let want = "cursors\nnotes\t3\norders\t3\n";
-    if files == [want] {
+    if held == ["notes = 3", "orders = 3"] {
         Ok(())
     } else {
-        Err(format!("smugglr keeps {files:?}, not {want:?}"))
+        Err(format!("the config holds {held:?} for the pair"))
     }
 }
 
-#[then("it holds no key of any row")]
-fn no_key_kept(world: &World) -> Result<(), String> {
+#[then("smugglr keeps no other file for the pair")]
+fn keeps_no_other_file(world: &World) -> Result<(), String> {
     let files = world.records.get().ok_or("nobody looked")?;
-    match files
-        .iter()
-        .find(|file| KEYS.iter().any(|key| file.contains(key)))
-    {
-        Some(file) => Err(format!("smugglr keeps a row's key: {file:?}")),
+    let dir = world.config()?;
+    let names = std::fs::read_dir(&dir)
+        .map_err(|err| format!("{}: {err}", dir.display()))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
+    if files.is_empty() && names == ["config.toml"] {
+        Ok(())
+    } else {
+        Err(format!("smugglr keeps {names:?}, holding {files:?}"))
+    }
+}
+
+#[then("nothing it keeps holds the key of any row")]
+fn no_key_kept(world: &World) -> Result<(), String> {
+    // The heading holds the places' paths, which are no row's.
+    let held = config_text(world)?.replace(&heading(world)?, "");
+    match KEYS.iter().find(|key| held.contains(*key)) {
+        Some(key) => Err(format!("the config holds the key {key}: {held:?}")),
         None => Ok(()),
     }
 }
 
-#[given("rows are then edited in the source and what smugglr keeps for the pair is removed")]
-fn edited_and_kept_removed(world: &World) -> Result<(), String> {
+/// An edit in the source, stamped past the cursor or, as `at`, behind it.
+fn edit_in_source(world: &World, at: &str) -> Result<(), String> {
     sql_on(
         &places(world)?.0,
-        "UPDATE notes SET body = 'edited', updated_at = 11 WHERE id = 'n1'",
-    )?;
-    let dir = world.config()?;
-    for entry in std::fs::read_dir(&dir).map_err(|err| format!("{}: {err}", dir.display()))? {
-        let path = entry.map_err(|err| err.to_string())?.path();
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        }
+        &format!("UPDATE notes SET body = 'edited', updated_at = {at} WHERE id = 'n1'"),
+    )
+}
+
+#[given("rows are then edited in the source and what smugglr keeps for the pair is removed")]
+fn edited_and_kept_removed(world: &World) -> Result<(), String> {
+    // Behind the cursor, so only a read of every row finds it.
+    edit_in_source(world, "2")?;
+    let text = config_text(world)?;
+    let section = format!("{}\nnotes = 3\norders = 3\n", heading(world)?);
+    if !text.contains(&section) {
+        return Err(format!("the config holds no {section:?}: {text:?}"));
     }
+    crate::cli::config(world, &text.replace(&section, ""))?;
     match kept(world)?.len() {
         0 => Ok(()),
         n => Err(format!("smugglr still keeps {n} files for the pair")),
     }
+}
+
+#[given(
+    "rows are then edited in the source and that table's last_sync is set to text that is not a timestamp"
+)]
+fn edited_and_last_sync_not_a_timestamp(world: &World) -> Result<(), String> {
+    edit_in_source(world, "2")?;
+    change_last_sync(world, "notes = 3", "notes = \"yesterday\"")
+}
+
+#[given("a row with no steering value is then added in the source")]
+fn added_without_a_value(world: &World) -> Result<(), String> {
+    sql_on(
+        &places(world)?.0,
+        "INSERT INTO notes VALUES ('n4', 'fourth', NULL, NULL)",
+    )
+}
+
+#[then("the record says that table was read whole because a row has no steering value")]
+fn says_read_whole(world: &World) -> Result<(), String> {
+    let output = world.output.get().ok_or("smugglr was not run")?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let named: Vec<&str> = printed
+        .lines()
+        .filter(|line| line.contains("read whole"))
+        .collect();
+    if named == ["  read whole: notes (a row has no steering value)"] {
+        Ok(())
+    } else {
+        Err(format!("the record says {named:?}{}", said(world)))
+    }
+}
+
+#[then("the config holds no last_sync for that table")]
+fn no_last_sync_for_notes(world: &World) -> Result<(), String> {
+    let held = last_sync(world)?;
+    if held == ["orders = 3"] {
+        Ok(())
+    } else {
+        Err(format!("the config holds {held:?} for the pair"))
+    }
+}
+
+#[given("a row is then edited in the source and its steering value cleared")]
+fn edited_and_value_cleared(world: &World) -> Result<(), String> {
+    let (source, target) = places(world)?;
+    watch(world, "notes", "n1");
+    edit_in_source(world, "NULL")?;
+    world.records.set(vec![
+        format!("{:?}", watched_in(world, &source)?),
+        format!("{:?}", watched_in(world, &target)?),
+    ]);
+    Ok(())
+}
+
+#[then("the record names that row as stopped")]
+fn names_the_row_stopped(world: &World) -> Result<(), String> {
+    names_stopped(world, "notes")?;
+    let output = world.output.get().ok_or("smugglr was not run")?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    if output.status.code() == Some(3) && printed.lines().any(|line| line == "    rows: n1") {
+        Ok(())
+    } else {
+        Err(format!("the record does not name n1{}", said(world)))
+    }
+}
+
+#[then("each place holds its own copy of that row")]
+fn each_holds_its_own(world: &World) -> Result<(), String> {
+    let (source, target) = places(world)?;
+    let held = [
+        format!("{:?}", watched_in(world, &source)?),
+        format!("{:?}", watched_in(world, &target)?),
+    ];
+    let before = world.records.get().ok_or("no copy of the row was kept")?;
+    if before == held && held[0] != held[1] {
+        Ok(())
+    } else {
+        Err(format!("the places held {before:?} and now hold {held:?}"))
+    }
+}
+
+#[given("a row stamped behind last_sync is then added in the source")]
+fn added_behind_last_sync(world: &World) -> Result<(), String> {
+    sql_on(
+        &places(world)?.0,
+        "INSERT INTO notes VALUES ('n4', 'fourth', 2, NULL)",
+    )?;
+    // Behind it, the row is not found.
+    world.sync_ok()?;
+    if rows_of(&places(world)?.1, "SELECT id FROM notes WHERE id = 'n4'")?.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("the row was found behind last_sync{}", said(world)))
+    }
+}
+
+#[given("that table's last_sync is set back to before that row")]
+fn last_sync_set_back(world: &World) -> Result<(), String> {
+    change_last_sync(world, "notes = 3", "notes = 1")
+}
+
+/// A config as a person writes one, with nothing smugglr wrote.
+const WRITTEN: &str = "# How this machine syncs.\nengine = \"2jz-gte\"   # fast\n\
+     steering = 'updated_at'\n\nignore = [\n  \"cache_*\", # rebuilt\n]\n\n\
+     [tables.products]\nsteering = \"name\"\n# no newline after this";
+
+#[given("a config holding settings and comments the person wrote")]
+fn config_the_person_wrote(world: &World) -> Result<(), String> {
+    crate::cli::config(world, WRITTEN)
+}
+
+#[when(
+    "the agent runs smugglr sync on two places on the 2jz-gte engine, with a steering column named"
+)]
+fn sync_with_the_persons_config(world: &World) -> Result<(), String> {
+    world
+        .source
+        .set(world.place("source.db", &format!("{SHAPE}; {ROWS}"))?);
+    world.target.set(world.place("target.db", SHAPE)?);
+    world.sync_ok()?;
+    // Again with a row further on, so last_sync is changed as well as made.
+    added_and_edited_in_source(world)?;
+    world.sync_ok()
+}
+
+#[then("every line the person wrote is in the config unchanged")]
+fn every_line_unchanged(world: &World) -> Result<(), String> {
+    let text = config_text(world)?;
+    let want = format!(
+        "{WRITTEN}\n\n{}\nnotes = 11\norders = 10\n",
+        heading(world)?
+    );
+    if text == want {
+        Ok(())
+    } else {
+        Err(format!("the config holds {text:?}, not {want:?}"))
+    }
+}
+
+#[given("a row stamped later than now is then added in the source and synced")]
+fn added_later_than_now(world: &World) -> Result<(), String> {
+    sql_on(
+        &places(world)?.0,
+        "INSERT INTO notes VALUES ('n4', 'fourth', unixepoch('now', '+1 day'), NULL)",
+    )?;
+    world.sync_ok()
+}
+
+#[given("a row stamped now is then added in the target")]
+fn added_now(world: &World) -> Result<(), String> {
+    sql_on(
+        &places(world)?.1,
+        "INSERT INTO notes VALUES ('n5', 'fifth', unixepoch('now'), NULL)",
+    )
+}
+
+#[then("the config holds no last_sync later than now")]
+fn no_last_sync_later_than_now(world: &World) -> Result<(), String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_secs();
+    for line in last_sync(world)? {
+        let at = line
+            .split_once(" = ")
+            .and_then(|(_, at)| at.parse::<u64>().ok())
+            .ok_or_else(|| format!("the config holds {line:?}"))?;
+        if at > now {
+            return Err(format!("the config holds {line:?}, later than {now}"));
+        }
+    }
+    Ok(())
 }
 
 #[given("a row's deleted_at is set in the source and its updated_at left alone")]

@@ -40,6 +40,10 @@ pub const SELF_KEYED_CLASH: &str = "Both places handed out these keys to differe
      choose, and does no re-sequencing. A random, unique key, such as UUIDv7, lets two writers \
      sync.";
 
+/// Why the 2jz-gte engine read a whole table: a row has a value in none of
+/// its steering columns (FR-SMUGGLR-087).
+pub const NO_STEERING_VALUE: &str = "a row has no steering value";
+
 /// The page that shows why a key the database hands out makes a mess.
 pub const SELF_KEYED_PAGE: &str =
     "https://github.com/rafters-studio/smugglr/blob/main/docs/integer-keys.md";
@@ -120,6 +124,10 @@ pub struct Record {
     /// once (FR-SMUGGLR-069).
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub self_keyed: BTreeSet<String>,
+    /// The tables the 2jz-gte engine read whole because a row has no steering
+    /// value, each with why (FR-SMUGGLR-087).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub read_whole: BTreeMap<String, String>,
     /// The shapes of the places differ: the run stopped before any row was
     /// read (FR-SMUGGLR-070).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,6 +323,7 @@ impl Record {
             tables,
             ignored,
             self_keyed: BTreeSet::new(),
+            read_whole: BTreeMap::new(),
             shape: None,
             dropped: Vec::new(),
             targets_remaining: None,
@@ -338,6 +347,7 @@ impl Record {
             tables: BTreeMap::new(),
             ignored,
             self_keyed: BTreeSet::new(),
+            read_whole: BTreeMap::new(),
             shape: Some(ShapeStop {
                 why: mismatch.why(),
                 mismatch,
@@ -363,6 +373,7 @@ impl Record {
             tables: BTreeMap::new(),
             ignored,
             self_keyed: BTreeSet::new(),
+            read_whole: BTreeMap::new(),
             shape: None,
             dropped: Vec::new(),
             targets_remaining: None,
@@ -750,6 +761,9 @@ impl fmt::Display for Record {
             &self.self_keyed,
             &format!(" ({SELF_KEYED_PAGE})"),
         )?;
+        for (table, why) in &self.read_whole {
+            writeln!(f, "  read whole: {} ({why})", printable(table))?;
+        }
         if let Some(shape) = &self.shape {
             writeln!(f, "  shape: {}", shape.why)?;
         }
@@ -821,6 +835,24 @@ mod tests {
         let text = keys(&[key]);
         assert!(!text.contains('\u{1b}'), "{text:?}");
         assert_eq!(text, "a\\u{1b}[2Jb");
+    }
+
+    #[test]
+    fn a_table_read_whole_is_named_with_why() {
+        let mut record = super::Record::new([].into(), [].into(), false, None);
+        assert!(!record.json().contains("read_whole"));
+        record
+            .read_whole
+            .insert("notes".to_owned(), super::NO_STEERING_VALUE.to_owned());
+        assert_eq!(
+            record.to_string(),
+            "smugglr sync: done\n  read whole: notes (a row has no steering value)\n"
+        );
+        assert!(
+            record
+                .json()
+                .contains("\"notes\": \"a row has no steering value\"")
+        );
     }
 
     #[test]

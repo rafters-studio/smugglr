@@ -211,7 +211,9 @@ pub trait Place {
 
     /// [`Place::hashes`] for only the rows whose furthest of `columns` is at
     /// or past `from`, a value's `quote()` text, each with that furthest
-    /// value.
+    /// value. With them, in the same statement, come the rows `from` says
+    /// nothing of: those with no value in any of `columns`, given as `NULL`,
+    /// and those whose value is another form of timestamp than `from`.
     ///
     /// # Errors
     /// When the place cannot be read.
@@ -222,7 +224,7 @@ pub trait Place {
         from: &str,
     ) -> Result<Vec<(Key, [u8; 16], String)>, Error> {
         let width = table.key.len();
-        let sql = queries::quoted_rows_from(table, self.value_limit(), columns);
+        let sql = queries::quoted_rows_from(table, self.value_limit(), columns, from);
         Ok(self
             .select(&sql, &[from.to_owned()])?
             .into_iter()
@@ -235,18 +237,21 @@ pub trait Place {
             .collect())
     }
 
-    /// The `quote()` text of the furthest value `columns` hold in the table;
-    /// `None` when the table is empty.
+    /// The `quote()` text of the furthest value `columns` hold in the table,
+    /// `None` when they hold none, and whether any row has a value in none
+    /// of them.
     ///
     /// # Errors
     /// When the place cannot be read.
-    fn furthest(&mut self, table: &Table, columns: &[String]) -> Result<Option<String>, Error> {
-        let rows = self.select(&queries::furthest(table, columns), &[])?;
-        Ok(rows
-            .into_iter()
-            .next()
-            .and_then(|mut row| row.pop())
-            .filter(|text| text != "NULL"))
+    fn furthest(
+        &mut self,
+        table: &Table,
+        columns: &[String],
+    ) -> Result<(Option<String>, bool), Error> {
+        let mut rows = self.select(&queries::furthest(table, columns), &[])?;
+        let mut row = rows.pop().unwrap_or_default().into_iter();
+        let furthest = row.next().filter(|text| text != "NULL");
+        Ok((furthest, row.next().is_some_and(|without| without != "0")))
     }
 
     /// The columns of each row whose key is asked for, in column order; a key
