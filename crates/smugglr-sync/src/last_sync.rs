@@ -10,12 +10,13 @@
 //! The file is the person's. It is edited in place, by where the parser says
 //! each value is, and every byte that is not a `last_sync` stays as it was.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use smugglr_core::steering::timestamp;
+use smugglr_core::steering::{further_on, timestamp};
 use smugglr_memory::Store;
 use toml::Value;
 use toml::de::{DeTable, DeValue};
@@ -164,7 +165,11 @@ fn edited(text: &str, pair: &str, cursors: &Cursors) -> Result<String, String> {
     // Last first: each new line goes right under the heading, so they end up
     // in order.
     for (table, cursor) in cursors.iter().rev() {
-        if want.get(table) == Some(cursor) && cursor.is_some() {
+        if cursor.is_some()
+            && want
+                .get(table)
+                .is_some_and(|held| same(held.as_ref(), cursor.as_ref()))
+        {
             continue;
         }
         if let Some(cursor) = cursor {
@@ -177,10 +182,25 @@ fn edited(text: &str, pair: &str, cursors: &Cursors) -> Result<String, String> {
     }
     // A shape this cannot edit, such as an inline table, is never written
     // half changed.
-    if held(&out, pair).as_ref() == Ok(&want) {
+    let now = held(&out, pair)?;
+    if now.len() == want.len()
+        && now
+            .iter()
+            .zip(&want)
+            .all(|((a, held), (b, wanted))| a == b && same(held.as_ref(), wanted.as_ref()))
+    {
         Ok(out)
     } else {
         Err(misplaced(pair))
+    }
+}
+
+/// Whether two cursors are the same value. Their text may differ: SQLite and
+/// TOML's reader write some fractions with different last digits.
+fn same(a: Option<&String>, b: Option<&String>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => further_on(a, b) == Ordering::Equal,
+        (a, b) => a == b,
     }
 }
 

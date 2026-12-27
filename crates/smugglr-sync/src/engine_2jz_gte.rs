@@ -728,6 +728,26 @@ mod tests {
         Ok(())
     }
 
+    /// Seconds with a fraction, as many a program stamps a row: kept as
+    /// `quote()` gives them, whatever digits those are.
+    #[test]
+    fn a_real_cursor_is_kept_and_read_back() -> Result<(), Box<dyn std::error::Error>> {
+        for (i, at) in ["1700000001.1", "1700000001.8518519", "1700000000.4938271"]
+            .iter()
+            .enumerate()
+        {
+            let rows = format!("('n1', 'one', 1700000000.5), ('n2', 'two', {at})");
+            let mut pair = Pair::new(&format!("real-{i}"), "REAL", &rows)?;
+            pair.run(false)?;
+            let kept = pair.kept();
+            assert!(kept.starts_with("notes = 1"), "{kept}");
+            pair.run(false)?;
+            assert_eq!((pair.source.asked.len(), pair.target.asked.len()), (1, 1));
+            assert_eq!(pair.kept(), kept);
+        }
+        Ok(())
+    }
+
     /// A `last_sync` later than now goes, even when the table's furthest
     /// value cannot take its place; one the table still agrees with stays.
     #[test]
