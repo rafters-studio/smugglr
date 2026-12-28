@@ -105,6 +105,8 @@ the stash blob and the mesh wire are unchanged.
   a symlink, keeps the file's permissions and, where it can, its group, and
   goes through a temporary file no other run uses (#724, PR #725).
 - jiff 1.1 is a new dependency, the one reader of dates (#727, PR #730).
+- smugglr's crates now ask for each other at exactly their own version
+  (`=0.6.5`), so a later release cannot be mixed with this one (#719).
 - The scenario `the mesh port is a setting` is removed. It ran a node on the
   real UDP port 31415 and failed on any machine where another program held it
   (#699, PR #704). The mesh still uses 31415 when the config names no port.
