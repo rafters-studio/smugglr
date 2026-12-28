@@ -11,7 +11,7 @@ use smugglr_sync::Engine;
 
 #[test]
 fn a_dry_run_names_a_value_over_the_limit() -> Result<(), Box<dyn std::error::Error>> {
-    for (name, engine) in [("b48", Engine::B48), ("2jz-gte", Engine::TwoJzGte)] {
+    for (name, engine) in [("s50", Engine::S50), ("2jz-gte", Engine::TwoJzGte)] {
         let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("sync-limit-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);

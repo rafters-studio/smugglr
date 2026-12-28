@@ -784,11 +784,11 @@ fn exits_2_before_reading(world: &World) -> Result<(), String> {
     }
 }
 
-#[then("the error names 2jz-gte and b48")]
+#[then("the error names 2jz-gte and s50")]
 fn error_names_both_engines(world: &World) -> Result<(), String> {
     let output = world.output.get().ok_or("smugglr was not run")?;
     let error = String::from_utf8_lossy(&output.stderr);
-    if error.contains("2jz-gte") && error.contains("b48") {
+    if error.contains("2jz-gte") && error.contains("s50") {
         Ok(())
     } else {
         Err(format!("smugglr said {error:?}"))

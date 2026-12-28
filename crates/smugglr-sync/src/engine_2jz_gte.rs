@@ -1,6 +1,6 @@
-//! The 2jz-gte engine (FR-SMUGGLR-087), beside b48, the memory engine in
+//! The 2jz-gte engine (FR-SMUGGLR-087), beside s50, the memory engine in
 //! this crate's `sync`, on the same places: `engine = "2jz-gte"` in the
-//! config runs this one, and `engine = "b48"`, or no engine named, the other.
+//! config runs this one, and `engine = "s50"`, or no engine named, the other.
 //!
 //! Nothing remembered decides anything. Each place gives each row's key and
 //! hash, and the two are compared: a key in one place only is copied to the
@@ -135,7 +135,7 @@ pub(crate) fn sync(
         let mut would = Wrote::new(max_value);
         for (table, _, planned) in &plans {
             done.insert(table.name.clone(), record::table(planned, dry));
-            // A dry run names what it would refuse for its value, as b48's
+            // A dry run names what it would refuse for its value, as s50's
             // does.
             if options.dryrun
                 && let Plan::Move { writes, .. } = planned
@@ -173,7 +173,7 @@ pub(crate) fn sync(
             if !carried.begun {
                 return Err(cause);
             }
-            // Once a write is sent a row may have been written: as on b48,
+            // Once a write is sent a row may have been written: as on s50,
             // the record keeps the tables finished and stops the one being
             // written, naming the rows it wrote (FR-SMUGGLR-060).
             let keys = made.into_iter().map(|write| write.key).collect();
@@ -878,19 +878,19 @@ mod tests {
         Ok(())
     }
 
-    /// On b48 under `--sync-mode last` a stopped row's record says which
+    /// On s50 under `--sync-mode last` a stopped row's record says which
     /// column could not be read, and a format there orders the two copies.
     #[test]
-    fn b48_names_the_column_it_could_not_read_and_reads_it_with_a_format()
+    fn s50_names_the_column_it_could_not_read_and_reads_it_with_a_format()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut pair = Pair::new("b48", "TEXT", "('n1', 'one', '03/04/2026')")?;
+        let mut pair = Pair::new("s50", "TEXT", "('n1', 'one', '03/04/2026')")?;
         pair.sql(
             "target.db",
             "UPDATE notes SET body = 'two', at = '20/03/2026'",
         )?;
         let mut options = Options {
             config_dir: Some(pair.folder.join("config")),
-            engine: Engine::B48,
+            engine: Engine::S50,
             sync_mode: SyncMode::Last,
             steering: steering("at"),
             ..Options::default()

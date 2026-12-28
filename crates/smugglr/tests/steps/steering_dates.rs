@@ -56,7 +56,7 @@ fn sync_on_each_engine(world: &World) -> Result<(), String> {
     let (source, target) = places(world)?;
     let edited = [&source, &target].map(|path| (path.clone(), std::fs::read(path)));
     let mut held = Vec::new();
-    for name in ["2jz-gte", "b48"] {
+    for name in ["2jz-gte", "s50"] {
         for (path, bytes) in &edited {
             let bytes = bytes.as_ref().map_err(|err| format!("{path}: {err}"))?;
             std::fs::write(path, bytes).map_err(|err| format!("{path}: {err}"))?;

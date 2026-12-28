@@ -143,8 +143,8 @@ impl Tab {
             ignore: self.ignore.clone(),
             max_wire: self.max_wire,
             // The browser's places are not given 2jz-gte's read statement,
-            // so a browser sync stays on b48.
-            engine: smugglr_sync::Engine::B48,
+            // so a browser sync stays on s50.
+            engine: smugglr_sync::Engine::S50,
             ..Options::default()
         };
         let mut endpoint = Fetcher::new(&self.endpoint);

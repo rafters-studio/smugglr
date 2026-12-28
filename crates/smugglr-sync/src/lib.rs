@@ -37,16 +37,16 @@ pub enum SyncType {
 }
 
 /// Which engine a sync runs on: one for the whole sync, never one per table
-/// (FR-SMUGGLR-087). When none is named, b48 runs.
+/// (FR-SMUGGLR-087). When none is named, s50 runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Engine {
     /// 2jz-gte, the engine in `engine_2jz_gte`: the two places are compared
     /// and one cursor per table is kept.
     TwoJzGte,
-    /// b48, the memory engine: every row read on every sync, each key's last
+    /// s50, the memory engine: every row read on every sync, each key's last
     /// hash kept (FR-SMUGGLR-072).
     #[default]
-    B48,
+    S50,
 }
 
 impl Engine {
@@ -55,7 +55,7 @@ impl Engine {
     pub fn named(name: &str) -> Option<Self> {
         match name {
             "2jz-gte" => Some(Self::TwoJzGte),
-            "b48" => Some(Self::B48),
+            "s50" => Some(Self::S50),
             _ => None,
         }
     }
@@ -92,10 +92,10 @@ pub struct Options {
     /// The largest value a row may hold to move, below the places' own
     /// value limits; `None` is [`DEFAULT_MAX_VALUE`], 2 MB.
     pub max_value: Option<u64>,
-    /// The steering columns the config names. b48 reads them only under
+    /// The steering columns the config names. s50 reads them only under
     /// `--sync-mode last`; 2jz-gte reads them in every mode.
     pub steering: Steering,
-    /// The engine the sync runs on, as the config names it; b48 when none
+    /// The engine the sync runs on, as the config names it; s50 when none
     /// is named.
     pub engine: Engine,
 }
@@ -157,12 +157,12 @@ pub fn sync(
     // the whole sync.
     match options.engine {
         Engine::TwoJzGte => engine_2jz_gte::sync(source, target, options),
-        Engine::B48 => b48(source, target, options),
+        Engine::S50 => s50(source, target, options),
     }
 }
 
-/// [`sync`] on b48, the memory engine (FR-SMUGGLR-072).
-fn b48(source: &mut dyn Place, target: &mut dyn Place, options: &Options) -> Result<Record, Error> {
+/// [`sync`] on s50, the memory engine (FR-SMUGGLR-072).
+fn s50(source: &mut dyn Place, target: &mut dyn Place, options: &Options) -> Result<Record, Error> {
     // An ignored table is set aside before anything else, so it is never
     // compared, hashed, read or written.
     let ignore = ignore(source, target, options);
