@@ -1,5 +1,5 @@
-# Temporary, for #579: smugglr-web's scenarios 20 times on Windows, to catch a
-# failure to reach the stand-in with its record. Removed before any PR.
+# Temporary, for #579: smugglr-web's scenarios 100 times on Windows, in five
+# jobs of 20, to catch a failure to reach the stand-in with its record. Removed before any PR.
 name: "#579 stand-in"
 
 on:
@@ -12,8 +12,12 @@ env:
 
 jobs:
   scenarios:
-    name: smugglr-web scenarios, 20 times (windows-latest)
+    name: smugglr-web scenarios, 20 times (windows-latest, ${{ matrix.job }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -29,6 +33,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --dir packages/web exec playwright install --with-deps chromium-headless-shell
       - run: cargo test -p smugglr-web --all-features --test scenarios --no-run
+      - run: netsh interface ipv4 show dynamicportrange tcp
       - name: the scenarios, 20 times
         shell: bash
         run: |

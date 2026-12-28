@@ -8,11 +8,13 @@
 //! that fails to print.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,6 +43,58 @@ pub(crate) fn millis() -> u64 {
         .ok()
         .and_then(|since| u64::try_from(since.as_millis()).ok())
         .unwrap_or(0)
+}
+
+/// The connections every scenario's stand-in has accepted in this run.
+static ACCEPTED: AtomicUsize = AtomicUsize::new(0);
+
+/// The connections this run's stand-ins accepted and, on Windows, what may
+/// have run out: the machine's TCP connections by state, the ports they hold,
+/// the range Windows picks a client's port from, and the memory left.
+pub(crate) fn connections() -> String {
+    let mut told = format!(
+        "this run's stand-ins accepted {} connections so far",
+        ACCEPTED.load(Ordering::Relaxed)
+    );
+    if !cfg!(windows) {
+        return told;
+    }
+    let run = |program: &str, args: &[&str]| match Command::new(program).args(args).output() {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+        Err(err) => format!("{program} did not start: {err}"),
+    };
+    let netstat = run("netstat", &["-anoq", "-p", "TCP"]);
+    told.push_str(&by_state(&netstat));
+    let dynamic = ["interface", "ipv4", "show", "dynamicportrange", "tcp"];
+    let excluded = ["interface", "ipv4", "show", "excludedportrange", "tcp"];
+    told.push_str(&run("netsh", &dynamic));
+    told.push_str(&run("netsh", &excluded));
+    let memory = [
+        r"\Memory\Available MBytes",
+        r"\Memory\Pool Nonpaged Bytes",
+        "-sc",
+        "1",
+    ];
+    told.push_str(&run("typeperf", &memory));
+    told
+}
+
+/// Counts the lines of Windows' `netstat -anoq` by state, and the local ports
+/// they hold.
+fn by_state(netstat: &str) -> String {
+    let mut states = BTreeMap::<&str, usize>::new();
+    let mut ports = BTreeSet::new();
+    for line in netstat.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if let ["TCP", local, _, state, ..] = fields[..] {
+            *states.entry(state).or_default() += 1;
+            ports.extend(local.rsplit(':').next());
+        }
+    }
+    format!(
+        "\nTCP connections by state: {states:?}, on {} local ports\n",
+        ports.len()
+    )
 }
 
 /// The words of a caught panic.
@@ -118,6 +172,7 @@ impl StandIn {
                     let Ok(stream) = connection.tried("accept", stream) else {
                         continue;
                     };
+                    ACCEPTED.fetch_add(1, Ordering::Relaxed);
                     connection.note(&match stream.peer_addr() {
                         Ok(peer) => format!("accepted from {peer}"),
                         Err(err) => format!("accepted, its peer unknown: {err}"),
@@ -176,7 +231,9 @@ impl StandIn {
     }
 
     /// Drops the connection on the `n`th `rows` request from now; `None`
-    /// keeps every connection whole.
+    /// keeps every connection whole. Set it before a tab opens: a browser
+    /// sends a request again when a connection it used before drops, so until
+    /// it is `None` every answer closes its connection.
     pub(crate) fn drop_rows(&self, n: Option<usize>) {
         let mut state = self.state();
         state.drop_rows = n;
@@ -232,6 +289,14 @@ fn served(path: &str, app: Option<&Path>) -> Option<PathBuf> {
     (!rest.contains("..")).then(|| folder.join(rest))
 }
 
+/// The file `path` is served from, and its bytes.
+fn file(path: &str, app: Option<&Path>, seen: &Seen<'_>) -> Option<(Vec<u8>, PathBuf)> {
+    let file = served(path, app)?;
+    let doing = format!("reading {}", file.display());
+    let bytes = seen.tried(&doing, std::fs::read(&file)).ok()?;
+    Some((bytes, file))
+}
+
 fn kind(path: &Path) -> &'static str {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("js" | "mjs") => "text/javascript",
@@ -244,26 +309,31 @@ fn kind(path: &Path) -> &'static str {
 fn respond(
     stream: &mut TcpStream,
     seen: &Seen<'_>,
+    keep: bool,
     status: &str,
     kind: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
     seen.note(&format!("answering {status}, {} bytes", body.len()));
-    let sent = write!(
-        stream,
+    let connection = if keep { "keep-alive" } else { "close" };
+    let mut answer = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
          Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n\
-         Connection: close\r\n\r\n",
+         Connection: {connection}\r\n\r\n",
         body.len()
     )
-    .and_then(|()| stream.write_all(body))
-    .and_then(|()| stream.flush());
-    seen.tried("answering", sent)?;
+    .into_bytes();
+    answer.extend_from_slice(body);
+    // One write, so no part of an answer waits for the browser to
+    // acknowledge the part before it.
+    seen.tried("answering", stream.write_all(&answer))?;
     seen.note("answered");
     Ok(())
 }
 
+/// Answers a connection's requests, one after another, until the browser
+/// closes it: a scenario then opens a few connections, not one per request.
 fn serve(
     mut stream: TcpStream,
     state: &Mutex<State>,
@@ -271,13 +341,17 @@ fn serve(
     app: Option<&Path>,
     seen: &Seen<'_>,
 ) -> std::io::Result<()> {
+    seen.tried("setting no delay", stream.set_nodelay(true))?;
     let mut reader = BufReader::new(seen.tried("cloning the stream", stream.try_clone())?);
-    let mut line = String::new();
-    seen.tried("reading the request line", reader.read_line(&mut line))?;
-    let mut parts = line.split_whitespace();
-    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    // A query string names no file.
-    let path = path.split('?').next().unwrap_or(path);
+    while serve_one(&mut stream, &mut reader, state, db, app, seen)? {}
+    Ok(())
+}
+
+/// Reads a request's headers, their names in lower case.
+fn headers(
+    reader: &mut BufReader<TcpStream>,
+    seen: &Seen<'_>,
+) -> std::io::Result<BTreeMap<String, String>> {
     let mut headers = BTreeMap::new();
     loop {
         let mut header = String::new();
@@ -292,6 +366,33 @@ fn serve(
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
         }
     }
+    Ok(headers)
+}
+
+/// Answers the connection's next request; false when there is none, or the
+/// connection closes after it.
+fn serve_one(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    state: &Mutex<State>,
+    db: &Path,
+    app: Option<&Path>,
+    seen: &Seen<'_>,
+) -> std::io::Result<bool> {
+    let mut line = String::new();
+    if seen.tried("reading the request line", reader.read_line(&mut line))? == 0 {
+        return Ok(false);
+    }
+    let keep = state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .drop_rows
+        .is_none();
+    let mut parts = line.split_whitespace();
+    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    // A query string names no file.
+    let path = path.split('?').next().unwrap_or(path);
+    let headers = headers(reader, seen)?;
     seen.note(&format!(
         "asked {:?}, content-length {:?}",
         line.trim_end(),
@@ -305,18 +406,19 @@ fn serve(
     seen.tried("reading the body", reader.read_exact(&mut body))?;
     match (method, path) {
         ("GET", "/") if app.is_none() => {
-            respond(&mut stream, seen, "200 OK", "text/html", PAGE.as_bytes())
+            respond(stream, seen, keep, "200 OK", "text/html", PAGE.as_bytes())
         }
-        ("GET", _) => {
-            let read = served(path, app).and_then(|file| {
-                let doing = format!("reading {}", file.display());
-                Some((seen.tried(&doing, std::fs::read(&file)).ok()?, file))
-            });
-            match read {
-                Some((bytes, file)) => respond(&mut stream, seen, "200 OK", kind(&file), &bytes),
-                None => respond(&mut stream, seen, "404 Not Found", "text/plain", b"missing"),
-            }
-        }
+        ("GET", _) => match file(path, app, seen) {
+            Some((bytes, file)) => respond(stream, seen, keep, "200 OK", kind(&file), &bytes),
+            None => respond(
+                stream,
+                seen,
+                keep,
+                "404 Not Found",
+                "text/plain",
+                b"missing",
+            ),
+        },
         ("POST", "/endpoint") => {
             let body = String::from_utf8_lossy(&body).into_owned();
             let request: Json = serde_json::from_str(&body).unwrap_or_else(|err| {
@@ -340,12 +442,13 @@ fn serve(
                 // The connection drops with no answer.
                 seen.note("dropping the connection, as the scenario asked");
                 let shut = stream.shutdown(std::net::Shutdown::Both);
-                return seen.tried("dropping the connection", shut);
+                return seen.tried("dropping the connection", shut).map(|()| false);
             }
             match answer(db, &request) {
                 Ok(json) => respond(
-                    &mut stream,
+                    stream,
                     seen,
+                    keep,
                     "200 OK",
                     "application/json",
                     json.to_string().as_bytes(),
@@ -353,8 +456,9 @@ fn serve(
                 Err(err) => {
                     seen.note(&format!("the endpoint refuses: {err}"));
                     respond(
-                        &mut stream,
+                        stream,
                         seen,
+                        keep,
                         "400 Bad Request",
                         "text/plain",
                         err.as_bytes(),
@@ -362,8 +466,16 @@ fn serve(
                 }
             }
         }
-        _ => respond(&mut stream, seen, "404 Not Found", "text/plain", b"missing"),
-    }
+        _ => respond(
+            stream,
+            seen,
+            keep,
+            "404 Not Found",
+            "text/plain",
+            b"missing",
+        ),
+    }?;
+    Ok(keep)
 }
 
 fn texts(json: &Json) -> Result<Vec<String>, String> {

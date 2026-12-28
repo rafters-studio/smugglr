@@ -20,7 +20,7 @@ use smugglr_multi::Settings;
 use smugglr_place::LocalFile;
 
 use crate::browser::Browser;
-use crate::standin::StandIn;
+use crate::standin::{StandIn, connections};
 
 /// The app's tables, made by the app's own SQL in `open()`.
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, body TEXT); \
@@ -78,6 +78,7 @@ impl Drop for Web {
         if !std::thread::panicking() {
             return;
         }
+        let connections = connections();
         // The stand-in may still be closing, and the driver still telling.
         std::thread::sleep(Duration::from_millis(500));
         let mut happened = self
@@ -93,6 +94,7 @@ impl Drop for Web {
         for (at, what) in happened {
             eprintln!("{:>7}  {what}", at - first);
         }
+        eprintln!("{connections}");
     }
 }
 
