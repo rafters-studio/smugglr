@@ -666,18 +666,7 @@ impl Local {
                 // Decided, so acknowledged, and named once however often
                 // a copy arrives (FR-SMUGGLR-078 rev 24).
                 Arrival::Stop => {
-                    let here = here(change).steering;
-                    let column = settings.steering.column(&change.table).unwrap_or_default();
-                    let why = here
-                        .and_then(|here| unread_between(change, &here, column))
-                        .map_or_else(String::new, |why| format!("; {why}"));
-                    self.name(
-                        envelope,
-                        &format!(
-                            "stopped {} {:?}: changed here and in a change from {}{why}",
-                            change.table, change.key, envelope.node
-                        ),
-                    );
+                    self.name(envelope, &stopped(envelope, &here(change), settings));
                     applied.decided.push(envelope.signature);
                 }
                 Arrival::Dropped(reason) => {
@@ -901,6 +890,23 @@ fn misread<'a>(
         .collect()
 }
 
+/// The record's line for `envelope`, stopped on the row `here`: with it, the
+/// column and the config line when `--sync-mode last` could not read a date
+/// (FR-SMUGGLR-088).
+fn stopped(envelope: &Envelope, here: &Here, settings: &Settings) -> String {
+    let change = &envelope.change;
+    let column = settings.steering.column(&change.table).unwrap_or_default();
+    let why = here
+        .steering
+        .as_ref()
+        .and_then(|here| unread_between(change, here, column))
+        .map_or_else(String::new, |why| format!("; {why}"));
+    format!(
+        "stopped {} {:?}: changed here and in a change from {}{why}",
+        change.table, change.key, envelope.node
+    )
+}
+
 /// A row hash as the record shows it: its first 8 bytes, or "absent".
 fn short(hash: Option<[u8; 16]>) -> String {
     hash.map_or_else(|| "absent".to_owned(), |hash| hex(&hash[..8]))
@@ -936,7 +942,7 @@ mod tests {
     use smugglr_memory::Files;
     use smugglr_place::LocalFile;
 
-    use super::{Applied, Local, misread, stamp};
+    use super::{Applied, Local, misread, stamp, stopped};
     use crate::{BACKPRESSURE, Error, K, Settings};
 
     const SIGN: [u8; 32] = [7; 32];
@@ -1162,6 +1168,18 @@ mod tests {
         let theirs = node.signed(Some(f), row("theirs", "04/03/2026"));
         let applied = node.take(std::slice::from_ref(&theirs))?;
         assert_eq!(applied.decided, [theirs.signature]);
+        // The line the record gives it names the column and what to add.
+        let here = node
+            .local
+            .here(&mut node.place, &node.settings, &[&theirs])?;
+        let here = here.values().next().ok_or("no row here")?;
+        let line = stopped(&theirs, here, &node.settings);
+        assert!(
+            line.starts_with("stopped notes [\"'1'\"]: changed here"),
+            "{line}"
+        );
+        assert!(line.contains("a value in updated is not a date"), "{line}");
+        assert!(line.contains("format = \"%d/%m/%Y\""), "{line}");
         assert_eq!(node.body()?, "mine");
         // With a format the dates say which is later.
         node.settings.steering.format = Some(Format::new("%m/%d/%Y")?);

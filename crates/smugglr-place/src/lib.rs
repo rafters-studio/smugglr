@@ -215,7 +215,8 @@ pub trait Place {
     /// `columns`. With them, in the same statement, come the rows whose values
     /// do not say so by how they sort: those with no value in any of
     /// `columns`, and those written in another style than an ISO date, before
-    /// `from` or after it. The engine reads each to tell.
+    /// `from` or after it. The engine reads each to tell. The place says
+    /// first whether its columns are indexed, which decides how it is asked.
     ///
     /// # Errors
     /// When the place cannot be read.
@@ -231,7 +232,14 @@ pub trait Place {
             .iter()
             .filter_map(|column| table.columns.iter().position(|c| c == column))
             .collect();
-        let sql = queries::quoted_rows_from(table, self.value_limit(), columns, from);
+        // Asked of the place's schema, before the one statement that reads the
+        // table's rows: which question finds them fastest.
+        let name = format!("'{}'", table.name.replace('\'', "''"));
+        let indexed = self.select(queries::INDEXED, &[name])?.concat();
+        let indexed = columns
+            .iter()
+            .all(|column| indexed.iter().any(|i| i.eq_ignore_ascii_case(column)));
+        let sql = queries::quoted_rows_from(table, self.value_limit(), columns, from, indexed);
         Ok(self
             .select(&sql, &[])?
             .into_iter()

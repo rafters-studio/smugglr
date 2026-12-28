@@ -537,7 +537,8 @@ mod tests {
         }
     }
 
-    /// A file that keeps every question it is asked about rows.
+    /// A file that keeps every question it is asked about rows, and none about
+    /// its schema.
     #[derive(Debug)]
     struct Asked {
         file: LocalFile,
@@ -556,7 +557,9 @@ mod tests {
             self.file.hashes(table)
         }
         fn select(&mut self, sql: &str, params: &[String]) -> Result<Vec<Vec<String>>, PlaceError> {
-            self.asked.push(sql.to_owned());
+            if !sql.contains("pragma_") {
+                self.asked.push(sql.to_owned());
+            }
             self.file.select(sql, params)
         }
         fn rows(&mut self, table: &Table, keys: &[Key]) -> Result<Vec<Vec<String>>, PlaceError> {
@@ -793,7 +796,8 @@ mod tests {
     /// added after a `last_sync`, is carried. One that is a date moves the
     /// cursor; one that cannot be read has the table read whole and named.
     #[test]
-    fn a_later_row_in_any_of_the_19_styles_is_carried() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_later_row_in_any_of_the_19_styles_and_more_is_carried()
+    -> Result<(), Box<dyn std::error::Error>> {
         const CURSOR: &str = "2026-12-26T08:00:00.000Z";
         let read = [
             ("2026-12-26T15:00:00.000Z", "15:00"),
@@ -818,20 +822,33 @@ mod tests {
             "",
             "yesterday",
         ];
+        // Past each sync, whatever a style begins with (#727).
+        let odd = ["19122026", "20122026", "2025 Dec 30"];
         let rows = format!("('n1', 'one', '2026-12-20 08:00:00'), ('n2', 'two', '{CURSOR}')");
         let styles = read.iter().map(|(style, at)| (*style, Some(*at)));
-        for (i, (style, at)) in styles
-            .chain(not_read.iter().map(|style| (*style, None)))
+        for (i, (style, at, indexed)) in styles
+            .chain(not_read.iter().chain(&odd).map(|style| (*style, None)))
+            .flat_map(|style| [(style, true), (style, false)])
             .enumerate()
+            .map(|(i, ((style, at), indexed))| (i, (style, at, indexed)))
         {
             let mut pair = Pair::new(&format!("style-{i}"), "TEXT", &rows)?;
+            if indexed {
+                for file in ["source.db", "target.db"] {
+                    pair.sql(file, "CREATE INDEX by_at ON notes (at)")?;
+                }
+            }
             pair.run(false)?;
             pair.sql(
                 "source.db",
                 &format!("INSERT INTO notes VALUES ('n3', 'three', '{style}')"),
             )?;
             let record = pair.run(false)?;
-            assert!(pair.alike()?, "{style}: {record:?}");
+            assert!(pair.alike()?, "{style}, {indexed}: {record:?}");
+            // Ranges for the index, and without one the text's shape.
+            for place in [&pair.source, &pair.target] {
+                assert_eq!(place.asked[0].contains("GLOB"), !indexed, "{style}");
+            }
             let whole = pair
                 .source
                 .asked

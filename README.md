@@ -233,7 +233,7 @@ smugglr sync: done
 
 ### Engine
 
-`engine` chooses what `smugglr sync` compares with: `b48`, the default, or `2jz-gte`. b48 reads every row of both places on every run and keeps a hash for each. 2jz-gte keeps one cursor per table, `last_sync` in this config file: the furthest steering value either place held. With it, a run asks each place only for the rows at or past it. Steering may name several columns, comma-separated. 2jz-gte runs only when the config names it:
+`engine` chooses what `smugglr sync` compares with: `b48`, the default, or `2jz-gte`. b48 reads every row of both places on every run and keeps a hash for each. 2jz-gte keeps one cursor per table, `last_sync` in this config file: the furthest steering value either place held. With it, a run asks each place only for the rows from the day before it, and works from those at or past it. Steering may name several columns, comma-separated. 2jz-gte runs only when the config names it:
 
 ```toml
 engine = "2jz-gte"
@@ -274,7 +274,7 @@ Index the steering column in both places. smugglr never adds an index, or anythi
 CREATE INDEX orders_updated_at ON orders (updated_at);
 ```
 
-With it, a place finds the rows since `last_sync` without reading the rest. On 3,500,000 rows a sync of 20 changes took 38 ms with the index and 921 ms without. Without one the answer is the same, but every sync reads the whole table to find it, and a service that bills by rows read bills for all of them. When steering names several columns, each needs its own index. An index does nothing for a table that is read whole, or for `b48`, which reads every row.
+With it, a place finds the rows from the day before `last_sync` without reading the rest. It is the day before because a date written in another time zone can carry an earlier day. So a day that holds many rows, as after a bulk import, is read again on each sync until `last_sync` is a day past it. On 3,500,000 rows a sync of 20 changes took 40 ms with the index and 591 ms without. Without one the answer is the same, but every sync reads the whole table to find it, and a service that bills by rows read bills for all of them. When steering names several columns, each needs its own index. An index does nothing for a table that is read whole, or for `b48`, which reads every row.
 
 2jz-gte carries no deletes. When rows are deleted with `DELETE`, use `b48`. On 2jz-gte a row removed with `DELETE` stays in the other place. Behind `last_sync` it is not read, and the places stay different; at or past it, it is a row one place alone holds, and it is copied back. When a table is read whole, every such row is copied back. Here `n1` and `n3` are deleted on the laptop after the first sync:
 
