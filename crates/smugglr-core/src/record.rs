@@ -15,6 +15,7 @@ use crate::change::Op;
 use crate::envelope::Envelope;
 use crate::plan::{Plan, Side, SyncMode};
 use crate::shape::Mismatch;
+use crate::steering::Format;
 use crate::weight::{Weight, over_limit};
 
 /// Why a table stops when rows changed in both places.
@@ -43,6 +44,36 @@ pub const SELF_KEYED_CLASH: &str = "Both places handed out these keys to differe
 /// Why the 2jz-gte engine read a whole table: a row has a value in none of
 /// its steering columns (FR-SMUGGLR-087).
 pub const NO_STEERING_VALUE: &str = "a row has no steering value";
+
+/// Why the values of the steering column `column`, whose text writes a date as
+/// `format` says, have no order: one is there and cannot be read. Names the
+/// column and gives the config line to add or change (FR-SMUGGLR-088).
+#[must_use]
+pub fn unread(column: &str, format: Option<&Format>) -> String {
+    let column = printable(column);
+    let example = "format = \"%d/%m/%Y\" for 31/12/2026";
+    match format {
+        None => format!(
+            "a value in {column} is not a date smugglr can read; say how {column} writes one \
+             with a line beside steering in the config, such as {example}"
+        ),
+        Some(format) => format!(
+            "a value in {column} does not fit format = {:?}; change that line in the config to \
+             say how {column} writes a date, such as {example}",
+            format.text()
+        ),
+    }
+}
+
+/// `why` rows stopped, with why their steering values could not be ordered,
+/// when that is what `unread` says.
+#[must_use]
+pub fn with_unread(why: &str, unread: Option<&str>) -> String {
+    unread.map_or_else(
+        || why.to_owned(),
+        |unread| format!("{why} smugglr cannot tell which copy is further on: {unread}."),
+    )
+}
 
 /// The page that shows why a key the database hands out makes a mess.
 pub const SELF_KEYED_PAGE: &str =
@@ -125,7 +156,8 @@ pub struct Record {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub self_keyed: BTreeSet<String>,
     /// The tables the 2jz-gte engine read whole because a row has no steering
-    /// value, each with why (FR-SMUGGLR-087).
+    /// value, or one that cannot be read, each with why (FR-SMUGGLR-087,
+    /// FR-SMUGGLR-088).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub read_whole: BTreeMap<String, String>,
     /// The shapes of the places differ: the run stopped before any row was
@@ -484,11 +516,11 @@ impl Serialize for Key {
 #[must_use]
 pub fn table(plan: &Plan, dryrun: bool) -> Table {
     match plan {
-        Plan::Stop { rows } => Table::Stopped {
+        Plan::Stop { rows, unread } => Table::Stopped {
             rows: rows.iter().cloned().map(Key).collect(),
             not_read_back: Vec::new(),
             moved: None,
-            why: CHANGED_IN_BOTH.to_owned(),
+            why: with_unread(CHANGED_IN_BOTH, unread.as_deref()),
         },
         Plan::Move { writes, .. } if writes.is_empty() => Table::InStep,
         Plan::Move { writes, .. } => {

@@ -25,6 +25,8 @@ mod multi;
 mod setup;
 #[path = "steps/shape.rs"]
 mod shape;
+#[path = "steps/steering_dates.rs"]
+mod steering_dates;
 #[path = "steps/sync.rs"]
 mod sync;
 #[path = "steps/whole.rs"]

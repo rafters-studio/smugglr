@@ -51,9 +51,10 @@ const CRATE_MAP: &[(&str, &[&str])] = &[
 
 /// External crates smugglr-core may depend on. Each one does no I/O and reads
 /// no clock; a crate joins this list only after that is checked.
-/// blake3 (its portable `pure` build) for the row hash, and serde and
+/// blake3 (its portable `pure` build) for the row hash, jiff (without its
+/// default features) for the dates in a steering column, and serde and
 /// `serde_json` for the record and its JSON.
-const CORE_MAY_USE: &[&str] = &["blake3", "serde", "serde_json"];
+const CORE_MAY_USE: &[&str] = &["blake3", "jiff", "serde", "serde_json"];
 
 /// One way the workspace leaves the crate map.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

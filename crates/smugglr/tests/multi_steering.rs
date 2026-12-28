@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rusqlite::Connection;
 use smugglr_core::plan::SyncMode;
 use smugglr_core::record::{self, CHANGED_HERE_AND_IN_BLOB, Key};
-use smugglr_core::steering::Steering;
+use smugglr_core::steering::{Format, Steering};
 use smugglr_multi::{Settings, retrieve, stash};
 use smugglr_place::LocalFile;
 
@@ -34,6 +34,16 @@ fn body(folder: &Path, device: &str, id: &str) -> Result<String, String> {
 /// older `n1`, retrieves it under `mode`: b's `n1` after, and the record's
 /// part for `notes`.
 fn first_retrieve(mode: SyncMode) -> Result<(String, record::Table), String> {
+    retrieve_stamped(mode, ["2", "1"], None)
+}
+
+/// [`first_retrieve`], a's `n1` stamped the first of `stamps` and b's the
+/// second, in a column whose text writes a date as `format` says.
+fn retrieve_stamped(
+    mode: SyncMode,
+    [newer, older]: [&str; 2],
+    format: Option<&str>,
+) -> Result<(String, record::Table), String> {
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "multi-steering-{}-{}",
         std::process::id(),
@@ -45,12 +55,12 @@ fn first_retrieve(mode: SyncMode) -> Result<(String, record::Table), String> {
     sql(
         &folder,
         "a",
-        &format!("{table} INSERT INTO notes VALUES ('n1', 'newer', 2), ('n2', 'two', 1);"),
+        &format!("{table} INSERT INTO notes VALUES ('n1', 'newer', {newer}), ('n2', 'two', NULL);"),
     )?;
     sql(
         &folder,
         "b",
-        &format!("{table} INSERT INTO notes VALUES ('n1', 'older', 1);"),
+        &format!("{table} INSERT INTO notes VALUES ('n1', 'older', {older});"),
     )?;
     let settings = Settings {
         store: std::sync::Arc::new(smugglr_memory::Files::new(folder.join("config"))),
@@ -62,6 +72,7 @@ fn first_retrieve(mode: SyncMode) -> Result<(String, record::Table), String> {
         sync_mode: mode,
         steering: Steering {
             all: Some("updated_at".to_owned()),
+            format: format.map(Format::new).transpose()?,
             ..Steering::default()
         },
         ignore: Vec::new(),
@@ -105,5 +116,27 @@ fn stop_names_a_row_held_here_that_differs_from_the_blob() -> Result<(), String>
     };
     assert_eq!(rows, vec![Key(vec!["'n1'".to_owned()])]);
     assert_eq!(why, CHANGED_HERE_AND_IN_BLOB);
+    Ok(())
+}
+
+/// FR-SMUGGLR-088: dates in two styles compare as moments, and text no format
+/// reads stops the row, the record naming the column and the line to add.
+#[test]
+fn last_reads_dates_as_moments_and_never_guesses() -> Result<(), String> {
+    let dates = ["'2026-12-26 15:00:00'", "'2026-12-26T08:00:00.000Z'"];
+    assert_eq!(retrieve_stamped(SyncMode::Last, dates, None)?.0, "newer");
+
+    let days = ["'03/04/2026'", "'20/03/2026'"];
+    let (n1, notes) = retrieve_stamped(SyncMode::Last, days, None)?;
+    assert_eq!(n1, "older");
+    let record::Table::Stopped { rows, why, .. } = notes else {
+        return Err(format!("not stopped: {notes:?}"));
+    };
+    assert_eq!(rows, vec![Key(vec!["'n1'".to_owned()])]);
+    assert!(why.contains("a value in updated_at is not a date"), "{why}");
+    assert!(why.contains("format = \"%d/%m/%Y\""), "{why}");
+
+    let read = retrieve_stamped(SyncMode::Last, days, Some("%d/%m/%Y"))?;
+    assert_eq!(read.0, "newer");
     Ok(())
 }

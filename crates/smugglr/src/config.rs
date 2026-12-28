@@ -8,7 +8,9 @@
 //! with a decimal unit such as `"250 MB"`; and the steering column
 //! `--sync-mode last` reads (FR-SMUGGLR-068), once for all tables
 //! (`steering = "updated_at"`) or per table (`[tables.orders] steering =
-//! "modified"`); and `graveyard`, the seconds a change is carried and a
+//! "modified"`); and `format`, beside either, how that column's text writes a
+//! date, in strftime notation (`format = "%d/%m/%Y %H:%M"`, FR-SMUGGLR-088);
+//! and `graveyard`, the seconds a change is carried and a
 //! delete's tombstone kept (FR-SMUGGLR-076); and `port`, the UDP port
 //! smugglr mesh broadcasts and listens on, and `backpressure`, the most its
 //! outbox holds, in bytes or text like `max_wire`, and `peers`, hosts a
@@ -25,7 +27,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use smugglr_core::steering::Steering;
+use smugglr_core::steering::{Format, Steering};
 
 /// The config file's name in smugglr's config directory.
 pub const FILE: &str = "config.toml";
@@ -38,7 +40,8 @@ pub struct Config {
     pub ignore: Vec<String>,
     /// The most bytes a first sync moves; `None` when not set.
     pub max_wire: Option<u64>,
-    /// The steering columns named, for all tables and per table.
+    /// The steering columns named, for all tables and per table, and how
+    /// their text writes a date.
     pub steering: Steering,
     /// The graveyard window in seconds; `None` when not set, 12 hours.
     pub graveyard: Option<u64>,
@@ -87,6 +90,7 @@ struct File {
     graveyard: Option<u64>,
     port: Option<u16>,
     steering: Option<String>,
+    format: Option<String>,
     #[serde(default)]
     tables: BTreeMap<String, TableFile>,
     #[serde(default)]
@@ -98,6 +102,7 @@ struct File {
 #[derive(Debug, Default, Deserialize)]
 struct TableFile {
     steering: Option<String>,
+    format: Option<String>,
 }
 
 /// Why the config could not be read.
@@ -177,18 +182,24 @@ fn parse(text: &str) -> Result<Config, Problem> {
             })
         })
         .transpose()?;
-    let tables = file
-        .tables
-        .into_iter()
-        .filter_map(|(table, settings)| Some((table, settings.steering?)))
-        .collect();
+    let format = |text: &String| Format::new(text).map_err(Problem::Setting);
+    let mut steering = Steering {
+        all: file.steering,
+        format: file.format.as_ref().map(format).transpose()?,
+        ..Steering::default()
+    };
+    for (table, settings) in file.tables {
+        if let Some(text) = &settings.format {
+            steering.formats.insert(table.clone(), format(text)?);
+        }
+        if let Some(column) = settings.steering {
+            steering.tables.insert(table, column);
+        }
+    }
     Ok(Config {
         ignore: file.ignore,
         max_wire,
-        steering: Steering {
-            all: file.steering,
-            tables,
-        },
+        steering,
         graveyard: file.graveyard,
         port: file.port,
         backpressure,
@@ -239,7 +250,7 @@ fn bytes(name: &str, text: &str) -> Result<u64, String> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Config, Error, FILE, parse};
+    use super::{Config, Error, FILE, Format, Problem, parse};
 
     fn dir(name: &str) -> PathBuf {
         let dir =
@@ -350,5 +361,28 @@ mod tests {
         assert!(parse("max_wire = \"lots\"").is_err());
         assert!(parse("max_wire = -1").is_err());
         assert!(parse("max_wire = [").is_err());
+    }
+
+    /// FR-SMUGGLR-088: a format is read beside either steering setting, and
+    /// one that cannot be used is refused by name.
+    #[test]
+    fn a_format_is_read_beside_steering_and_refused_when_it_is_not_valid() -> Result<(), Problem> {
+        let config = parse(
+            "steering = \"at\"\nformat = \"%d/%m/%Y\"\n[tables.orders]\nsteering = \"modified\"\n\
+             [tables.notes]\nformat = \"%m/%d/%Y\"\n",
+        )?;
+        let format = |table| config.steering.format(table).map(Format::text);
+        assert_eq!(format("tags"), Some("%d/%m/%Y"));
+        assert_eq!(format("orders"), None);
+        assert_eq!(format("notes"), Some("%m/%d/%Y"));
+        assert_eq!(config.steering.column("notes"), Some("at"));
+        for text in ["format = \"%H:%M\"", "[tables.notes]\nformat = \"%H:%M\""] {
+            let refused = parse(text);
+            assert!(
+                matches!(&refused, Err(Problem::Setting(why)) if why.contains("\"%H:%M\"")),
+                "{refused:?}"
+            );
+        }
+        Ok(())
     }
 }

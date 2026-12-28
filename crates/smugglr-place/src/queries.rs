@@ -1,9 +1,8 @@
 //! The SQL the places run. Names pass through [`ident`]; values are always
-//! parameters.
+//! parameters, and the only literals are ones smugglr writes itself: limits,
+//! and the numbers and dates of a moment.
 
-use std::cmp::Ordering;
-
-use smugglr_core::steering::{LAST_SECOND, further_on};
+use smugglr_core::steering::{JULIAN_END, LAST_SECOND, Moment};
 
 use crate::Table;
 
@@ -157,67 +156,127 @@ pub(crate) fn hashed(table: &Table, streamed: u64) -> String {
     )
 }
 
-/// The furthest of `columns` in a row, a NULL one passed over: SQLite's
-/// `max(a, b)` is NULL when either is, so each place in it falls back to the
-/// columns after it. A row marked in one column and not moved in another is
-/// then as far on as its mark.
-fn furthest_of(columns: &[String]) -> String {
-    if let [one] = columns {
-        return ident(one);
+/// The columns each index of a table begins with, but for an index of only
+/// some of its rows: those a range of values is found in without reading
+/// every row.
+pub(crate) const INDEXED: &str = "SELECT info.name FROM pragma_index_list(?1) AS list, \
+     pragma_index_info(list.name) AS info \
+     WHERE list.partial = 0 AND info.seqno = 0 AND info.name IS NOT NULL";
+
+/// Text before this year is returned whatever it looks like, a date or not
+/// (`0000-00-00`). With an index, each later year is asked about by itself.
+const FIRST_YEAR: i32 = 2000;
+
+/// The condition that finds a value of `column` at or past the moment `from`,
+/// and with them every value whose place among the others does not say when
+/// it is, for the one date reader to decide (RESEARCH
+/// 01a2b8ff-d85b-77a0-9c31-1b4e3a1d4006, #727). Only text from
+/// [`FIRST_YEAR`] on and before `from` that begins with four digits and a
+/// hyphen is left out, and the two ways of asking find the same rows. When an index on the
+/// column answers (`indexed`), it is asked as ranges of values; those cost
+/// many times more than the plain question when every row is read for them,
+/// so without one the text's own shape is asked for.
+fn at_or_past(column: &str, declared: &str, from: Moment, indexed: bool) -> String {
+    let c = ident(column);
+    let day = from.day_before();
+    // At or past the day before, as an ISO date sorts and as no zone writes a
+    // later moment.
+    let mut ranges = vec![format!("{c} >= '{day}'")];
+    if indexed {
+        // Between two years' dates: past `2025-` and anything after it, up to
+        // the last character there is, and before `2026-`. Never a bare year,
+        // which SQLite compares with a column of numbers as the number.
+        let year = day
+            .split_at_checked(4)
+            .and_then(|(year, _)| year.parse().ok());
+        ranges.push(format!("{c} >= '' AND {c} < '{FIRST_YEAR}-'"));
+        for year in FIRST_YEAR + 1..=year.unwrap_or(FIRST_YEAR) {
+            ranges.push(format!(
+                "{c} > '{}-{}' AND {c} < '{year}-'",
+                year - 1,
+                char::MAX
+            ));
+        }
+    } else {
+        ranges.push(format!(
+            "{c} >= '' AND ({c} < '{FIRST_YEAR}-' \
+             OR {c} NOT GLOB '[0-9][0-9][0-9][0-9]-*')"
+        ));
     }
-    let turns: Vec<String> = (0..columns.len())
-        .map(|i| {
-            let turned: Vec<String> = columns[i..]
-                .iter()
-                .chain(&columns[..i])
-                .map(|column| ident(column))
-                .collect();
-            format!("coalesce({})", turned.join(", "))
+    // Numbers: seconds, then milliseconds. A TEXT column holds none, and
+    // SQLite would compare these with its text as text.
+    if !holds_text_only(declared) {
+        let seconds = from.seconds();
+        let millis = from.millis().max(LAST_SECOND + 1);
+        ranges.push(format!("{c} >= {seconds} AND {c} <= {LAST_SECOND}"));
+        ranges.push(format!("{c} >= {millis} AND {c} < ''"));
+        // A real too small to be this column's seconds, such as a Julian day.
+        #[allow(clippy::cast_precision_loss)]
+        if seconds as f64 >= JULIAN_END {
+            ranges.push(format!(
+                "{c} >= 0 AND {c} < {JULIAN_END} AND typeof({c}) = 'real'"
+            ));
+        }
+    }
+    // Told how few rows each range holds, SQLite uses the index; at its own
+    // guess, this many ranges cost more than reading every row.
+    ranges
+        .iter()
+        .map(|range| {
+            if indexed {
+                format!("likelihood({range}, 0.0001)")
+            } else {
+                format!("({range})")
+            }
         })
-        .collect();
-    format!("max({})", turns.join(", "))
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
-/// [`quoted_rows`], for only the rows whose furthest of `columns` is at or
-/// past `from`, `quote()` text bound as `?1`, each followed by that furthest
-/// value's `quote()` text. With them come the rows `from` says nothing of,
-/// so they are never passed over unseen: those with no value in any of
-/// `columns`, and those whose value is another form of timestamp than `from`
-/// (text and numbers, seconds and milliseconds).
+/// Whether a column declared `declared` has SQLite's TEXT affinity, which
+/// keeps every number written into it as text.
+fn holds_text_only(declared: &str) -> bool {
+    let declared = declared.to_ascii_uppercase();
+    !declared.contains("INT")
+        && ["CHAR", "CLOB", "TEXT"]
+            .iter()
+            .any(|kind| declared.contains(kind))
+}
+
+/// [`quoted_rows`], for only the rows with a value in one of `columns` that
+/// [`at_or_past`] finds, and those with a value in none of them, which no
+/// moment says anything of. `indexed` when an index begins with each of
+/// `columns`: one without has every row read, whatever the others have.
 pub(crate) fn quoted_rows_from(
     table: &Table,
     limit: u64,
     columns: &[String],
-    from: &str,
+    from: Moment,
+    indexed: bool,
 ) -> String {
-    let furthest = furthest_of(columns);
-    // A number is before any text, and seconds are before any milliseconds.
-    // A column of type TEXT compares a number as text, so with a number every
-    // text value is asked for by name.
-    let other = if from.starts_with('\'') {
-        format!("{furthest} < ''")
-    } else if further_on(from, &LAST_SECOND.to_string()) == Ordering::Greater {
-        format!("{furthest} >= '' OR {furthest} <= {LAST_SECOND}")
-    } else {
-        format!("{furthest} >= ''")
-    };
+    let past: Vec<String> = columns
+        .iter()
+        .map(|column| {
+            let at = table.columns.iter().position(|c| c == column);
+            let declared = at.and_then(|at| table.types.get(at));
+            at_or_past(column, declared.map_or("", String::as_str), from, indexed)
+        })
+        .collect();
+    let empty: Vec<String> = columns
+        .iter()
+        .map(|column| format!("{} IS NULL", ident(column)))
+        .collect();
     format!(
-        "SELECT {}, {}, quote({furthest}) FROM {} \
-         WHERE {furthest} >= ?1 OR {furthest} IS NULL OR {other}",
-        quoted(&table.key),
-        quoted_within(table, limit),
-        ident(&table.name)
+        "{} WHERE {} OR ({})",
+        quoted_rows(table, limit),
+        past.join(" OR "),
+        empty.join(" AND ")
     )
 }
 
-/// The `quote()` text of the furthest value `columns` hold in the table, and
-/// 1 when a row has a value in none of them, else 0.
-pub(crate) fn furthest(table: &Table, columns: &[String]) -> String {
-    format!(
-        "SELECT quote(max({furthest})), quote(count(*) > count({furthest})) FROM {}",
-        ident(&table.name),
-        furthest = furthest_of(columns)
-    )
+/// The `quote()` text of each of `columns`, for every row of the table.
+pub(crate) fn values(table: &Table, columns: &[String]) -> String {
+    format!("SELECT {} FROM {}", quoted(columns), ident(&table.name))
 }
 
 /// One column's `quote()` text, by key, as [`quoted_within`] gives it.
@@ -490,6 +549,9 @@ pub(crate) mod d1 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "native")]
+    use smugglr_core::steering::Moment;
+
     use super::{delete_at_quoted, ident, quoted_rows, update, update_at_quoted};
     use crate::Table;
 
@@ -524,87 +586,302 @@ mod tests {
         );
     }
 
-    /// FR-SMUGGLR-087: a row is as far on as the furthest of its steering
-    /// columns that is not NULL, whichever of them is the NULL one.
+    /// The keys of the rows [`quoted_rows_from`] finds past `cursor` in
+    /// `rows` of a table `notes (id, <columns>)`, each column `indexed` or
+    /// not, and how SQLite finds them.
     #[cfg(feature = "native")]
-    #[test]
-    fn a_row_is_as_far_on_as_its_furthest_steering_column_that_is_not_null() -> rusqlite::Result<()>
-    {
-        use super::{furthest, quoted_rows_from};
+    fn found(
+        columns: &[(&str, &str)],
+        rows: &str,
+        cursor: &str,
+        indexed: bool,
+    ) -> Result<(Vec<String>, Vec<String>), Box<dyn std::error::Error>> {
+        let declared: Vec<String> = columns.iter().map(|(n, t)| format!("{n} {t}")).collect();
+        let connection = rusqlite::Connection::open_in_memory()?;
+        connection.execute_batch(&format!(
+            "CREATE TABLE notes (id TEXT PRIMARY KEY, {}); INSERT INTO notes VALUES {rows};",
+            declared.join(", ")
+        ))?;
+        for (name, _) in columns.iter().filter(|_| indexed) {
+            connection.execute_batch(&format!("CREATE INDEX by_{name} ON notes ({name})"))?;
+        }
+        let every = |at: fn(&(&str, &str)) -> String| -> Vec<String> {
+            [("id", "TEXT")].iter().chain(columns).map(at).collect()
+        };
         let table = Table {
             name: "notes".to_owned(),
-            columns: ["id", "updated_at", "deleted_at"]
-                .map(str::to_owned)
-                .to_vec(),
-            types: vec![
-                "TEXT".to_owned(),
-                "INTEGER".to_owned(),
-                "INTEGER".to_owned(),
-            ],
+            columns: every(|(name, _)| (*name).to_owned()),
+            types: every(|(_, declared)| (*declared).to_owned()),
             key: vec!["id".to_owned()],
             self_keyed: false,
         };
-        let columns = ["updated_at".to_owned(), "deleted_at".to_owned()];
-        let connection = rusqlite::Connection::open_in_memory()?;
-        connection.execute_batch(
-            "CREATE TABLE notes (id TEXT PRIMARY KEY, updated_at INTEGER, deleted_at INTEGER);
-                 INSERT INTO notes VALUES ('moved', 5, NULL), ('marked', 2, 9),
-                     ('only marked', NULL, 7), ('neither', NULL, NULL), ('behind', 1, 3)",
-        )?;
-        // Each row at or past 5, with how far on it is, the last column, and
-        // the row that is nowhere.
-        let mut statement =
-            connection.prepare(&quoted_rows_from(&table, 1 << 20, &columns, "5"))?;
-        let last = statement.column_count() - 1;
-        let mut found: Vec<(String, String)> = statement
-            .query_map([5], |row| Ok((row.get(0)?, row.get(last)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        found.sort();
-        let want = [
-            ("'marked'", "9"),
-            ("'moved'", "5"),
-            ("'neither'", "NULL"),
-            ("'only marked'", "7"),
-        ]
-        .map(|(key, at)| (key.to_owned(), at.to_owned()));
-        assert_eq!(found, want);
-        let ask = furthest(&table, &columns);
-        let top = |connection: &rusqlite::Connection| -> rusqlite::Result<(String, String)> {
-            connection.query_row(&ask, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        let from = Moment::read(cursor, None).ok_or("the cursor is no date")?;
+        let sql = super::quoted_rows_from(&table, 1 << 20, &table.columns[1..], from, indexed);
+        let text = |sql: &str, column: usize| -> rusqlite::Result<Vec<String>> {
+            connection
+                .prepare(sql)?
+                .query_map([], |row| row.get(column))?
+                .collect()
         };
-        assert_eq!(top(&connection)?, ("9".to_owned(), "1".to_owned()));
-        connection.execute("DELETE FROM notes WHERE id = 'neither'", [])?;
-        assert_eq!(top(&connection)?, ("9".to_owned(), "0".to_owned()));
+        let mut keys = text(&sql, 0)?;
+        keys.sort();
+        Ok((keys, text(&format!("EXPLAIN QUERY PLAN {sql}"), 3)?))
+    }
+
+    /// FR-SMUGGLR-088: each of the 19 values of RESEARCH
+    /// 01a2b8ff-d85b-77a0-9c31-1b4e3a1d4006 comes back, whatever the column's
+    /// type, dates long past do not, and the index answers every part.
+    #[cfg(feature = "native")]
+    #[test]
+    fn the_question_misses_no_style_and_searches_by_the_index()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let styles = [
+            "2026-12-26T15:00:00.000Z",
+            "2026-12-26 15:00:00",
+            "2026-12-26 15:00",
+            "2026-12-26T07:00:00-08:00",
+            "2026-12-25T20:05:00-12:00",
+            "12/26/2026 3:00 PM",
+            "26/12/2026 15:00",
+            "20/01/2027",
+            "26.12.2026 15:00",
+            "2026/12/26 15:00",
+            "Dec 26, 2026 3:00 PM",
+            "Sat, 26 Dec 2026 15:00:00 GMT",
+            "2 Jan 2027",
+            "2026 Dec 26 15:00",
+            "20261226T150000Z",
+            "2026.12.26 15:00",
+            "1798297200",
+            "",
+            "yesterday",
+        ];
+        for declared in ["TEXT", "", "INTEGER", "DATETIME"] {
+            for style in styles {
+                let rows = format!("('style', '{style}'), ('old', '2026-12-20T15:00:00.000Z')");
+                for indexed in [true, false] {
+                    let (keys, plan) = found(
+                        &[("at", declared)],
+                        &rows,
+                        "'2026-12-26T08:00:00.000Z'",
+                        indexed,
+                    )?;
+                    assert_eq!(keys, ["'style'"], "{style:?} in a column {declared:?}");
+                    assert_eq!(searches(&plan), indexed, "{declared:?}: {plan:#?}");
+                }
+            }
+        }
         Ok(())
     }
 
-    /// A cursor in another form than a row's value never hides the row,
-    /// whatever the column's type (FR-SMUGGLR-087).
+    /// Whether every step of `plan` is a search of an index.
+    #[cfg(feature = "native")]
+    fn searches(plan: &[String]) -> bool {
+        plan.len() > 5
+            && plan.iter().all(|step| {
+                step == "MULTI-INDEX OR"
+                    || step.starts_with("INDEX ")
+                    || step.starts_with("SEARCH notes USING INDEX by_")
+            })
+    }
+
+    /// Text as a column might hold it, `n` of them, the same every run: half
+    /// beginning as a year does, and none a year of four digits and a hyphen.
+    #[cfg(feature = "native")]
+    fn odd_text(n: usize) -> Vec<String> {
+        const CHARS: &[u8] = b"0123456789012345678901234567890 /.,:-+~_TZaDJ";
+        let mut state = 0x2026_1226_u64;
+        let mut next = |below: usize| {
+            // Knuth's multiplier, and the bits that vary most.
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            usize::try_from(state >> 33).unwrap_or_default() % below
+        };
+        let mut made = Vec::new();
+        while made.len() < n {
+            let mut text = String::new();
+            if next(2) == 0 {
+                text.push_str(["19", "20", "199", "200", "201", "202", "2025", "2026"][next(8)]);
+            }
+            for _ in 0..next(14) {
+                text.push(char::from(CHARS[next(CHARS.len())]));
+            }
+            let bytes = text.as_bytes();
+            let dated =
+                bytes.len() > 4 && bytes[4] == b'-' && bytes[..4].iter().all(u8::is_ascii_digit);
+            if !dated {
+                made.push(text);
+            }
+        }
+        made
+    }
+
+    /// No text is left out for what it begins with, as `19122026` was, taken
+    /// for a date of 1912 (#727): only four digits and a hyphen are, from 2000
+    /// to the cursor. Both ways of asking find the same rows. A column of numbers keeps digits as the number they
+    /// are, which is not text.
     #[cfg(feature = "native")]
     #[test]
-    fn a_row_in_another_form_than_the_cursor_is_returned() -> rusqlite::Result<()> {
-        use super::quoted_rows_from;
-        let table = notes();
-        for (declared, value, cursor) in [
-            ("INTEGER", "1700000000", "'2026-01-01'"),
-            ("INTEGER", "1700000000", "1600000000000"),
-            ("TEXT", "'2026-01-01'", "3"),
-            ("TEXT", "'2026-01-01'", "1600000000000"),
-            ("", "'2026-01-01'", "3"),
-        ] {
+    fn no_text_is_left_out_for_what_it_begins_with() -> Result<(), Box<dyn std::error::Error>> {
+        let mut texts: Vec<String> = [
+            "19122026",
+            "20122026",
+            "2025 Dec 30",
+            "2025/12/30",
+            "1950.12.19",
+            "2000",
+            "2025",
+            "201/-",
+            "2025~",
+            "19",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        texts.extend(odd_text(4_000));
+        // Written like a date, whether it is one or not: found before 2000
+        // and from the day before the cursor on.
+        let dated: Vec<String> = ["0000-00-00 00:00:00", "1999-13-45", "2000-00-00", "2025-~"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain(["2025-\u{e9}t\u{e9}", "2026-", "2026-02-30", "2026-12-17"].map(str::to_owned))
+            .chain((0..4_000).map(|i| {
+                let n = i * 7_919;
+                let year = [n % 10_000, 1990 + n % 45][i % 2];
+                format!("{year:04}-{:02}-{:02}", n / 7 % 20, n / 11 % 40)
+            }))
+            .collect();
+        let mut rows: Vec<String> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| format!("('t{i}', '{text}')"))
+            .chain(
+                dated
+                    .iter()
+                    .enumerate()
+                    .map(|(i, text)| format!("('d{i}', '{text}')")),
+            )
+            .collect();
+        for year in 2000..2027 {
+            rows.push(format!("('old {year}', '{year}-12-16T08:00:00.000Z')"));
+        }
+        let rows = rows.join(", ");
+        for declared in ["TEXT", "", "INTEGER", "DATETIME"] {
             let connection = rusqlite::Connection::open_in_memory()?;
             connection.execute_batch(&format!(
-                "CREATE TABLE notes (id TEXT PRIMARY KEY, body {declared}); \
-                 INSERT INTO notes VALUES ('n1', {value})"
+                "CREATE TABLE notes (id TEXT, at {declared}); INSERT INTO notes VALUES {rows}"
             ))?;
-            let sql = quoted_rows_from(&table, 1 << 20, &["body".to_owned()], cursor);
-            let bound: rusqlite::types::Value =
-                connection.query_row(&format!("SELECT {cursor}"), [], |row| row.get(0))?;
-            let found = connection
-                .prepare(&sql)?
-                .query_map([bound], |_| Ok(()))?
-                .count();
-            assert_eq!(found, 1, "{declared} {value} from {cursor}");
+            let text: std::collections::BTreeSet<String> = connection
+                .prepare("SELECT quote(id) FROM notes WHERE id LIKE 't%' AND typeof(at) = 'text'")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert!(text.len() > 2_500, "{declared:?}: {}", text.len());
+            let mut each_way = Vec::new();
+            for indexed in [true, false] {
+                let (keys, plan) = found(
+                    &[("at", declared)],
+                    &rows,
+                    "'2026-12-18T08:00:00Z'",
+                    indexed,
+                )?;
+                let missed: Vec<&String> = text.iter().filter(|key| !keys.contains(key)).collect();
+                assert!(missed.is_empty(), "{declared:?}, {indexed}: {missed:?}");
+                assert!(
+                    keys.iter().all(|key| !key.starts_with("'old")),
+                    "{declared:?}"
+                );
+                assert_eq!(searches(&plan), indexed, "{declared:?}: {plan:#?}");
+                let want: std::collections::BTreeSet<String> = dated
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, text)| text.as_str() < "2000-" || text.as_str() >= "2026-12-17")
+                    .map(|(i, _)| format!("'d{i}'"))
+                    .collect();
+                let got = keys.iter().filter(|key| key.starts_with("'d")).cloned();
+                assert_eq!(got.collect::<std::collections::BTreeSet<_>>(), want);
+                each_way.push(keys);
+            }
+            assert_eq!(each_way[0], each_way[1], "{declared:?}");
+        }
+        Ok(())
+    }
+
+    /// A column begins an index of its own or another's, never the second
+    /// column of one, one of only some rows, or an expression.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_column_is_indexed_when_an_index_of_every_row_begins_with_it() -> rusqlite::Result<()> {
+        let connection = rusqlite::Connection::open_in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE \"it's\" (id TEXT PRIMARY KEY, a TEXT, b TEXT, c TEXT, d TEXT);
+             CREATE INDEX ab ON \"it's\" (a, b);
+             CREATE INDEX some ON \"it's\" (c) WHERE c > '2026';
+             CREATE INDEX made ON \"it's\" (lower(d));",
+        )?;
+        let mut indexed: Vec<String> = connection
+            .prepare(super::INDEXED)?
+            .query_map(["it's"], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        indexed.sort();
+        assert_eq!(indexed, ["a", "id"]);
+        Ok(())
+    }
+
+    /// Numbers, a `UUIDv7` and a missing value come back beside text, and a
+    /// column of numbers is as narrow as one of text.
+    #[cfg(feature = "native")]
+    #[test]
+    fn the_question_finds_numbers_in_seconds_and_milliseconds_and_no_past_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rows = "('past s', 1798271999), ('past ms', 1798271999999), \
+             ('now s', 1798272000), ('now ms', 1798272000000), ('later', 1798297200.5), \
+             ('none', NULL), ('julian', 2461401.125), ('small', 7), \
+             ('uuid', '019b5d1c-2a40-7abc-9def-0123456789ab'), \
+             ('blob', X'019B5D1C2A407ABC9DEF0123456789AB')";
+        let cursor = "'2026-12-26T08:00:00.000Z'";
+        for (declared, indexed) in [
+            ("", true),
+            ("INTEGER", true),
+            ("", false),
+            ("INTEGER", false),
+        ] {
+            let (keys, _) = found(&[("at", declared)], rows, cursor, indexed)?;
+            let want = [
+                "'blob'", "'julian'", "'later'", "'none'", "'now ms'", "'now s'", "'uuid'",
+            ];
+            assert_eq!(keys, want, "{declared:?}");
+        }
+        // From a version, those at or past it.
+        let versions = "('v9', 9), ('v10', 10), ('v10.5', 10.5), ('v11', 11)";
+        for indexed in [true, false] {
+            let from = "'1970-01-01T00:00:10Z'";
+            let (keys, _) = found(&[("at", "INTEGER")], versions, from, indexed)?;
+            assert_eq!(keys, ["'v10'", "'v10.5'", "'v11'"]);
+        }
+        Ok(())
+    }
+
+    /// FR-SMUGGLR-087: with several steering columns a row is found by any of
+    /// them, and one missing value beside another says nothing.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_row_is_found_by_any_of_its_steering_columns() -> Result<(), Box<dyn std::error::Error>> {
+        let rows = "('moved', 5, NULL), ('marked', 2, 9), ('only marked', NULL, 7), \
+             ('neither', NULL, NULL), ('behind', 1, 3), ('unmarked', 4, NULL)";
+        let columns = [("updated_at", "INTEGER"), ("deleted_at", "INTEGER")];
+        for indexed in [true, false] {
+            let (keys, plan) = found(&columns, rows, "5", indexed)?;
+            assert_eq!(keys, ["'marked'", "'moved'", "'neither'", "'only marked'"]);
+            assert_eq!(searches(&plan), indexed, "{plan:#?}");
+        }
+        // As many ranges as two columns of dates take.
+        let dates = "('later', '2026-12-26 15:00:00', NULL), ('marked', '2026-01-01', '19122026'), \
+             ('behind', '2026-01-01', '2026-01-02')";
+        let columns = [("updated_at", "TEXT"), ("deleted_at", "TEXT")];
+        for indexed in [true, false] {
+            let (keys, plan) = found(&columns, dates, "'2026-12-26 08:00:00'", indexed)?;
+            assert_eq!(keys, ["'later'", "'marked'"]);
+            assert_eq!(searches(&plan), indexed, "{plan:#?}");
         }
         Ok(())
     }

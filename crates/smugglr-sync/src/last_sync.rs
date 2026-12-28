@@ -4,19 +4,20 @@
 //!
 //! ```toml
 //! [last_sync."./app.db <> d1://app"]
-//! orders = "2026-12-23T20:12:00Z"
+//! orders = "2026-12-23T20:12:00.000Z"
 //! ```
+//!
+//! Each is written in UTC, to three digits of a second, whatever form the column holds (FR-SMUGGLR-088).
 //!
 //! The file is the person's. It is edited in place, by where the parser says
 //! each value is, and every byte that is not a `last_sync` stays as it was.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use smugglr_core::steering::{further_on, timestamp};
+use smugglr_core::steering::Moment;
 use smugglr_memory::Store;
 use toml::Value;
 use toml::de::{DeTable, DeValue};
@@ -39,12 +40,17 @@ pub(crate) fn pair(a: &str, b: &str) -> String {
     format!("{first} <> {second}")
 }
 
-/// Whether `cursor` is a timestamp not later than now.
-pub(crate) fn trusted(cursor: &str) -> bool {
+/// The moment `cursor` is, when it is a date not later than now.
+pub(crate) fn trusted(cursor: &str) -> Option<Moment> {
+    Moment::read(cursor, None).filter(|at| !later_than_now(*at))
+}
+
+/// Whether `at` is later than now.
+pub(crate) fn later_than_now(at: Moment) -> bool {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |since| since.as_secs_f64() * 1000.0);
-    timestamp(cursor).is_some_and(|at| at <= now)
+        .map_or(0, |since| since.as_millis());
+    u128::try_from(at.millis()).is_ok_and(|at| at > now)
 }
 
 /// What the config holds under `pair`, table by table: `None` for a value
@@ -167,11 +173,7 @@ fn edited(text: &str, pair: &str, cursors: &Cursors) -> Result<String, String> {
     // Last first: each new line goes right under the heading, so they end up
     // in order.
     for (table, cursor) in cursors.iter().rev() {
-        if cursor.is_some()
-            && want
-                .get(table)
-                .is_some_and(|held| same(held.as_ref(), cursor.as_ref()))
-        {
+        if cursor.is_some() && want.get(table).is_some_and(|held| held == cursor) {
             continue;
         }
         if let Some(cursor) = cursor {
@@ -185,24 +187,10 @@ fn edited(text: &str, pair: &str, cursors: &Cursors) -> Result<String, String> {
     // A shape this cannot edit, such as an inline table, is never written
     // half changed.
     let now = held(&out, pair)?;
-    if now.len() == want.len()
-        && now
-            .iter()
-            .zip(&want)
-            .all(|((a, held), (b, wanted))| a == b && same(held.as_ref(), wanted.as_ref()))
-    {
+    if now == want {
         Ok(out)
     } else {
         Err(misplaced(pair))
-    }
-}
-
-/// Whether two cursors are the same value. Their text may differ: SQLite and
-/// TOML's reader write some fractions with different last digits.
-fn same(a: Option<&String>, b: Option<&String>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => further_on(a, b) == Ordering::Equal,
-        (a, b) => a == b,
     }
 }
 
@@ -386,10 +374,10 @@ mod tests {
 
     #[test]
     fn a_cursor_later_than_now_or_no_timestamp_is_not_trusted() {
-        assert!(trusted("3"));
-        assert!(trusted("'2026-12-23'"));
-        assert!(!trusted("'9999-12-31'"));
-        assert!(!trusted("253402300799"));
-        assert!(!trusted("'version 7'"));
+        assert!(trusted("3").is_some());
+        assert!(trusted("'2026-12-23'").is_some());
+        for cursor in ["'9999-12-31'", "253402300799", "'version 7'"] {
+            assert_eq!(trusted(cursor), None, "{cursor}");
+        }
     }
 }

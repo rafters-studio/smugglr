@@ -44,6 +44,10 @@ The first place named is the source, the second the target.
                            (the default) names it, source keeps the source's
                            copy, target the target's, last the copy whose
                            steering column (named in config) is further on
+                           by the date or number in it. Dates written other
+                           than as 2026-12-31 15:00:00, with or without a T
+                           and a zone, need format beside steering in config,
+                           in strftime notation: format = \"%d/%m/%Y\"
   --table <name>           limit the run to this table; repeatable
   --watch [seconds]        rerun every given number of seconds, 60 when none
                            is given, until stopped
@@ -385,6 +389,11 @@ mod tests {
     fn help_points_to_why_keys_the_database_hands_out_make_a_mess() {
         assert!(HELP.contains("INTEGER PRIMARY KEY syncs"));
         assert!(HELP.contains("docs/integer-keys.md"));
+    }
+
+    #[test]
+    fn help_names_the_format_of_a_steering_column() {
+        assert!(HELP.contains("format = \"%d/%m/%Y\""));
     }
 
     #[test]

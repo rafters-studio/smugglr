@@ -169,9 +169,71 @@ smugglr sync: too much
   Move it with: smugglr stash ./laptop/shop.db <dir> --key-file <path> --node <name> --whole, then smugglr retrieve ./server/shop.db <dir> --key-file <path> --node <name>
 ```
 
+### Dates in the steering column
+
+smugglr reads both copies of a row's steering value as moments in time, so `2026-12-26 15:00:00` is later than `2026-12-26T08:00:00.000Z`. It never changes a date in a database: a row that moves carries the text it had. With nothing set it reads:
+
+| stored | read as |
+| --- | --- |
+| `2026-12-26`, `2026-12-26 15:00`, `2026-12-26 15:00:00`, `2026-12-26T15:00:00.000Z`, `2026-12-26T07:00:00-08:00` | the date and time; UTC when it has no zone, midnight when it has no time |
+| a number up to 253402300799 | seconds since 1970 |
+| a larger number | milliseconds since 1970 |
+| a UUIDv7, as text with or without hyphens or as a 16-byte blob | the time in it |
+
+A version number is read the same way, and orders as the number it is: 10 is further on than 9. A number with a fraction below 5373484.5, such as a Julian day, is not a date; it orders against other numbers only, and 2jz-gte reads its table whole.
+
+Any other text needs `format`, in strftime notation, beside the `steering` it belongs to. Day first, for every table, and month first, for one:
+
+```toml
+steering = "updated_at"
+format = "%d/%m/%Y"
+
+[tables.orders]
+steering = "modified"
+format = "%m/%d/%Y %I:%M %p"
+```
+
+The first reads `31/12/2026`, the second `12/31/2026 03:00 PM`. A table that names its own `steering` and no `format` has none; one that gives only `format` uses it on the column named for every table. With a `format`, text is read that way and no other. Digits stored as text are text: `format = "%s"` reads seconds. A format that is not strftime notation, cannot give a whole date, or uses `%Z` is a usage error, exit 2:
+
+```
+$ smugglr sync laptop/shop.db server/shop.db
+./cfg/smugglr/config.toml: format is "%H:%M", which cannot give a whole date; one that can is "%d/%m/%Y %H:%M"
+```
+
+smugglr does not guess. A value that cannot be read has no order, as if the row had no steering value, so two copies that differ follow `--sync-mode`, and under `stop` or `last` the row stops. Here `n1` is stamped `03/04/2026` on the laptop and `20/03/2026` on the server, on the 2jz-gte engine, with no format:
+
+```
+$ smugglr sync laptop/shop.db server/shop.db
+smugglr sync: stopped
+  read whole: notes (a value in modified is not a date smugglr can read; say how modified writes one with a line beside steering in the config, such as format = "%d/%m/%Y" for 31/12/2026)
+  notes: stopped
+    rows: n1
+    These rows changed in both places since the last sync. smugglr stops rather than choose. Rerun with --sync-mode source or target to keep one place's copy, or name a steering column and use --sync-mode last.
+To see what the places are and what a sync meets: smugglr sync laptop/shop.db server/shop.db --discover
+```
+
+With `format = "%d/%m/%Y"` the laptop's copy is April 3 and is kept:
+
+```
+$ smugglr sync laptop/shop.db server/shop.db
+smugglr sync: done
+  notes: moved, 1 to target, 0 to source, 0 deleted in target, 0 deleted in source, 0 overwritten in target, 0 overwritten in source
+$ sqlite3 server/shop.db "select * from notes"
+n1|laptop edit|03/04/2026
+```
+
+Then a row stamped `2026-04-05`, which does not fit the format, is added on the laptop. It moves, and the record names the column:
+
+```
+$ smugglr sync laptop/shop.db server/shop.db
+smugglr sync: done
+  read whole: notes (a value in modified does not fit format = "%d/%m/%Y"; change that line in the config to say how modified writes a date, such as format = "%d/%m/%Y" for 31/12/2026)
+  notes: moved, 1 to target, 0 to source, 0 deleted in target, 0 deleted in source, 0 overwritten in target, 0 overwritten in source
+```
+
 ### Engine
 
-`engine` chooses what `smugglr sync` compares with: `b48`, the default, or `2jz-gte`. b48 reads every row of both places on every run and keeps a hash for each. 2jz-gte keeps one cursor per table, `last_sync` in this config file: the furthest steering value either place held. With it, a run asks each place only for the rows at or past it. Steering may name several columns, comma-separated. 2jz-gte runs only when the config names it:
+`engine` chooses what `smugglr sync` compares with: `b48`, the default, or `2jz-gte`. b48 reads every row of both places on every run and keeps a hash for each. 2jz-gte keeps one cursor per table, `last_sync` in this config file: the furthest steering value either place held. With it, a run asks each place only for the rows from the day before it, and works from those at or past it. Steering may name several columns, comma-separated. 2jz-gte runs only when the config names it:
 
 ```toml
 engine = "2jz-gte"
@@ -189,19 +251,32 @@ engine = "2jz-gte"
 steering = "updated_at"
 
 [last_sync."./laptop/shop.db <> ./server/shop.db"]
-notes = "2026-12-22T09:00:00Z"
+notes = "2026-12-22T09:00:00.000Z"
 ```
 
 The heading holds each place's address, a file's as its full path, and is the same whichever place is named first. Do not put credentials in a place's address: the address is written to the config.
 
-`last_sync` is a timestamp in the form the steering column holds: date and time text, or seconds or milliseconds since 1970. Set it back, and the next run reads the rows from there on again. That finds a row stamped behind it, which otherwise only a read of the whole table finds. Remove the line, and the next run reads every row.
+`last_sync` is a date and time in UTC, to the millisecond, whatever form the steering column holds. Set it back, and the next run reads the rows from there on again. That finds a row stamped behind it, which otherwise only a read of the whole table finds. Remove the line, and the next run reads every row.
 
 A table is read whole, every row in both places, when:
 
 - it has no `last_sync` yet, or no steering column;
-- its `last_sync` is not a timestamp, or is later than now. Text goes in quotes: a date without them is not one a column holds. smugglr writes none like that, so a row stamped in the future hides no other row;
-- a row in either place is stamped in another form than `last_sync`: numbers where it is text, or seconds where it is milliseconds;
-- a row in either place has no value in any steering column. Such a row is never at or past a `last_sync`, so it would be missed. The table keeps no `last_sync` while it holds one, and the record names it.
+- its `last_sync` is not a date smugglr reads with nothing set, or is later than now. Text goes in quotes. smugglr writes none like that, so a row stamped in the future hides no other row;
+- its steering column has a `format`: how such text sorts does not say when it is, so the table is read whole on every sync;
+- its steering column is a UUIDv7 in the primary key. That time is when the row was made and does not change when the row is edited, so an edit would never be past `last_sync`. The table keeps none;
+- a row in either place has no value in any steering column, or one that cannot be read. Such a row is never at or past a `last_sync`, so it would be missed. The table keeps no `last_sync` while it holds one, and the record names it.
+
+One such value is not found this way: text written like a date from 2000 on that cannot be one, such as `2026-02-30`. Added or edited once the table has a `last_sync`, and sorting before the day before it, that row is not returned, like any row stamped behind `last_sync`. It is not carried and the record does not name it until the table is next read whole. Before 2000, as with `0000-00-00`, it is found.
+
+Rows stamped before 2000, or in a style that does not sort by time, a UUIDv7 among them, are asked for on every run and those before `last_sync` passed over, so a column of them costs more than one of ISO dates.
+
+Index the steering column in both places. smugglr never adds an index, or anything else, to a database, so this one is yours to add:
+
+```sql
+CREATE INDEX orders_updated_at ON orders (updated_at);
+```
+
+With it, a place finds the rows from the day before `last_sync` without reading the rest. It is the day before because a date written in another time zone can carry an earlier day. So a day that holds many rows, as after a bulk import, is read again on each sync until `last_sync` is two dates past it. On 3,500,000 rows a sync of 20 changes took 40 ms with the index and 664 ms without. Without one the answer is the same, but every sync reads the whole table to find it, and a service that bills by rows read bills for all of them. When steering names several columns, each needs its own index. An index does nothing for a table that is read whole, or for `b48`, which reads every row.
 
 2jz-gte carries no deletes. When rows are deleted with `DELETE`, use `b48`. On 2jz-gte a row removed with `DELETE` stays in the other place. Behind `last_sync` it is not read, and the places stay different; at or past it, it is a row one place alone holds, and it is copied back. When a table is read whole, every such row is copied back. Here `n1` and `n3` are deleted on the laptop after the first sync:
 
