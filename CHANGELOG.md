@@ -158,13 +158,13 @@ the stash blob and the mesh wire are unchanged.
   could be refused on every sync (#712, PR #713). The tab's place now names
   each table's parents from the tab's schema, and a browser sync takes the
   command line's order.
-- A mesh node that restarted was taken by the others for a second machine
-  under its name, and they stopped with "two machines share the name" (#684,
-  PR #689). A node forgot a change 60 seconds after its first send, and an
-  acknowledgement could let a long-resent change leave the outbox before the
-  node heard its own copy of the resend. A node now remembers a change for 60
-  seconds from its last send, resends included. In memory only: the wire and
-  the outbox files are unchanged.
+- After a mesh node restarted, a node still running could take its own resent
+  change for another machine's under its name, and stop with "two machines
+  share the name" (#684, PR #689). A node forgot a change 60 seconds after its
+  first send, and an acknowledgement could let a long-resent change leave the
+  outbox before the node heard its own copy of the resend. A node now
+  remembers a change for 60 seconds from its last send, resends included. In
+  memory only: the wire and the outbox files are unchanged.
 
 ### Security
 
@@ -175,12 +175,14 @@ the stash blob and the mesh wire are unchanged.
 
 ### Known issues
 
-- A cascade can still take rows nobody deleted in two cases, as in 0.6.4. A
-  parent's delete takes the rows of an ignored table that reference it in
-  the other place, even one that has moved to another parent where the delete
-  was made (#711, PR #714). And a row pointed at a deleted parent, taken by a
-  place that does not enforce foreign keys, can go with that parent in the
-  other place (#715, PR #718).
+- A cascade can still take rows nobody deleted in two cases, as in 0.6.4
+  (#734). A parent's delete takes the rows of an ignored table that reference
+  it in the other place, even one that has moved to another parent where the
+  delete was made (#711, PR #714). And a row pointed at a deleted parent,
+  taken by a place that does not enforce foreign keys, can go with that parent
+  in the other place (#715, PR #718).
+- `smugglr retrieve` and the mesh do not write in foreign-key order; only a
+  sync does (#707, PR #708).
 - 2jz-gte carries no real deletes. A row removed with `DELETE` stays in the
   other place, and is copied back when it is at or past `last_sync` or its
   table is read whole (#697, PR #700; #724, PR #725). Use s50 when rows are
