@@ -540,9 +540,12 @@ mod tests {
     /// A file that keeps every question it is asked about rows, and none about
     /// its schema.
     #[derive(Debug)]
+    #[allow(clippy::struct_field_names)] // What it was asked.
     struct Asked {
         file: LocalFile,
         asked: Vec<String>,
+        /// It refuses a question about its schema, as a service may.
+        refuses: bool,
     }
 
     impl Place for Asked {
@@ -559,6 +562,8 @@ mod tests {
         fn select(&mut self, sql: &str, params: &[String]) -> Result<Vec<Vec<String>>, PlaceError> {
             if !sql.contains("pragma_") {
                 self.asked.push(sql.to_owned());
+            } else if self.refuses {
+                return Err(PlaceError::Adapter("not authorized: PRAGMA".to_owned()));
             }
             self.file.select(sql, params)
         }
@@ -594,6 +599,7 @@ mod tests {
                 Ok(Asked {
                     file: LocalFile::open(folder.join(file))?,
                     asked: Vec::new(),
+                    refuses: false,
                 })
             };
             let (source, target) = (open("source.db")?, open("target.db")?);
@@ -902,6 +908,39 @@ mod tests {
             return Err(format!("{record:?}").into());
         };
         assert_eq!((moves.to_target, moves.to_source), (1, 0));
+        Ok(())
+    }
+
+    /// A place that refuses to say what its indexes are is asked as one with
+    /// none, and syncs: a later row is carried, and the cursor kept.
+    #[test]
+    fn a_place_that_refuses_the_index_lookup_still_syncs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let rows = "('n1', 'one', '2026-12-25 08:00:00'), ('n2', 'two', '2026-12-26T08:00:00Z')";
+        let mut pair = Pair::new("refuses", "TEXT", rows)?;
+        for file in ["source.db", "target.db"] {
+            pair.sql(file, "CREATE INDEX by_at ON notes (at)")?;
+        }
+        pair.target.refuses = true;
+        pair.run(false)?;
+        pair.sql(
+            "target.db",
+            "INSERT INTO notes VALUES ('n3', 'three', '2026-12-26 09:00:00')",
+        )?;
+        let record = pair.run(false)?;
+        assert!(pair.alike()?, "{record:?}");
+        assert!(record.read_whole.is_empty(), "{record:?}");
+        assert_eq!(pair.kept(), "notes = \"2026-12-26T09:00:00.000Z\"\n");
+        assert!(
+            !pair.source.asked[0].contains("GLOB"),
+            "{:?}",
+            pair.source.asked
+        );
+        assert!(
+            pair.target.asked[0].contains("GLOB"),
+            "{:?}",
+            pair.target.asked
+        );
         Ok(())
     }
 

@@ -233,9 +233,14 @@ pub trait Place {
             .filter_map(|column| table.columns.iter().position(|c| c == column))
             .collect();
         // Asked of the place's schema, before the one statement that reads the
-        // table's rows: which question finds them fastest.
+        // table's rows: which question finds them fastest. Both find the same
+        // rows, so a service that refuses the PRAGMA is one with no index; a
+        // place that is gone says so when the rows are read.
         let name = format!("'{}'", table.name.replace('\'', "''"));
-        let indexed = self.select(queries::INDEXED, &[name])?.concat();
+        let indexed = self
+            .select(queries::INDEXED, &[name])
+            .unwrap_or_default()
+            .concat();
         let indexed = columns
             .iter()
             .all(|column| indexed.iter().any(|i| i.eq_ignore_ascii_case(column)));
