@@ -6,6 +6,231 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-28
+
+The foreign-key and dates release. Upgrade from 0.6.4, which can lose data
+in two ways, both fixed here for the tables a sync carries between places
+that enforce foreign keys; Known issues gives what remains of the second.
+With `--sync-mode last`, an older edit can replace a newer one when the
+steering column holds dates in two styles: 0.6.4 compared them as text, so
+of two edits on one day it kept `2026-12-26T08:00:00.000Z` over
+`2026-12-26 15:00:00`, in both places. And where foreign keys say
+`ON DELETE CASCADE`, deleting a parent can take child rows nobody deleted: a
+child moved to another parent before its old one was deleted is lost in the
+other place, and a child added in one place under a parent deleted in the
+other is lost altogether. Each of these runs says "done" and exits 0. Where
+the foreign key names no `ON DELETE` action, 0.6.4 loses nothing in these
+cases, but fails with `FOREIGN KEY constraint failed` on every run.
+
+Public Rust types changed shape, though Cargo counts 0.6.5 as compatible with
+0.6.4. The Changed section lists them. To stay on 0.6.4, pin every smugglr
+crate to `=0.6.4`, or install with
+`cargo install smugglr --version 0.6.4 --locked`: 0.6.4's smugglr-sync does
+not build against 0.6.5's smugglr-core.
+
+The release also adds a second engine, 2jz-gte, which runs only when the
+config names it, beside the one 0.6.4 runs, now named s50; and a one-line
+install on Windows. Patch release: with no engine named, the memory format,
+the stash blob and the mesh wire are unchanged.
+
+### Added
+
+- `format` in the config, beside `steering`, for all tables or for one, says
+  how the steering column's text writes a date, in strftime notation:
+  `format = "%d/%m/%Y"` (#727, PR #730). It is needed for any text but
+  `YYYY-MM-DD`, alone or with a time and a zone, and a UUIDv7. With one, the
+  text is read that way and no other. A format that is not valid, cannot give
+  a whole date, or uses `%Z` is a usage error, exit 2, before a place is
+  opened.
+- The `engine` setting, in the config or the sync options: `s50`, the
+  default, or `2jz-gte` (#697, PR #700; #731, PR #733). Any other name is a
+  usage error, exit 2, naming both, before a place is opened. s50 reads every
+  row of both places on every run and keeps a hash for each. The README's
+  Engine section describes both (#720, PR #722). See Known issues before
+  naming 2jz-gte.
+- 2jz-gte compares the two places directly and keeps one date per table,
+  `last_sync`, in the config file, under a heading for the pair (#697,
+  PR #700; #724, PR #725; #727, PR #730). With it, a run asks each place for
+  the rows from the day before `last_sync`, with those whose value is missing
+  or does not sort by time, and works from the rows at or past it. Of two
+  copies that differ it keeps the one further on by the steering column,
+  under every `--sync-mode`; the mode decides only where there is no order,
+  and under `stop` or `last` one such row halts the whole run before a row is
+  written. `steering` may name several columns there, comma-separated, so a
+  row marked deleted in a column of its own travels as an edit. A table is
+  read whole when it has no steering column, when its `last_sync` is missing,
+  later than now or not a date, when its steering column has a `format` or is
+  a UUIDv7 in the primary key, or when a row's steering value is missing or
+  cannot be read, which the record says in a `read whole:` line. smugglr
+  changes nothing else in the config. Set `last_sync` back to have rows from
+  there on read again, or remove it to have every row read. On 3,500,000 rows
+  a sync of 20 changes took 40 ms with the steering column indexed and 664 ms
+  without; smugglr adds no index.
+- `install.ps1` installs smugglr on Windows x86_64 with `irm <url> | iex`, in
+  Windows PowerShell 5.1 and PowerShell 7 (#690, PR #691; #720, PR #722). It
+  installs the latest release, or `$env:SMUGGLR_VERSION` with or without the
+  `v`. It runs the new binary's `--version` beside its destination before
+  replacing `$HOME\.local\bin\smugglr.exe`, so a failure leaves an earlier
+  install as it was. When that folder is not on PATH it prints the one
+  command that adds it, and changes nothing. A CI job installs the latest
+  release with it in both shells on every pull request.
+
+### Changed
+
+- Under `--sync-mode last`, a row changed in both places now stops where
+  0.6.4 chose a copy by its text: when only one copy has a steering value, or
+  when a value is text smugglr cannot read, such as `03/04/2026`, `v10`, or
+  seconds since 1970 stored as text (#727, PR #730). For such text the record
+  names the column and gives an example `format` line; `format = "%s"` reads
+  seconds. Two styles that name one moment are equal, and stop too.
+  Numbers, versions among them, still order as numbers. Sync, retrieve and
+  the mesh all read dates this way.
+- Public Rust types. In smugglr-core: `record::Table::Stopped` gained `moved`
+  (#711, PR #714); `record::Record` gained `read_whole` (#724, PR #725);
+  `plan::Plan::Stop` gained `unread`, `plan::plan_steered` takes the steering
+  column and its format, `steering::Steering` gained `format` and `formats`,
+  `steering::further_on` takes a format and returns an `Option`, and
+  `envelope::Here`'s `steering` holds a format too (#727, PR #730).
+  `smugglr_sync::Options` and `smugglr::Config` gained `engine` (#697,
+  PR #700). smugglr-place's `Place` gained `foreign_keys` (#715, PR #718),
+  `select` (#697, PR #700), and `hashes_from` and `values` (#727, PR #730),
+  each with a default, so an adapter still builds; and `Place::parents` names
+  a table among its own parents when it references itself (#707, PR #708).
+- The sync record: a stopped table may carry `moved`, the counts of what it
+  wrote while other rows wait, printed as a `moved:` line and omitted from
+  the JSON when absent (#711, PR #714). Such a table counts as written, so
+  the run exits 4. A dry run prints the counts as `would move:`, though the
+  JSON field is still `moved`.
+- Replacing a file smugglr keeps, its memory or the config, leaves a symlink
+  a symlink, keeps the file's permissions and, where it can, its group, and
+  goes through a temporary file no other run uses (#724, PR #725).
+- jiff 1.1 is a new dependency, the one reader of dates (#727, PR #730).
+- smugglr's crates now ask for each other at exactly their own version
+  (`=0.6.5`), so a later release cannot be mixed with this one (#719).
+- The scenario `the mesh port is a setting` is removed. It ran a node on the
+  real UDP port 31415 and failed on any machine where another program held it
+  (#699, PR #704). The mesh still uses 31415 when the config names no port.
+- The redundant `#[must_use]` on `exec::run` is removed, which clippy 1.100
+  rejects as `double_must_use` (#692, PR #693). A local clippy 1.99 then
+  fires `must_use_candidate` there; update the toolchain.
+
+### Fixed
+
+- Two dates in a steering column are compared as moments in time, however
+  each is written, so `--sync-mode last` keeps the later edit (#726, #727,
+  PR #730). SQLite's `CURRENT_TIMESTAMP` and JavaScript's `toISOString()`
+  write the two styles above, so a table that uses both held them. Text with
+  no zone is UTC, a number is seconds or milliseconds since 1970, and a
+  UUIDv7 is the time in it. smugglr never rewrites a date: a row that moves
+  carries the text it had.
+- A sync deleted tables in the order it wrote them, parents first. Without a
+  cascade, a parent deleted with its children, or after they moved off it,
+  was refused on every run; with one, a moved child went with its old parent
+  (#707, PR #708). Rows are now written parents before children, and the
+  deletes of a table another references wait until every table is written,
+  then go children before parents. Rows of one table that reference each
+  other are checked when their batch commits, so a reply whose key sorts
+  before the row it answers is written. An HTTP-SQL place is sent
+  `PRAGMA defer_foreign_keys = ON` for that, only with a table that
+  references itself (#712, PR #713).
+- A parent's delete, with `ON DELETE CASCADE`, took rows of a table the run
+  did not sync in full, and their own children, from the other place (#711,
+  PR #714). A parent's deletes are now held while any table that references
+  it, directly or through others, is left out by `--table`, stopped, or
+  holding a planned write not made or a row read back different. A new row
+  refused for a value over the limit holds nothing, since a cascade could
+  take nothing of it (#716, #717, PR #718). The record names the held rows
+  and the tables they wait for, and the run is not done: exit 3 when nothing
+  was written, 4 when other rows were. The first run that syncs those tables
+  in full makes the deletes. A table referenced only by ignored tables
+  deletes as before; see Known issues.
+- A parent deleted in one place while the other pointed a child at it took
+  the child with it under a cascade, and without one stopped every run with
+  `FOREIGN KEY constraint failed`, naming no row (#715, PR #718). Before
+  writing into a place that enforces foreign keys, s50 now looks for each row
+  a row references, there and among the rows the run writes there. A row
+  whose referenced row is missing is not written, nor is a row beneath it:
+  its table stops, naming the row and the referenced table, the parent's
+  delete is held, and the run goes on with every other row. Put the parent
+  back where it was deleted, or delete the row or point it at a row both
+  places hold, and the next run is done. A dry run names the same rows.
+- A browser sync wrote and deleted in name order, so a tab with foreign keys
+  could be refused on every sync (#712, PR #713). The tab's place now names
+  each table's parents from the tab's schema, and a browser sync takes the
+  command line's order.
+- After a mesh node restarted, a node still running could take its own resent
+  change for another machine's under its name, and stop with "two machines
+  share the name" (#684, PR #689). A node forgot a change 60 seconds after its
+  first send, and an acknowledgement could let a long-resent change leave the
+  outbox before the node heard its own copy of the resend. A node now
+  remembers a change for 60 seconds from its last send, resends included. In
+  memory only: the wire and the outbox files are unchanged.
+
+### Security
+
+- RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 in serde_json:
+  0.6.5 builds with serde_json 1.0.157, and moves serde, serde_core and
+  serde_derive to 1.0.230 and pin-project-lite to 0.2.19, off yanked versions
+  (#709, PR #710).
+
+### Known issues
+
+- A cascade can still take rows nobody deleted in two cases, as in 0.6.4
+  (#734). A parent's delete takes the rows of an ignored table that reference
+  it in the other place, even one that has moved to another parent where the
+  delete was made (#711, PR #714). And a row pointed at a deleted parent,
+  taken by a place that does not enforce foreign keys, can go with that parent
+  in the other place (#715, PR #718).
+- `smugglr retrieve` and the mesh do not write in foreign-key order; only a
+  sync does (#707, PR #708).
+- 2jz-gte carries no real deletes. A row removed with `DELETE` stays in the
+  other place, and is copied back when it is at or past `last_sync` or its
+  table is read whole (#697, PR #700; #724, PR #725). Use s50 when rows are
+  deleted with `DELETE`.
+- 2jz-gte names a value over a place's limit on the run that refuses it, but
+  once `last_sync` is past that row, later runs say "in step" while the
+  places differ. An adapter written outside smugglr, without `Place::select`,
+  cannot be synced on it once a steering column is named. `--table` with a
+  table neither place has says "done" and exits 0, where s50 refuses it
+  (#703, PR #723).
+- Syncs of different pairs that overlap on 2jz-gte can write over each
+  other's `last_sync` (#728). The config stays valid, and the usual cost is
+  that the next run reads more rows than it needs. An edit to the config
+  saved at that moment can be lost, and, from reading the code, a `last_sync`
+  just removed can come back, after which a row stamped behind it is missed.
+- 2jz-gte also misses a row stamped behind `last_sync` until its table is
+  read whole, does not hold a first sync to `max_wire`, does not name a row
+  whose referenced row is gone, so that a place that enforces foreign keys
+  refuses it on every run, and is not used by the browser or the mesh (#697,
+  PR #700). The way it asks for rows has not been run on a real D1 database
+  (#727, PR #730).
+- A row in a table that foreign keys reference, deleted and its `UNIQUE`
+  value given to another row since the last sync, stops every run with
+  `UNIQUE constraint failed`, exit 4, with nothing lost; 0.6.4 could finish
+  it (#707, PR #708). The README's Places section gives the way out.
+- A table's rows go in batches of 20,000, each its own transaction, so a
+  thread of rows referencing each other across batches can stop every run,
+  with nothing lost; delete the thread's parent by hand in the other place
+  (#707, PR #708). Tables in a foreign-key cycle delete in name order, as in
+  0.6.4, and without cascade one can be refused.
+- One row stopped in a child, or an edit refused in it, holds every delete of
+  its parents, in both places, until it is settled (#711, PR #714; #716,
+  PR #718). A sync with `--table` now reads the foreign keys of every table
+  both places hold.
+- Each table that references another costs a read per chunk of its referenced
+  rows, and each stopped row one more (#715, PR #718). A reference that
+  matches its parent only by collation, such as `'c9'` to `'C9'` under
+  `NOCASE`, within one table, stops for one run, and the next is done. A
+  foreign key to columns other than the referenced table's primary key is not
+  checked. An HTTP-SQL place asks once per run whether it enforces foreign
+  keys and takes an error as yes. D1 answers that question and names its
+  foreign keys, refuses a row whose referenced row is missing, and checks a
+  batch sent with `PRAGMA defer_foreign_keys = ON` when it commits: run on
+  wrangler's local D1 and on a test D1 database.
+- A browser tab follows the foreign keys of its own schema, not those only
+  the endpoint declares, and rows written to the endpoint are not checked for
+  missing references (#712, PR #713; #715, PR #718).
+
 ## [0.6.4] - 2026-11-11
 
 The publishing release. The SQLite built into smugglr moves to 3.54.1, past
