@@ -71,6 +71,37 @@ pub(crate) struct Web {
     pub(crate) server: Slot<Json>,
 }
 
+impl Web {
+    /// Prints what the stand-in and the browser saw, in the order it
+    /// happened, for a test that fails; one that passes prints nothing.
+    fn tell(&self) {
+        // The stand-in may still be closing, and the driver still telling.
+        std::thread::sleep(Duration::from_millis(500));
+        let mut happened = self
+            .standin
+            .get()
+            .map_or_else(Vec::new, |standin| standin.happened());
+        if let Some(browser) = self.browser.get() {
+            happened.extend(browser.happened());
+        }
+        happened.sort_by_key(|(at, _)| *at);
+        let first = happened.first().map_or(0, |(at, _)| *at);
+        eprintln!("what the stand-in and the browser saw, in ms from {first} (since 1970):");
+        for (at, what) in happened {
+            eprintln!("{:>7}  {what}", at - first);
+        }
+    }
+}
+
+/// A scenario fails by a panic. A test that returns its error calls `tell`.
+impl Drop for Web {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.tell();
+        }
+    }
+}
+
 #[fixture]
 pub(crate) fn web() -> Web {
     Web::default()
@@ -1051,6 +1082,10 @@ impl Web {
 #[test]
 fn a_tab_syncs_in_foreign_key_order() -> Result<(), String> {
     let web = Web::default();
+    syncs_in_foreign_key_order(&web).inspect_err(|_| web.tell())
+}
+
+fn syncs_in_foreign_key_order(web: &Web) -> Result<(), String> {
     web.schema.set(FAMILIES.to_owned());
     web.start(
         "INSERT INTO album VALUES ('al1'), ('al2'); \
