@@ -1,6 +1,6 @@
 # Generated from the legion requirement. Do not hand-edit this file.
-# FR-SMUGGLR-087 rev 6 holds the 2jz-gte engine's scenarios; the one left out, the default engine, is #696.
-Feature: the 2jz-gte engine compares the two places and keeps one cursor per table, last_sync in the config, beside b48 (FR-SMUGGLR-087)
+# FR-SMUGGLR-087 rev 9 holds the 2jz-gte engine's scenarios; the one left out, the default engine, is #696.
+Feature: the 2jz-gte engine compares the two places and keeps one cursor per table, last_sync in the config, beside s50 (FR-SMUGGLR-087)
 
   @criterion-01a233fe-6375-7f49-a53b-2654cae5ffa4 @module-sync
   Scenario: rows added and edited in the source reach the target
@@ -82,7 +82,7 @@ Feature: the 2jz-gte engine compares the two places and keeps one cursor per tab
     Given a config whose engine setting is ls3
     When the agent runs smugglr sync on two places
     Then smugglr exits 2 before reading either place
-    And the error names 2jz-gte and b48
+    And the error names 2jz-gte and s50
 
   @criterion-01a2a545-3a2f-721f-bf6f-775e7eb6d1c7 @module-sync
   Scenario: a row added with no steering value is carried

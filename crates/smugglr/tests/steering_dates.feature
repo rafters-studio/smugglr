@@ -1,5 +1,5 @@
 # Generated from the legion requirement. Do not hand-edit this file.
-# FR-SMUGGLR-088 rev 2.
+# FR-SMUGGLR-088 rev 4.
 Feature: dates in a steering column are read by one reader and compared as moments in time (FR-SMUGGLR-088)
 
   @criterion-01a2b8ff-9d07-7d54-97ec-38f0e7d50499 @module-core

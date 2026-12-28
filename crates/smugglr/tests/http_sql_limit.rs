@@ -98,7 +98,7 @@ impl Transport for Small {
 #[test]
 fn a_value_a_service_cannot_quote_is_refused_and_named_and_the_rest_moves()
 -> Result<(), Box<dyn std::error::Error>> {
-    for (name, engine) in [("b48", Engine::B48), ("2jz-gte", Engine::TwoJzGte)] {
+    for (name, engine) in [("s50", Engine::S50), ("2jz-gte", Engine::TwoJzGte)] {
         let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("http-sql-limit-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
