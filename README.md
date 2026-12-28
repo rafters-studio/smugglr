@@ -268,6 +268,14 @@ A table is read whole, every row in both places, when:
 
 Rows stamped in a style that does not sort by time, a UUIDv7 among them, are asked for on every run and those before `last_sync` passed over, so a column of them costs more than one of ISO dates.
 
+Index the steering column in both places. smugglr never adds an index, or anything else, to a database, so this one is yours to add:
+
+```sql
+CREATE INDEX orders_updated_at ON orders (updated_at);
+```
+
+With it, a place finds the rows since `last_sync` without reading the rest. On 3,500,000 rows a sync of 20 changes took 38 ms with the index and 921 ms without. Without one the answer is the same, but every sync reads the whole table to find it, and a service that bills by rows read bills for all of them. When steering names several columns, each needs its own index. An index does nothing for a table that is read whole, or for `b48`, which reads every row.
+
 2jz-gte carries no deletes. When rows are deleted with `DELETE`, use `b48`. On 2jz-gte a row removed with `DELETE` stays in the other place. Behind `last_sync` it is not read, and the places stay different; at or past it, it is a row one place alone holds, and it is copied back. When a table is read whole, every such row is copied back. Here `n1` and `n3` are deleted on the laptop after the first sync:
 
 ```
