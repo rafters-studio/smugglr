@@ -1,0 +1,43 @@
+# Temporary, for #579: smugglr-web's scenarios 20 times on Windows, to catch a
+# failure to reach the stand-in with its record. Removed before any PR.
+name: "#579 stand-in"
+
+on:
+  push:
+    branches: [test/579-stand-in]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  scenarios:
+    name: smugglr-web scenarios, 20 times (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir packages/web exec playwright install --with-deps chromium-headless-shell
+      - run: cargo test -p smugglr-web --all-features --test scenarios --no-run
+      - name: the scenarios, 20 times
+        shell: bash
+        run: |
+          failed=""
+          for run in $(seq 1 20); do
+            echo "=== run $run of 20"
+            if ! cargo test -p smugglr-web --all-features --test scenarios; then
+              failed="$failed $run"
+            fi
+          done
+          echo "=== runs that failed:${failed:- none}"
+          test -z "$failed"
