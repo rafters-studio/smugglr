@@ -20,7 +20,7 @@ use smugglr_multi::Settings;
 use smugglr_place::LocalFile;
 
 use crate::browser::Browser;
-use crate::standin::{StandIn, connections};
+use crate::standin::StandIn;
 
 /// The app's tables, made by the app's own SQL in `open()`.
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, body TEXT); \
@@ -75,7 +75,6 @@ impl Web {
     /// Prints what the stand-in and the browser saw, in the order it
     /// happened, for a test that fails; one that passes prints nothing.
     fn tell(&self) {
-        let connections = connections();
         // The stand-in may still be closing, and the driver still telling.
         std::thread::sleep(Duration::from_millis(500));
         let mut happened = self
@@ -91,7 +90,6 @@ impl Web {
         for (at, what) in happened {
             eprintln!("{:>7}  {what}", at - first);
         }
-        eprintln!("{connections}");
     }
 }
 
