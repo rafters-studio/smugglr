@@ -20,7 +20,7 @@ use smugglr_multi::Settings;
 use smugglr_place::LocalFile;
 
 use crate::browser::Browser;
-use crate::standin::StandIn;
+use crate::standin::{StandIn, connections};
 
 /// The app's tables, made by the app's own SQL in `open()`.
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, body TEXT); \
@@ -71,13 +71,11 @@ pub(crate) struct Web {
     pub(crate) server: Slot<Json>,
 }
 
-/// A scenario that fails prints what the stand-in and the browser saw, in
-/// the order it happened; one that passes prints nothing.
-impl Drop for Web {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            return;
-        }
+impl Web {
+    /// Prints what the stand-in and the browser saw, in the order it
+    /// happened, for a test that fails; one that passes prints nothing.
+    fn tell(&self) {
+        let connections = connections();
         // The stand-in may still be closing, and the driver still telling.
         std::thread::sleep(Duration::from_millis(500));
         let mut happened = self
@@ -92,6 +90,16 @@ impl Drop for Web {
         eprintln!("what the stand-in and the browser saw, in ms from {first} (since 1970):");
         for (at, what) in happened {
             eprintln!("{:>7}  {what}", at - first);
+        }
+        eprintln!("{connections}");
+    }
+}
+
+/// A scenario fails by a panic. A test that returns its error calls `tell`.
+impl Drop for Web {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.tell();
         }
     }
 }
@@ -1076,6 +1084,10 @@ impl Web {
 #[test]
 fn a_tab_syncs_in_foreign_key_order() -> Result<(), String> {
     let web = Web::default();
+    syncs_in_foreign_key_order(&web).inspect_err(|_| web.tell())
+}
+
+fn syncs_in_foreign_key_order(web: &Web) -> Result<(), String> {
     web.schema.set(FAMILIES.to_owned());
     web.start(
         "INSERT INTO album VALUES ('al1'), ('al2'); \

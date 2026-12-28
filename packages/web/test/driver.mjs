@@ -9,14 +9,23 @@
 //   {"id", "op": "close", "tab": n}                        closes tab n;
 //   {"id", "op": "clear"}                                  clears the
 //     origin's data: every file in its origin private file system.
+// The browser opens no connection. On Windows one it opens is refused now and
+// then (ERR_NO_BUFFER_SPACE, #579), so the driver takes every request the
+// browser makes, before it reaches the network, and asks <origin> itself, over
+// connections it keeps open. It does so through the browser's own DevTools
+// session: Playwright's routing misses the script of a worker that a worker
+// starts, which SQLite's OPFS proxy is.
+//
 // Unasked, it also tells each thing the browser sees go wrong, as a line with
 // no id, {"at": <ms since 1970>, "saw": "<words>"}: a request that failed,
-// with its network error code; an answer of 400 or more; a page that crashed;
+// with its network error code, and why the driver's own request for it failed,
+// when it did; an answer of 400 or more; a page that crashed;
 // the browser gone.
 //
 // Needs Playwright's Chromium (`pnpm exec playwright install
 // chromium-headless-shell`).
 
+import { Agent, request as ask } from 'node:http';
 import { createInterface } from 'node:readline';
 import { chromium } from 'playwright';
 
@@ -59,6 +68,54 @@ async function tab(n) {
   }
   return tabs.get(n);
 }
+
+// As many connections at once as Chromium opens to one host.
+const agent = new Agent({ keepAlive: true, maxSockets: 6 });
+
+// Asks <origin> what the browser asked, and resolves to the whole answer.
+function fromOrigin({ url, method, headers, postDataEntries = [], hasPostData }) {
+  return new Promise((done, failed) => {
+    if (!url.startsWith(`${origin}/`)) {
+      throw new Error(`${url} is not of ${origin}`);
+    }
+    const body = Buffer.concat(postDataEntries.map(({ bytes }) => Buffer.from(bytes, 'base64')));
+    if (hasPostData && !body.length) {
+      throw new Error('the browser did not tell the body');
+    }
+    const asking = ask(url, { agent, method, headers: { ...headers, 'x-driver': 'asks' } }, async (answered) => {
+      try {
+        done({ answered, body: Buffer.concat(await answered.toArray()) });
+      } catch (err) {
+        failed(err);
+      }
+    });
+    asking.on('error', failed);
+    asking.end(body);
+  });
+}
+
+const network = await browser.newBrowserCDPSession();
+network.on('Fetch.requestPaused', async ({ requestId, request }) => {
+  const reply = await fromOrigin(request).then(
+    ({ answered, body }) => [
+      'Fetch.fulfillRequest',
+      {
+        responseCode: answered.statusCode,
+        responseHeaders: Object.entries(answered.headers).map(([name, value]) => ({ name, value: String(value) })),
+        body: body.toString('base64'),
+      },
+    ],
+    (err) => {
+      saw(`the driver's own request for ${request.method} ${request.url} failed: ${err.code ?? ''} ${err.message}`);
+      return ['Fetch.failRequest', { errorReason: 'ConnectionClosed' }];
+    },
+  );
+  await network.send(reply[0], { requestId, ...reply[1] }).catch((err) => {
+    // The page that asked is gone, or the browser is.
+    saw(`${request.method} ${request.url} was not answered: ${err.message}`);
+  });
+});
+await network.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
 
 const ops = {
   async eval({ tab: n, js }) {
