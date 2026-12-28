@@ -9,6 +9,10 @@
 //   {"id", "op": "close", "tab": n}                        closes tab n;
 //   {"id", "op": "clear"}                                  clears the
 //     origin's data: every file in its origin private file system.
+// Unasked, it also tells each thing the browser sees go wrong, as a line with
+// no id, {"at": <ms since 1970>, "saw": "<words>"}: a request that failed,
+// with its network error code; an answer of 400 or more; a page that crashed;
+// the browser gone.
 //
 // Needs Playwright's Chromium (`pnpm exec playwright install
 // chromium-headless-shell`).
@@ -20,6 +24,24 @@ const origin = process.argv[2];
 const browser = await chromium.launch();
 const context = await browser.newContext();
 const tabs = new Map();
+
+const answer = (line) => process.stdout.write(`${JSON.stringify(line)}\n`);
+const saw = (words) => answer({ at: Date.now(), saw: words });
+const named = (request) => `${request.method()} ${request.url()} (${request.resourceType()})`;
+
+browser.on('disconnected', () => saw('the browser is gone'));
+context.on('page', (page) => page.on('crash', () => saw('a page crashed')));
+const asked = new WeakMap();
+context.on('request', (request) => asked.set(request, Date.now()));
+context.on('requestfailed', (request) => {
+  const took = Date.now() - asked.get(request);
+  saw(`${named(request)} failed: ${request.failure()?.errorText}, ${took} ms after it was asked`);
+});
+context.on('response', (response) => {
+  if (response.status() >= 400) {
+    saw(`${named(response.request())} answered ${response.status()}`);
+  }
+});
 
 async function tab(n) {
   if (!tabs.has(n)) {
@@ -62,8 +84,6 @@ const ops = {
     return null;
   },
 };
-
-const answer = (line) => process.stdout.write(`${JSON.stringify(line)}\n`);
 
 const lines = createInterface({ input: process.stdin });
 lines.on('line', async (line) => {

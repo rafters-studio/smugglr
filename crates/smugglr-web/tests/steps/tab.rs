@@ -71,6 +71,31 @@ pub(crate) struct Web {
     pub(crate) server: Slot<Json>,
 }
 
+/// A scenario that fails prints what the stand-in and the browser saw, in
+/// the order it happened; one that passes prints nothing.
+impl Drop for Web {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        // The stand-in may still be closing, and the driver still telling.
+        std::thread::sleep(Duration::from_millis(500));
+        let mut happened = self
+            .standin
+            .get()
+            .map_or_else(Vec::new, |standin| standin.happened());
+        if let Some(browser) = self.browser.get() {
+            happened.extend(browser.happened());
+        }
+        happened.sort_by_key(|(at, _)| *at);
+        let first = happened.first().map_or(0, |(at, _)| *at);
+        eprintln!("what the stand-in and the browser saw, in ms from {first} (since 1970):");
+        for (at, what) in happened {
+            eprintln!("{:>7}  {what}", at - first);
+        }
+    }
+}
+
 #[fixture]
 pub(crate) fn web() -> Web {
     Web::default()

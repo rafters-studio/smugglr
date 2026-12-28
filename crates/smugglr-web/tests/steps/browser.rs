@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 
+use crate::standin::{Happened, millis};
+
 /// The most browsers the scenarios run at once.
 const AT_ONCE: usize = 3;
 
@@ -61,6 +63,7 @@ pub(crate) struct Browser {
     stdin: Mutex<ChildStdin>,
     answers: Answers,
     next: AtomicU64,
+    happened: Arc<Mutex<Happened>>,
 }
 
 impl Browser {
@@ -97,12 +100,24 @@ impl Browser {
         };
         let answers: Answers = Arc::default();
         let heard = Arc::clone(&answers);
+        let happened = Arc::<Mutex<Happened>>::default();
+        let seen = Arc::clone(&happened);
         std::thread::spawn(move || {
+            let note = |at: Option<u64>, what: &str| {
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((at.unwrap_or_else(millis), format!("browser: {what}")));
+            };
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let Ok(answer) = serde_json::from_str::<Json>(&line) else {
+                    note(None, &format!("the driver wrote {line:?}"));
                     continue;
                 };
                 let Some(id) = answer["id"].as_u64() else {
+                    note(
+                        answer["at"].as_u64(),
+                        answer["saw"].as_str().unwrap_or(&line),
+                    );
                     continue;
                 };
                 let (map, arrived) = &*heard;
@@ -111,12 +126,14 @@ impl Browser {
                     .insert(id, answer);
                 arrived.notify_all();
             }
+            note(None, "the driver's output ended");
         });
         Ok(Self {
             child,
             stdin: Mutex::new(stdin),
             answers,
             next: AtomicU64::new(0),
+            happened,
         })
     }
 
@@ -124,6 +141,14 @@ impl Browser {
         let (running, freed) = &RUNNING;
         *running.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
         freed.notify_all();
+    }
+
+    /// What the browser saw go wrong so far.
+    pub(crate) fn happened(&self) -> Happened {
+        self.happened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Sends a command; returns its id.

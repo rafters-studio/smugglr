@@ -4,13 +4,17 @@
 //! also serves the page, @smugglr/web, its store bridges, the engine and
 //! SQLite to the tabs, from one origin, cross-origin isolated as SQLite's
 //! OPFS needs; or, for an app that installed the packed package, that app's
-//! own folder.
+//! own folder. It keeps what happened to every connection, for a scenario
+//! that fails to print.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value as Json, json};
 use smugglr_core::change::{Change, Op};
@@ -24,6 +28,51 @@ pub(crate) struct Logged {
     pub(crate) body: String,
     /// The `x-tab` header the tab's app sent with it.
     pub(crate) tab: String,
+}
+
+/// What happened, each with its time in milliseconds since 1970: the clock
+/// the browser's driver reads too.
+pub(crate) type Happened = Vec<(u64, String)>;
+
+/// Now, in milliseconds since 1970.
+pub(crate) fn millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// The words of a caught panic.
+fn words(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("a panic with no words")
+}
+
+/// One connection's number, and where what happens to it is kept.
+struct Seen<'a> {
+    number: usize,
+    happened: &'a Mutex<Happened>,
+}
+
+impl Seen<'_> {
+    fn note(&self, what: &str) {
+        self.happened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((millis(), format!("stand-in #{}: {what}", self.number)));
+    }
+
+    /// Keeps the error `result` holds, naming what the stand-in was doing.
+    fn tried<T>(&self, doing: &str, result: std::io::Result<T>) -> std::io::Result<T> {
+        if let Err(err) = &result {
+            self.note(&format!("{doing} failed: {err} ({:?})", err.kind()));
+        }
+        result
+    }
 }
 
 #[derive(Debug, Default)]
@@ -42,6 +91,7 @@ pub(crate) struct StandIn {
     /// The SQLite file the endpoint answers from.
     pub(crate) db: PathBuf,
     state: Arc<Mutex<State>>,
+    happened: Arc<Mutex<Happened>>,
 }
 
 impl StandIn {
@@ -54,16 +104,66 @@ impl StandIn {
             listener.local_addr().map_err(|err| err.to_string())?.port()
         );
         let state = Arc::new(Mutex::new(State::default()));
-        let (shared, file) = (Arc::clone(&state), db.clone());
+        let happened = Arc::default();
+        let (shared, seen, file) = (Arc::clone(&state), Arc::clone(&happened), db.clone());
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (state, file, app) = (Arc::clone(&shared), file.clone(), app.clone());
-                std::thread::spawn(move || {
-                    let _ = serve(stream, &state, &file, app.as_deref());
-                });
+            let mut number = 0;
+            let ended = catch_unwind(AssertUnwindSafe(|| {
+                for stream in listener.incoming() {
+                    number += 1;
+                    let connection = Seen {
+                        number,
+                        happened: &seen,
+                    };
+                    let Ok(stream) = connection.tried("accept", stream) else {
+                        continue;
+                    };
+                    connection.note(&match stream.peer_addr() {
+                        Ok(peer) => format!("accepted from {peer}"),
+                        Err(err) => format!("accepted, its peer unknown: {err}"),
+                    });
+                    let (state, seen) = (Arc::clone(&shared), Arc::clone(&seen));
+                    let (file, app) = (file.clone(), app.clone());
+                    std::thread::spawn(move || {
+                        let connection = Seen {
+                            number,
+                            happened: &seen,
+                        };
+                        let served = catch_unwind(AssertUnwindSafe(|| {
+                            serve(stream, &state, &file, app.as_deref(), &connection)
+                        }));
+                        // `serve` owned the stream, so it is closed by now.
+                        connection.note(&match served {
+                            Ok(Ok(())) => "closed".to_owned(),
+                            Ok(Err(err)) => format!("closed on the error {err}"),
+                            Err(panic) => format!("closed on a panic: {}", words(&*panic)),
+                        });
+                    });
+                }
+            }));
+            Seen {
+                number,
+                happened: &seen,
             }
+            .note(&match ended {
+                Ok(()) => "accepting ended".to_owned(),
+                Err(panic) => format!("accepting ended on a panic: {}", words(&*panic)),
+            });
         });
-        Ok(Self { origin, db, state })
+        Ok(Self {
+            origin,
+            db,
+            state,
+            happened,
+        })
+    }
+
+    /// What happened to every connection so far.
+    pub(crate) fn happened(&self) -> Happened {
+        self.happened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -141,17 +241,27 @@ fn kind(path: &Path) -> &'static str {
     }
 }
 
-fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) -> std::io::Result<()> {
-    write!(
+fn respond(
+    stream: &mut TcpStream,
+    seen: &Seen<'_>,
+    status: &str,
+    kind: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    seen.note(&format!("answering {status}, {} bytes", body.len()));
+    let sent = write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
          Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
         body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()
+    )
+    .and_then(|()| stream.write_all(body))
+    .and_then(|()| stream.flush());
+    seen.tried("answering", sent)?;
+    seen.note("answered");
+    Ok(())
 }
 
 fn serve(
@@ -159,10 +269,11 @@ fn serve(
     state: &Mutex<State>,
     db: &Path,
     app: Option<&Path>,
+    seen: &Seen<'_>,
 ) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(seen.tried("cloning the stream", stream.try_clone())?);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    seen.tried("reading the request line", reader.read_line(&mut line))?;
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     // A query string names no file.
@@ -170,33 +281,50 @@ fn serve(
     let mut headers = BTreeMap::new();
     loop {
         let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
+        let read = seen.tried("reading the headers", reader.read_line(&mut header))?;
+        if read == 0 {
+            seen.note("the request ended before its headers did");
+        }
+        if read == 0 || header.trim().is_empty() {
             break;
         }
         if let Some((name, value)) = header.split_once(':') {
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
         }
     }
+    seen.note(&format!(
+        "asked {:?}, content-length {:?}",
+        line.trim_end(),
+        headers.get("content-length")
+    ));
     let length = headers
         .get("content-length")
         .and_then(|length| length.parse().ok())
         .unwrap_or(0);
     let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
+    seen.tried("reading the body", reader.read_exact(&mut body))?;
     match (method, path) {
         ("GET", "/") if app.is_none() => {
-            respond(&mut stream, "200 OK", "text/html", PAGE.as_bytes())
+            respond(&mut stream, seen, "200 OK", "text/html", PAGE.as_bytes())
         }
         ("GET", _) => {
-            match served(path, app).and_then(|file| Some((std::fs::read(&file).ok()?, file))) {
-                Some((bytes, file)) => respond(&mut stream, "200 OK", kind(&file), &bytes),
-                None => respond(&mut stream, "404 Not Found", "text/plain", b"missing"),
+            let read = served(path, app).and_then(|file| {
+                let doing = format!("reading {}", file.display());
+                Some((seen.tried(&doing, std::fs::read(&file)).ok()?, file))
+            });
+            match read {
+                Some((bytes, file)) => respond(&mut stream, seen, "200 OK", kind(&file), &bytes),
+                None => respond(&mut stream, seen, "404 Not Found", "text/plain", b"missing"),
             }
         }
         ("POST", "/endpoint") => {
             let body = String::from_utf8_lossy(&body).into_owned();
-            let request: Json = serde_json::from_str(&body).unwrap_or(Json::Null);
+            let request: Json = serde_json::from_str(&body).unwrap_or_else(|err| {
+                seen.note(&format!("the body is not JSON: {err}"));
+                Json::Null
+            });
             let op = request["op"].as_str().unwrap_or_default().to_owned();
+            seen.note(&format!("read the body, op {op:?}"));
             let drop = {
                 let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
                 state.log.push(Logged {
@@ -210,19 +338,31 @@ fn serve(
             };
             if drop {
                 // The connection drops with no answer.
-                return stream.shutdown(std::net::Shutdown::Both);
+                seen.note("dropping the connection, as the scenario asked");
+                let shut = stream.shutdown(std::net::Shutdown::Both);
+                return seen.tried("dropping the connection", shut);
             }
             match answer(db, &request) {
                 Ok(json) => respond(
                     &mut stream,
+                    seen,
                     "200 OK",
                     "application/json",
                     json.to_string().as_bytes(),
                 ),
-                Err(err) => respond(&mut stream, "400 Bad Request", "text/plain", err.as_bytes()),
+                Err(err) => {
+                    seen.note(&format!("the endpoint refuses: {err}"));
+                    respond(
+                        &mut stream,
+                        seen,
+                        "400 Bad Request",
+                        "text/plain",
+                        err.as_bytes(),
+                    )
+                }
             }
         }
-        _ => respond(&mut stream, "404 Not Found", "text/plain", b"missing"),
+        _ => respond(&mut stream, seen, "404 Not Found", "text/plain", b"missing"),
     }
 }
 
