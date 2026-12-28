@@ -8,11 +8,13 @@
 //! that fails to print.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,6 +43,58 @@ pub(crate) fn millis() -> u64 {
         .ok()
         .and_then(|since| u64::try_from(since.as_millis()).ok())
         .unwrap_or(0)
+}
+
+/// The connections every scenario's stand-in has accepted in this run.
+static ACCEPTED: AtomicUsize = AtomicUsize::new(0);
+
+/// The connections this run's stand-ins accepted and, on Windows, what may
+/// have run out: the machine's TCP connections by state, the ports they hold,
+/// the range Windows picks a client's port from, and the memory left.
+pub(crate) fn connections() -> String {
+    let mut told = format!(
+        "this run's stand-ins accepted {} connections so far",
+        ACCEPTED.load(Ordering::Relaxed)
+    );
+    if !cfg!(windows) {
+        return told;
+    }
+    let run = |program: &str, args: &[&str]| match Command::new(program).args(args).output() {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+        Err(err) => format!("{program} did not start: {err}"),
+    };
+    let netstat = run("netstat", &["-anoq", "-p", "TCP"]);
+    told.push_str(&by_state(&netstat));
+    let dynamic = ["interface", "ipv4", "show", "dynamicportrange", "tcp"];
+    let excluded = ["interface", "ipv4", "show", "excludedportrange", "tcp"];
+    told.push_str(&run("netsh", &dynamic));
+    told.push_str(&run("netsh", &excluded));
+    let memory = [
+        r"\Memory\Available MBytes",
+        r"\Memory\Pool Nonpaged Bytes",
+        "-sc",
+        "1",
+    ];
+    told.push_str(&run("typeperf", &memory));
+    told
+}
+
+/// Counts the lines of Windows' `netstat -anoq` by state, and the local ports
+/// they hold.
+fn by_state(netstat: &str) -> String {
+    let mut states = BTreeMap::<&str, usize>::new();
+    let mut ports = BTreeSet::new();
+    for line in netstat.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if let ["TCP", local, _, state, ..] = fields[..] {
+            *states.entry(state).or_default() += 1;
+            ports.extend(local.rsplit(':').next());
+        }
+    }
+    format!(
+        "\nTCP connections by state: {states:?}, on {} local ports\n",
+        ports.len()
+    )
 }
 
 /// The words of a caught panic.
@@ -118,6 +172,7 @@ impl StandIn {
                     let Ok(stream) = connection.tried("accept", stream) else {
                         continue;
                     };
+                    ACCEPTED.fetch_add(1, Ordering::Relaxed);
                     connection.note(&match stream.peer_addr() {
                         Ok(peer) => format!("accepted from {peer}"),
                         Err(err) => format!("accepted, its peer unknown: {err}"),

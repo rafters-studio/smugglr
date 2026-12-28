@@ -21,7 +21,15 @@ import { createInterface } from 'node:readline';
 import { chromium } from 'playwright';
 
 const origin = process.argv[2];
-const browser = await chromium.launch();
+// #579's experiment: on Windows, Chromium's connections come from ports that
+// jump about, and one is refused now and then. The last name here is suspected
+// to be the feature that picks them. A second --disable-features may replace
+// Playwright's own, so the names Playwright 1.64.0 passes come first.
+const browser = await chromium.launch({
+  args: [
+    '--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,DialMediaRouteProvider,GlobalMediaControls,HttpsUpgrades,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,BlockOriginHeaderModificationOnRedirect,Translate,AutoDeElevate,OptimizationHints,NetworkTimeServiceQuerying,AimEnabled,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion,EnableTcpPortRandomization',
+  ],
+});
 const context = await browser.newContext();
 const tabs = new Map();
 
