@@ -266,7 +266,9 @@ A table is read whole, every row in both places, when:
 - its steering column is a UUIDv7 in the primary key. That time is when the row was made and does not change when the row is edited, so an edit would never be past `last_sync`. The table keeps none;
 - a row in either place has no value in any steering column, or one that cannot be read. Such a row is never at or past a `last_sync`, so it would be missed. The table keeps no `last_sync` while it holds one, and the record names it.
 
-Rows stamped in a style that does not sort by time, a UUIDv7 among them, are asked for on every run and those before `last_sync` passed over, so a column of them costs more than one of ISO dates.
+One such value is not found this way: text written like a date from 2000 on that cannot be one, such as `2026-02-30`. Added or edited once the table has a `last_sync`, and sorting before the day before it, that row is not returned, like any row stamped behind `last_sync`. It is not carried and the record does not name it until the table is next read whole. Before 2000, as with `0000-00-00`, it is found.
+
+Rows stamped before 2000, or in a style that does not sort by time, a UUIDv7 among them, are asked for on every run and those before `last_sync` passed over, so a column of them costs more than one of ISO dates.
 
 Index the steering column in both places. smugglr never adds an index, or anything else, to a database, so this one is yours to add:
 
@@ -274,7 +276,7 @@ Index the steering column in both places. smugglr never adds an index, or anythi
 CREATE INDEX orders_updated_at ON orders (updated_at);
 ```
 
-With it, a place finds the rows from the day before `last_sync` without reading the rest. It is the day before because a date written in another time zone can carry an earlier day. So a day that holds many rows, as after a bulk import, is read again on each sync until `last_sync` is a day past it. On 3,500,000 rows a sync of 20 changes took 40 ms with the index and 591 ms without. Without one the answer is the same, but every sync reads the whole table to find it, and a service that bills by rows read bills for all of them. When steering names several columns, each needs its own index. An index does nothing for a table that is read whole, or for `b48`, which reads every row.
+With it, a place finds the rows from the day before `last_sync` without reading the rest. It is the day before because a date written in another time zone can carry an earlier day. So a day that holds many rows, as after a bulk import, is read again on each sync until `last_sync` is two dates past it. On 3,500,000 rows a sync of 20 changes took 40 ms with the index and 664 ms without. Without one the answer is the same, but every sync reads the whole table to find it, and a service that bills by rows read bills for all of them. When steering names several columns, each needs its own index. An index does nothing for a table that is read whole, or for `b48`, which reads every row.
 
 2jz-gte carries no deletes. When rows are deleted with `DELETE`, use `b48`. On 2jz-gte a row removed with `DELETE` stays in the other place. Behind `last_sync` it is not read, and the places stay different; at or past it, it is a row one place alone holds, and it is copied back. When a table is read whole, every such row is copied back. Here `n1` and `n3` are deleted on the laptop after the first sync:
 

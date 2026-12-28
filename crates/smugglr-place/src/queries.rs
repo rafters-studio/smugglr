@@ -163,15 +163,16 @@ pub(crate) const INDEXED: &str = "SELECT info.name FROM pragma_index_list(?1) AS
      pragma_index_info(list.name) AS info \
      WHERE list.partial = 0 AND info.seqno = 0 AND info.name IS NOT NULL";
 
-/// The first year each later one is asked about by itself, when an index
-/// answers; dates before it are returned, whatever they look like.
+/// Text before this year is returned whatever it looks like, a date or not
+/// (`0000-00-00`). With an index, each later year is asked about by itself.
 const FIRST_YEAR: i32 = 2000;
 
 /// The condition that finds a value of `column` at or past the moment `from`,
 /// and with them every value whose place among the others does not say when
 /// it is, for the one date reader to decide (RESEARCH
-/// 01a2b8ff-d85b-77a0-9c31-1b4e3a1d4006, #727). Only text before `from` that
-/// is a year of four digits and a hyphen is left out. When an index on the
+/// 01a2b8ff-d85b-77a0-9c31-1b4e3a1d4006, #727). Only text from
+/// [`FIRST_YEAR`] on and before `from` that begins with four digits and a
+/// hyphen is left out, and the two ways of asking find the same rows. When an index on the
 /// column answers (`indexed`), it is asked as ranges of values; those cost
 /// many times more than the plain question when every row is read for them,
 /// so without one the text's own shape is asked for.
@@ -182,19 +183,24 @@ fn at_or_past(column: &str, declared: &str, from: Moment, indexed: bool) -> Stri
     // later moment.
     let mut ranges = vec![format!("{c} >= '{day}'")];
     if indexed {
-        // Between two years' dates: past `2025-` and anything after it, and
-        // before `2026-`. Never a bare year, which SQLite compares with a
-        // column of numbers as the number.
+        // Between two years' dates: past `2025-` and anything after it, up to
+        // the last character there is, and before `2026-`. Never a bare year,
+        // which SQLite compares with a column of numbers as the number.
         let year = day
             .split_at_checked(4)
             .and_then(|(year, _)| year.parse().ok());
         ranges.push(format!("{c} >= '' AND {c} < '{FIRST_YEAR}-'"));
         for year in FIRST_YEAR + 1..=year.unwrap_or(FIRST_YEAR) {
-            ranges.push(format!("{c} > '{}-~' AND {c} < '{year}-'", year - 1));
+            ranges.push(format!(
+                "{c} > '{}-{}' AND {c} < '{year}-'",
+                year - 1,
+                char::MAX
+            ));
         }
     } else {
         ranges.push(format!(
-            "{c} >= '' AND {c} NOT GLOB '[0-9][0-9][0-9][0-9]-*'"
+            "{c} >= '' AND ({c} < '{FIRST_YEAR}-' \
+             OR {c} NOT GLOB '[0-9][0-9][0-9][0-9]-*')"
         ));
     }
     // Numbers: seconds, then milliseconds. A TEXT column holds none, and
@@ -712,8 +718,8 @@ mod tests {
     }
 
     /// No text is left out for what it begins with, as `19122026` was, taken
-    /// for a date of 1912 (#727): only a year of four digits and a hyphen is,
-    /// before the cursor. A column of numbers keeps digits as the number they
+    /// for a date of 1912 (#727): only four digits and a hyphen are, from 2000
+    /// to the cursor. Both ways of asking find the same rows. A column of numbers keeps digits as the number they
     /// are, which is not text.
     #[cfg(feature = "native")]
     #[test]
@@ -733,10 +739,28 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         texts.extend(odd_text(4_000));
+        // Written like a date, whether it is one or not: found before 2000
+        // and from the day before the cursor on.
+        let dated: Vec<String> = ["0000-00-00 00:00:00", "1999-13-45", "2000-00-00", "2025-~"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain(["2025-\u{e9}t\u{e9}", "2026-", "2026-02-30", "2026-12-17"].map(str::to_owned))
+            .chain((0..4_000).map(|i| {
+                let n = i * 7_919;
+                let year = [n % 10_000, 1990 + n % 45][i % 2];
+                format!("{year:04}-{:02}-{:02}", n / 7 % 20, n / 11 % 40)
+            }))
+            .collect();
         let mut rows: Vec<String> = texts
             .iter()
             .enumerate()
             .map(|(i, text)| format!("('t{i}', '{text}')"))
+            .chain(
+                dated
+                    .iter()
+                    .enumerate()
+                    .map(|(i, text)| format!("('d{i}', '{text}')")),
+            )
             .collect();
         for year in 2000..2027 {
             rows.push(format!("('old {year}', '{year}-12-16T08:00:00.000Z')"));
@@ -752,6 +776,7 @@ mod tests {
                 .query_map([], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             assert!(text.len() > 2_500, "{declared:?}: {}", text.len());
+            let mut each_way = Vec::new();
             for indexed in [true, false] {
                 let (keys, plan) = found(
                     &[("at", declared)],
@@ -766,7 +791,17 @@ mod tests {
                     "{declared:?}"
                 );
                 assert_eq!(searches(&plan), indexed, "{declared:?}: {plan:#?}");
+                let want: std::collections::BTreeSet<String> = dated
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, text)| text.as_str() < "2000-" || text.as_str() >= "2026-12-17")
+                    .map(|(i, _)| format!("'d{i}'"))
+                    .collect();
+                let got = keys.iter().filter(|key| key.starts_with("'d")).cloned();
+                assert_eq!(got.collect::<std::collections::BTreeSet<_>>(), want);
+                each_way.push(keys);
             }
+            assert_eq!(each_way[0], each_way[1], "{declared:?}");
         }
         Ok(())
     }

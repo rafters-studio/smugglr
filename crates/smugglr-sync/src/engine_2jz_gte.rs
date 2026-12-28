@@ -911,6 +911,52 @@ mod tests {
         Ok(())
     }
 
+    /// Text written like a date before 2000 that is none is never passed over,
+    /// added or edited in both places, with an index and without (#727).
+    #[test]
+    fn a_date_that_cannot_be_is_never_passed_over() -> Result<(), Box<dyn std::error::Error>> {
+        let rows = "('n1', 'one', '2026-12-25 08:00:00'), ('n2', 'two', '2026-12-26T08:00:00Z')";
+        for (i, at) in ["0000-00-00 00:00:00", "1999-13-45"].iter().enumerate() {
+            for indexed in [true, false] {
+                let mut pair = Pair::new(&format!("zero-{i}-{indexed}"), "TEXT", rows)?;
+                if indexed {
+                    for file in ["source.db", "target.db"] {
+                        pair.sql(file, "CREATE INDEX by_at ON notes (at)")?;
+                    }
+                }
+                pair.run(false)?;
+                assert_ne!(pair.kept(), "");
+                let add = format!("INSERT INTO notes VALUES ('n3', 'three', '{at}')");
+                pair.sql("source.db", &add)?;
+                let record = pair.run(false)?;
+                assert_eq!(pair.source.asked[0].contains("GLOB"), !indexed);
+                assert!(pair.alike()?, "{at}, {indexed}: {record:?}");
+                assert!(record.read_whole["notes"].contains("a value in at is not a date"));
+                assert_eq!(pair.kept(), "");
+
+                // With a last_sync held again, edited in both places.
+                for file in ["source.db", "target.db"] {
+                    pair.sql(file, "DELETE FROM notes WHERE id = 'n3'")?;
+                }
+                pair.run(false)?;
+                assert_ne!(pair.kept(), "");
+                for (file, body) in [("source.db", "here"), ("target.db", "there")] {
+                    let edit = format!("UPDATE notes SET body = '{body}', at = '{at}'");
+                    pair.sql(file, &format!("{edit} WHERE id = 'n1'"))?;
+                }
+                let record = pair.run(false)?;
+                assert_eq!(pair.source.asked[0].contains("GLOB"), !indexed);
+                let Entry::Stopped { rows, .. } = &record.tables["notes"] else {
+                    return Err(format!("{at}, {indexed}: {record:?}").into());
+                };
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                assert_eq!(rows[0].0, ["'n1'"]);
+                assert!(record.read_whole["notes"].contains("a value in at is not a date"));
+            }
+        }
+        Ok(())
+    }
+
     /// A place that refuses to say what its indexes are is asked as one with
     /// none, and syncs: a later row is carried, and the cursor kept.
     #[test]
