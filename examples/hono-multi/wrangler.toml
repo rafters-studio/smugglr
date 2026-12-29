@@ -6,3 +6,7 @@ compatibility_date = "2026-10-01"
 [[r2_buckets]]
 binding = "BUCKET"
 bucket_name = "hono-multi"
+
+# TOKEN, the token the person's devices send, is a Worker secret and is never
+# written here. Set it with `wrangler secret put TOKEN`; without it the Worker
+# refuses every request.

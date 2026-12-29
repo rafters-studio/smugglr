@@ -1,8 +1,9 @@
 // Runs the README's `console` blocks, in order: each command in the folder its
 // prompt names, against `wrangler dev` with a local R2 bucket and the smugglr
 // binary built from this repository. What a command prints must be what the
-// README shows for it. Then checks the rows each device holds and that the
-// bucket kept no blob. Any failure exits 1.
+// README shows for it. Then checks the rows each device holds, that the bucket
+// kept no blob, and that a Worker with no TOKEN lets nobody in. Any failure
+// exits 1.
 //
 // SMUGGLR_DEBUG=1 prints each command's stderr and wrangler's log.
 
@@ -81,18 +82,19 @@ const env = {
 // Each device has its own smugglr config directory, as on its own machine.
 const inFolder = (folder) => ({ ...env, XDG_CONFIG_HOME: path.join(work, folder, 'config') });
 
-let dev;
-let ended;
+// Every `wrangler dev` started, each with a promise of its end.
+const started = [];
 
-// Starts the README's `wrangler dev` on a free port, with its bucket in the
-// work folder, and gives the address it says it is ready on.
+// Starts a `wrangler dev` command on a free port, with its bucket in a folder
+// of its own, and gives the address it says it is ready on.
 function start(command) {
-  dev = spawn('bash', ['-c', `exec ${command} --port 0 --persist-to "$STATE" --show-interactive-dev-session=false`], {
+  const dev = spawn('bash', ['-c', `exec ${command} --port 0 --persist-to "$STATE" --show-interactive-dev-session=false`], {
     cwd: example,
-    env: { ...inFolder('.'), STATE: path.join(work, 'state') },
+    env: { ...inFolder('.'), STATE: path.join(work, `state-${started.length}`) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  ended = new Promise((resolve) => dev.once('close', resolve));
+  const ended = new Promise((resolve) => dev.once('close', resolve));
+  started.push({ dev, ended });
   let log = '';
   return new Promise((resolve, reject) => {
     const fail = (why) => reject(new Error(`wrangler dev ${why}\n${log}`));
@@ -170,11 +172,19 @@ try {
     assert.deepEqual(await (await fetch(`${env.APP}/blobs/for/${device}`, { headers })).json(), [], device);
   }
   console.log(`ok   ${step}`);
+
+  step = 'a Worker with no TOKEN refuses every request';
+  const closed = await start('pnpm exec wrangler dev');
+  for (const authorization of ['Bearer undefined', 'Bearer ', undefined]) {
+    const response = await fetch(`${closed}/devices`, { headers: authorization === undefined ? {} : { authorization } });
+    assert.equal(response.status, 401, `authorization: ${authorization ?? '(no header)'}`);
+  }
+  console.log(`ok   ${step}`);
 } catch (err) {
   process.exitCode = 1;
   console.log(`FAIL ${step}\n     ${String(err?.message ?? err).split('\n').join('\n     ')}`);
 } finally {
-  if (dev) {
+  for (const { dev, ended } of started) {
     dev.kill();
     await ended;
   }

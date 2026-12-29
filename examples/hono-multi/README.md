@@ -48,6 +48,13 @@ laptop$ sqlite3 ./notes.db "INSERT INTO notes VALUES ('n1', 'milk'), ('n2', 'bre
 phone$ sqlite3 ./notes.db "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT)"
 ```
 
+On Cloudflare, `TOKEN` is a Worker secret. Without it the Worker refuses every
+request with 401. Set it with:
+
+```sh
+pnpm exec wrangler secret put TOKEN
+```
+
 ## The device list
 
 ```console
