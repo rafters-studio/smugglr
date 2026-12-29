@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `smugglr` on npm is the browser package from this release on: `pnpm add
+  smugglr`, then `import { open } from 'smugglr'` and `smugglr/engine` (#747).
+  Until now npm's `smugglr` was 0.5.0, the old tool with another API, so an app
+  on it must be changed to move to this one.
+- 0.6.6 put nothing on npm, whatever its entry below says. npm refused the name
+  its browser package had, and the release stopped before the two store
+  packages. This release publishes all three.
+
+### Fixed
+
+- When one package fails to publish to npm, a release still tries the others,
+  and fails at the end (#747).
+
 ## [0.6.6] - 2026-12-29
 
 The browser packages are on npm, and a tab whose database is gone says so.

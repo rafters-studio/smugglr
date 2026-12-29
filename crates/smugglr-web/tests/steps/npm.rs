@@ -1,4 +1,4 @@
-//! The npm packages a release publishes (#738): @smugglr/web,
+//! The npm packages a release publishes (#738, #747): smugglr,
 //! @smugglr/zustand and @smugglr/nanostores, as an app that installs their
 //! packed tarballs gets them.
 
@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde_json::{Value as Json, json};
 
-use crate::tab::{Web, packed, pnpm};
+use crate::tab::{Web, package, packed, pnpm};
 
 const NAMES: [&str; 3] = ["web", "zustand", "nanostores"];
 
@@ -22,7 +22,7 @@ const PAGE: &str = r#"<!doctype html>
 <script>globalThis.process = { env: { NODE_ENV: 'development' } };</script>
 <script type="importmap">
 { "imports": {
-  "@smugglr/web": "./node_modules/@smugglr/web/src/index.js",
+  "smugglr": "./node_modules/smugglr/src/index.js",
   "@smugglr/zustand": "./node_modules/@smugglr/zustand/src/index.js",
   "@smugglr/nanostores": "./node_modules/@smugglr/nanostores/src/index.js",
   "zustand/vanilla": "./node_modules/zustand/esm/vanilla.mjs",
@@ -48,7 +48,8 @@ fn npm_packages_have_the_workspace_version() -> Result<(), String> {
         let version = &manifest(name)?["version"];
         if version != &json!(env!("CARGO_PKG_VERSION")) {
             return Err(format!(
-                "@smugglr/{name} is {version}, the workspace {}",
+                "{} is {version}, the workspace {}",
+                package(name),
                 env!("CARGO_PKG_VERSION")
             ));
         }
@@ -60,12 +61,13 @@ fn npm_packages_have_the_workspace_version() -> Result<(), String> {
 fn npm_packages_can_be_published() -> Result<(), String> {
     for name in NAMES {
         let manifest = manifest(name)?;
-        if manifest.get("private").is_some()
+        if manifest["name"] != json!(package(name))
+            || manifest.get("private").is_some()
             || manifest["publishConfig"]["access"] != json!("public")
             || manifest["repository"]["url"]
                 != json!(concat!("git+", env!("CARGO_PKG_REPOSITORY"), ".git"))
         {
-            return Err(format!("@smugglr/{name}: {manifest}"));
+            return Err(format!("{}: {manifest}", package(name)));
         }
     }
     Ok(())
@@ -146,9 +148,9 @@ fn packed_packages_hold_their_files_and_import() -> Result<(), String> {
         ("nanostores", &bridge),
     ] {
         let mut held = Vec::new();
-        files(&app.join("node_modules/@smugglr").join(name), "", &mut held)?;
+        files(&app.join("node_modules").join(package(name)), "", &mut held)?;
         if held != want {
-            return Err(format!("@smugglr/{name} holds {held:?}"));
+            return Err(format!("{} holds {held:?}", package(name)));
         }
     }
     let output = Command::new("node")
@@ -156,15 +158,16 @@ fn packed_packages_hold_their_files_and_import() -> Result<(), String> {
         .args([
             "--input-type=module",
             "-e",
-            "import { open } from '@smugglr/web';
+            "import { open } from 'smugglr';
+             import { rowHash } from 'smugglr/engine';
              import { smugglr } from '@smugglr/zustand';
              import { bind } from '@smugglr/nanostores';
-             console.log(typeof open, typeof smugglr, typeof bind);",
+             console.log(typeof open, typeof rowHash, typeof smugglr, typeof bind);",
         ])
         .output()
         .map_err(|err| format!("failed to start node: {err}"))?;
     let said = String::from_utf8_lossy(&output.stdout);
-    if said.trim() == "function function function" {
+    if said.trim() == "function function function function" {
         Ok(())
     } else {
         Err(format!("{said}{}", String::from_utf8_lossy(&output.stderr)))
@@ -179,7 +182,7 @@ fn packed_packages_hold_their_files_and_import() -> Result<(), String> {
 fn example(name: &str, check: &str, want: &Json) -> Result<(), String> {
     let web = Web::default();
     let app = app(&web)?;
-    let readme = app.join(format!("node_modules/@smugglr/{name}/README.md"));
+    let readme = app.join(format!("node_modules/{}/README.md", package(name)));
     let readme = std::fs::read_to_string(readme)
         .map_err(|err| err.to_string())?
         .replace("\r\n", "\n");

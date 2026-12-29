@@ -1,7 +1,7 @@
 //! The stand-in endpoint: a local HTTP server that answers the place
 //! operations from rows the test sets in a SQLite file, records every
 //! request it receives, and can drop the connection. It
-//! also serves the page, @smugglr/web, its store bridges, the engine and
+//! also serves the page, the smugglr package, its store bridges, the engine and
 //! SQLite to the tabs, from one origin, cross-origin isolated as SQLite's
 //! OPFS needs; or, for an app that installed the packed package, that app's
 //! own folder. It keeps what happened to every connection, for a scenario

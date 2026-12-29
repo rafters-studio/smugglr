@@ -1,4 +1,4 @@
-// Gets hono-tab ready to run, @smugglr/web packed with it, and packs
+// Gets hono-tab ready to run, the smugglr package packed with it, and packs
 // @smugglr/zustand and @smugglr/nanostores from this repository into vendor/,
 // where the example installs them from.
 

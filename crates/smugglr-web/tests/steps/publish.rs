@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::tab::package;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A copy of the script and the three `package.json` files, and what is on
@@ -31,7 +33,7 @@ impl Release {
         }
         let on_npm: Vec<String> = on_npm
             .iter()
-            .map(|name| format!("@smugglr/{name}@{VERSION}\n"))
+            .map(|name| format!("{}@{VERSION}\n", package(name)))
             .collect();
         std::fs::write(folder.join("npm"), on_npm.concat()).map_err(|err| err.to_string())?;
         Ok(Self { folder })
@@ -74,7 +76,7 @@ impl Release {
             .collect();
         let want_npm: Vec<String> = on_npm
             .iter()
-            .map(|name| format!("@smugglr/{name}@{VERSION}"))
+            .map(|name| format!("{}@{VERSION}", package(name)))
             .collect();
         let npm = read(&npm)?;
         if output.status.success() == succeeds
@@ -107,10 +109,23 @@ fn publish_npm_publishes_each_version_once_and_only_for_its_tag() -> Result<(), 
     std::fs::write(&manifest, text.replace(VERSION, "0.0.1")).map_err(|err| err.to_string())?;
     other.run(&tag, &[], false, &[], &[])?;
 
+    // One that fails does not stop the others, whichever it is.
+    let smugglr = format!("smugglr@{VERSION}");
+    let first = Release::new("first-fails", &[])?;
+    let refused = [("REFUSED", smugglr.as_str())];
+    first.run(&tag, &refused, false, &all, &["zustand", "nanostores"])?;
+    first.run(&tag, &[], true, &["web"], &["zustand", "nanostores", "web"])?;
+
     let partial = Release::new("partial", &[])?;
     let refused = [("REFUSED", zustand.as_str())];
-    partial.run(&tag, &refused, false, &["web", "zustand"], &["web"])?;
-    partial.run(&tag, &[], true, &["zustand", "nanostores"], &all)?;
+    partial.run(&tag, &refused, false, &all, &["web", "nanostores"])?;
+    partial.run(
+        &tag,
+        &[],
+        true,
+        &["zustand"],
+        &["web", "nanostores", "zustand"],
+    )?;
 
     Release::new("all-there", &all)?.run(&tag, &[], true, &[], &all)?;
 

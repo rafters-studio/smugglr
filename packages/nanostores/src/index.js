@@ -18,7 +18,7 @@ const raise = (err) => {
 
 /**
  * Binds `store`, a map store, to table `name` of `tab`. `tab` is a Tab
- * from @smugglr/web's open(), or a promise of one; `onError` hears each
+ * from smugglr's open(), or a promise of one; `onError` hears each
  * write or remove the tab refused. Rendered on a server, it does nothing and
  * the store keeps its initial state.
  */

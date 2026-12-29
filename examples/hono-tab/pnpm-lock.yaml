@@ -8,12 +8,12 @@ importers:
 
   .:
     dependencies:
-      '@smugglr/web':
-        specifier: link:./vendor/smugglr-web
-        version: link:vendor/smugglr-web
       hono:
         specifier: 5.0.6
         version: 5.0.6
+      smugglr:
+        specifier: link:./vendor/smugglr-web
+        version: link:vendor/smugglr-web
     devDependencies:
       '@cloudflare/workers-types':
         specifier: 5.20261217.1

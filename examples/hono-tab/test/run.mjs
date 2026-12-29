@@ -1,4 +1,4 @@
-// Keeps tabs built by @smugglr/web, packed from this repository, in step with
+// Keeps tabs built by the smugglr package, packed from this repository, in step with
 // the example Worker, run locally, in headless Chromium. Each check prints
 // one line; any failure exits 1. ./worker.mjs says what it needs.
 

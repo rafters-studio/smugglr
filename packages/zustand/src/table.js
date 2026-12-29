@@ -8,7 +8,7 @@ const ident = (name) => `"${name.replaceAll('"', '""')}"`;
 // keys it.
 const unquote = (text) => (text.startsWith("'") ? text.slice(1, -1).replaceAll("''", "'") : text);
 
-/** Binds table `name` of `tab`, a Tab from @smugglr/web's open(). */
+/** Binds table `name` of `tab`, a Tab from smugglr's open(). */
 export async function table(tab, name) {
   const info = await tab.query('SELECT name, pk FROM pragma_table_info(?) ORDER BY cid', [name]);
   const keyed = info.filter(([, pk]) => pk > 0);

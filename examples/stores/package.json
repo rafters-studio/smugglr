@@ -11,9 +11,9 @@
   },
   "dependencies": {
     "@smugglr/nanostores": "link:./vendor/smugglr-nanostores",
-    "@smugglr/web": "link:../hono-tab/vendor/smugglr-web",
     "@smugglr/zustand": "link:./vendor/smugglr-zustand",
     "nanostores": "1.5.5",
+    "smugglr": "link:../hono-tab/vendor/smugglr-web",
     "zustand": "5.1.1"
   }
 }

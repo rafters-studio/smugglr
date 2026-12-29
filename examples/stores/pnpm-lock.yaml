@@ -11,15 +11,15 @@ importers:
       '@smugglr/nanostores':
         specifier: link:./vendor/smugglr-nanostores
         version: link:vendor/smugglr-nanostores
-      '@smugglr/web':
-        specifier: link:../hono-tab/vendor/smugglr-web
-        version: link:../hono-tab/vendor/smugglr-web
       '@smugglr/zustand':
         specifier: link:./vendor/smugglr-zustand
         version: link:vendor/smugglr-zustand
       nanostores:
         specifier: 1.5.5
         version: 1.5.5
+      smugglr:
+        specifier: link:../hono-tab/vendor/smugglr-web
+        version: link:../hono-tab/vendor/smugglr-web
       zustand:
         specifier: 5.1.1
         version: 5.1.1

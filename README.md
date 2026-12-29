@@ -322,7 +322,7 @@ The exit code of that run, taken from the binary and not the pipe, was 2.
 
 ## In a web app
 
-A web app can use smugglr through [`@smugglr/web`](packages/web/README.md): a browser tab gets a SQLite database of its own, and syncs it with an endpoint the app names. [`@smugglr/zustand`](packages/zustand/README.md) and [`@smugglr/nanostores`](packages/nanostores/README.md) make a store a view on a table of the tab's database.
+A web app can use smugglr through the npm package [`smugglr`](packages/web/README.md): a browser tab gets a SQLite database of its own, and syncs it with an endpoint the app names. [`@smugglr/zustand`](packages/zustand/README.md) and [`@smugglr/nanostores`](packages/nanostores/README.md) make a store a view on a table of the tab's database.
 
 ## A large first sync
 
