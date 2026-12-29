@@ -18,8 +18,8 @@ run said "done" and exited 0.
 - A row refused for its value is no longer taken by a cascade (#755). In the
   place that has the row, the deletes of the tables it references, directly or
   through others, are held and named, and the run is not done, as when a table
-  is left out of a run. Raise `max_value`, or move or delete the row, and the
-  next run makes them.
+  is left out of a run. Delete the row, or raise `max_value` and point the row
+  at a parent both places hold, and the next run makes them.
 
 ### Added
 

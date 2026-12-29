@@ -2553,9 +2553,9 @@ mod tests {
     /// A row refused for its value holds the deletes of the rows above it in
     /// the place that has it, where their cascade would take the only copy:
     /// whichever place that is, through a chain of foreign keys, in a table
-    /// that references itself, in every mode and in a dry run (#755). A
-    /// delete going the other way is made, and with a larger `max_value` the
-    /// next run is done.
+    /// that references itself, in every mode and in a dry run (#755). Once the
+    /// row references one both places hold, and `max_value` lets it through,
+    /// the next run is done.
     #[test]
     #[allow(clippy::too_many_lines)] // One rule, every way round.
     fn a_refused_row_is_not_taken_by_a_cascade() -> Result<(), Box<dyn std::error::Error>> {
