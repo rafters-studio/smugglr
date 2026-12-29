@@ -173,9 +173,12 @@ fn packed_packages_hold_their_files_and_import() -> Result<(), String> {
 
 /// Runs the example in the README of the installed `name`, as it is written,
 /// in a tab of an app, and then `check`, which reads the example's names and
-/// ends in what it found.
-fn example(web: &Web, name: &str, check: &str) -> Result<Json, String> {
-    let app = app(web)?;
+/// ends in what it found: `want`. It runs on a first page load, on a second
+/// with the same storage, and in an empty storage, as a second browser has.
+/// `check` syncs, so each finds the endpoint as the one before left it.
+fn example(name: &str, check: &str, want: &Json) -> Result<(), String> {
+    let web = Web::default();
+    let app = app(&web)?;
     let readme = app.join(format!("node_modules/@smugglr/{name}/README.md"));
     let readme = std::fs::read_to_string(readme)
         .map_err(|err| err.to_string())?
@@ -192,48 +195,75 @@ fn example(web: &Web, name: &str, check: &str) -> Result<Json, String> {
     .map_err(|err| err.to_string())?;
     web.schema.set(TODOS.to_owned());
     web.start("INSERT INTO todos VALUES ('t1', 'milk', 0)")?;
-    web.browser()?
-        .eval(0, "import('/example.js').then(({ found }) => found)")
-}
-
-fn found(got: &Json, want: &Json) -> Result<(), String> {
-    if got == want {
-        Ok(())
-    } else {
-        Err(format!("the example gave {got}, not {want}"))
+    let browser = web.browser()?;
+    for load in ["first load", "second load", "second browser"] {
+        if load == "second browser" {
+            browser.clear()?;
+        }
+        // What a bridge's onError hears goes to console.error.
+        let got = browser
+            .eval(
+                0,
+                "(async () => {
+                   const errors = [];
+                   console.error = (err) => errors.push(String(err));
+                   const { found } = await import('/example.js');
+                   return { found, errors };
+                 })()",
+            )
+            .map_err(|err| format!("{load}: {err}"))?;
+        if got != json!({"found": want, "errors": []}) {
+            return Err(format!("{load}: the example gave {got}, not {want}"));
+        }
+        let there = web.endpoint_rows("todos")?;
+        if there != json!([["'t1'", "'milk'"], ["'t9'", "'tea'"]]) {
+            return Err(format!("{load}: the endpoint holds {there}"));
+        }
+        browser.close(0)?;
     }
+    Ok(())
 }
 
 #[test]
-fn the_web_readme_example_works() -> Result<(), String> {
-    let web = Web::default();
-    let got = example(&web, "web", "async () => [rows, record.status]")?;
-    found(&got, &json!([[["milk"], ["tea"]], "done"]))?;
-    // The example's sync carried its row to the endpoint.
-    let there = web.endpoint_rows("todos")?;
-    found(&there, &json!([["'t1'", "'milk'"], ["'t9'", "'tea'"]]))
+fn the_web_readme_example_works_on_every_load() -> Result<(), String> {
+    example(
+        "web",
+        "async () => [rows, record.status]",
+        &json!([[["milk"], ["tea"]], "done"]),
+    )
 }
 
-/// Waits until the example's row is in the tab's database, then reads what
-/// the database and the store hold.
-const STORED: &str = "async () => {
-    const titles = () => tab.query('SELECT title FROM todos ORDER BY id');
-    for (let i = 0; i < 100 && (await titles()).length < 2; i++) {
-      await new Promise((done) => setTimeout(done, 50));
-    }
-    return [await titles(), Object.values(ITEMS).map((item) => item.title).sort()];
-  }";
-
-#[test]
-fn the_zustand_readme_example_works() -> Result<(), String> {
-    let check = STORED.replace("ITEMS", "store.getState().todos");
-    let got = example(&Web::default(), "zustand", &check)?;
-    found(&got, &json!([[["milk"], ["tea"]], ["milk", "tea"]]))
+/// Waits until the tab's database and the store hold both rows, or 5 seconds,
+/// reads the titles each holds, and syncs.
+fn stored(items: &str) -> String {
+    format!(
+        "async () => {{
+           const held = async () => [
+             (await tab.query('SELECT title FROM todos ORDER BY id')).flat(),
+             Object.values({items}).map((item) => item.title).sort(),
+           ];
+           for (let i = 0; i < 100 && (await held()).some((titles) => titles.length < 2); i++) {{
+             await new Promise((done) => setTimeout(done, 50));
+           }}
+           return [...(await held()), (await tab.sync()).status];
+         }}"
+    )
 }
 
 #[test]
-fn the_nanostores_readme_example_works() -> Result<(), String> {
-    let check = STORED.replace("ITEMS", "store.get()");
-    let got = example(&Web::default(), "nanostores", &check)?;
-    found(&got, &json!([[["milk"], ["tea"]], ["milk", "tea"]]))
+fn the_zustand_readme_example_works_on_every_load() -> Result<(), String> {
+    example(
+        "zustand",
+        &stored("store.getState().todos"),
+        &json!([["milk", "tea"], ["milk", "tea"], "done"]),
+    )
+}
+
+#[test]
+fn the_nanostores_readme_example_works_on_every_load() -> Result<(), String> {
+    example(
+        "nanostores",
+        &stored("store.get()"),
+        &json!([["milk", "tea"], ["milk", "tea"], "done"]),
+    )
 }

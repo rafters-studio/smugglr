@@ -20,10 +20,12 @@ const tab = await open({
   schema: 'CREATE TABLE IF NOT EXISTS todos (id TEXT PRIMARY KEY, title TEXT NOT NULL, done INTEGER)',
 });
 
-await tab.exec('INSERT INTO todos VALUES (?, ?, ?)', ['t9', 'tea', 0]);
+await tab.exec('INSERT OR REPLACE INTO todos VALUES (?, ?, ?)', ['t9', 'tea', 0]);
 const rows = await tab.query('SELECT title FROM todos ORDER BY id');
 const record = await tab.sync();
 ```
+
+The database is still there on the next page load, and `schema` runs on each `open()`, so write it to be run again, with `CREATE TABLE IF NOT EXISTS`.
 
 The first `open()` runs a first sync, which fills the tab with the endpoint's rows. After that nothing syncs until the app calls `sync()`. It returns a record of what moved, and its `status` is `done` when the run finished.
 
