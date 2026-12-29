@@ -1136,3 +1136,263 @@ fn syncs_in_foreign_key_order(web: &Web) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Makes `ended(call)` in a tab: what a call rejected with, or that it did
+/// not end within 10 seconds.
+const ENDED: &str = "window.ended = (call) => Promise.race([
+       call.then(() => 'resolved', (err) => String(err)),
+       new Promise((done) => setTimeout(() => done('still waiting'), 10_000)),
+     ]);";
+
+/// `open()` rejects, saying so, when its worker's script cannot be loaded
+/// (#736).
+#[test]
+fn open_rejects_when_its_worker_cannot_load() -> Result<(), String> {
+    let web = Web::default();
+    rejects_with_no_worker(&web).inspect_err(|_| web.tell())
+}
+
+fn rejects_with_no_worker(web: &Web) -> Result<(), String> {
+    // An app that serves the package's module and not its worker.
+    let app = web.folder()?.join("app");
+    let module = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/web/src/index.js");
+    std::fs::create_dir_all(app.join("web"))
+        .and_then(|()| std::fs::write(app.join("index.html"), "<!doctype html>"))
+        .and_then(|()| std::fs::copy(module, app.join("web/index.js")))
+        .map_err(|err| err.to_string())?;
+    web.app.set(app);
+    web.start("")?;
+    let why = web.browser()?.eval(
+        0,
+        &format!(
+            "(async () => {{
+               {ENDED}
+               const {{ open }} = await import('/web/index.js');
+               return ended(open({{ endpoint: '/endpoint' }}));
+             }})()"
+        ),
+    )?;
+    let want = format!(
+        "Error: the tab's worker could not be loaded: {}/web/worker.js",
+        web.standin()?.origin
+    );
+    if why == json!(want) {
+        Ok(())
+    } else {
+        Err(format!("open(): {why}"))
+    }
+}
+
+/// When the worker dies, every call waiting on it rejects, and every later
+/// one (#736).
+#[test]
+fn calls_reject_when_the_worker_dies() -> Result<(), String> {
+    let web = Web::default();
+    rejects_after_death(
+        &web,
+        |browser| browser.die(0, "out of order"),
+        "out of order",
+    )
+    .inspect_err(|_| web.tell())
+}
+
+/// A message from the worker that cannot be read answers no call, so it ends
+/// the worker as an error does (#736). The browser makes none on demand: the
+/// page fires the event.
+#[test]
+fn calls_reject_when_the_worker_cannot_be_read() -> Result<(), String> {
+    let web = Web::default();
+    let garble = |browser: &Browser| {
+        browser
+            .eval(
+                0,
+                "void worker.dispatchEvent(new MessageEvent('messageerror'))",
+            )
+            .map(drop)
+    };
+    rejects_after_death(&web, garble, "a message from it could not be read")
+        .inspect_err(|_| web.tell())
+}
+
+/// Starts two syncs in tab 0 that wait, as `window.waiting`: the page holds
+/// the lock a sync takes.
+fn two_syncs_wait(browser: &Browser) -> Result<(), String> {
+    browser
+        .eval(
+            0,
+            &format!(
+                "(async () => {{
+                   {ENDED}
+                   await new Promise((held) => {{
+                     navigator.locks.request('smugglr:app.db', () => {{
+                       held();
+                       return new Promise(() => {{}});
+                     }});
+                   }});
+                   window.waiting = [ended(tab.sync()), ended(tab.sync())];
+                 }})()"
+            ),
+        )
+        .map(drop)
+}
+
+fn rejects_after_death(
+    web: &Web,
+    die: impl Fn(&Browser) -> Result<(), String>,
+    why: &str,
+) -> Result<(), String> {
+    web.start(ROWS)?;
+    let browser = web.browser()?;
+    browser.eval(
+        0,
+        "void (window.Worker = class extends Worker {
+           constructor(...args) {
+             super(...args);
+             window.worker = this;
+           }
+         })",
+    )?;
+    web.open(0)?;
+    two_syncs_wait(&browser)?;
+    die(&browser)?;
+    let waiting = browser.eval(0, "Promise.all(waiting)")?;
+    let later = browser.eval(
+        0,
+        "Promise.all([tab.query('SELECT 1'), tab.sync(), tab.close()].map(ended))",
+    )?;
+    for (calls, count) in [(&waiting, 2), (&later, 3)] {
+        let calls = calls.as_array().map(Vec::as_slice).unwrap_or_default();
+        let rejected = |call: &Json| {
+            call.as_str()
+                .is_some_and(|call| call.contains("the tab's worker died") && call.contains(why))
+        };
+        if calls.len() != count || !calls.iter().all(rejected) {
+            return Err(format!("waiting calls: {waiting}; later calls: {later}"));
+        }
+    }
+    let started = Instant::now();
+    while browser.workers(0)? != json!(0) {
+        if started.elapsed() > Duration::from_secs(5) {
+            return Err("the dead tab's worker still runs".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Another tab's sync tells the origin; the page itself hears it.
+    let heard = browser.eval(
+        0,
+        "(async () => {
+           events.length = 0;
+           const [ear, mouth] = [1, 2].map(() => new BroadcastChannel('smugglr:app.db'));
+           const told = new Promise((done) => { ear.onmessage = () => done(); });
+           mouth.postMessage({ type: 'table-changed', table: 'notes', keys: [[\"'n1'\"]] });
+           await told;
+           await new Promise((done) => setTimeout(done, 500));
+           return events;
+         })()",
+    )?;
+    if heard == json!([]) {
+        Ok(())
+    } else {
+        Err(format!("the dead tab fired table-changed: {heard}"))
+    }
+}
+
+/// What every call on a closed tab rejects with.
+const CLOSED: &str = "Error: the tab's database is closed";
+
+/// Once the app calls `close()`, every later call rejects at once (#740).
+#[test]
+fn a_call_after_close_rejects_at_once() -> Result<(), String> {
+    let web = Web::default();
+    rejects_after_close(&web).inspect_err(|_| web.tell())
+}
+
+fn rejects_after_close(web: &Web) -> Result<(), String> {
+    web.start(ROWS)?;
+    web.open(0)?;
+    // `now` gives a call no time for the worker to answer it.
+    let calls = web.browser()?.eval(
+        0,
+        "(async () => {
+           const now = (call) => Promise.race([
+             call.then(() => 'resolved', (err) => String(err)),
+             new Promise((done) => setTimeout(() => done('still waiting'))),
+           ]);
+           const calls = () => [tab.query('SELECT 1'), tab.exec('SELECT 1'), tab.sync(), tab.close()];
+           const closing = tab.close();
+           const early = await Promise.all(calls().map(now));
+           await closing;
+           return [...early, ...(await Promise.all(calls().map(now)))];
+         })()",
+    )?;
+    if calls == json!(vec![CLOSED; 8]) {
+        Ok(())
+    } else {
+        Err(format!("the calls after close(): {calls}"))
+    }
+}
+
+/// A call still waiting when `close()` ends the worker rejects (#740).
+#[test]
+fn a_call_waiting_at_close_rejects() -> Result<(), String> {
+    let web = Web::default();
+    rejects_waiting_at_close(&web).inspect_err(|_| web.tell())
+}
+
+fn rejects_waiting_at_close(web: &Web) -> Result<(), String> {
+    web.start(ROWS)?;
+    web.open(0)?;
+    let browser = web.browser()?;
+    two_syncs_wait(&browser)?;
+    let waiting = browser.eval(0, "tab.close().then(() => Promise.all(waiting))")?;
+    if waiting == json!(vec![CLOSED; 2]) {
+        Ok(())
+    } else {
+        Err(format!("the calls waiting at close(): {waiting}"))
+    }
+}
+
+/// When the worker cannot close the database, `close()` rejects with its
+/// reason, and the calls waiting on the tab and later ones reject too (#740).
+#[test]
+fn a_close_that_fails_leaves_no_call_waiting() -> Result<(), String> {
+    let web = Web::default();
+    rejects_when_close_fails(&web).inspect_err(|_| web.tell())
+}
+
+fn rejects_when_close_fails(web: &Web) -> Result<(), String> {
+    web.start(ROWS)?;
+    let browser = web.browser()?;
+    // The worker is asked, for the close, to run SQL it refuses.
+    browser.eval(
+        0,
+        "void (window.Worker = class extends Worker {
+           postMessage(asked) {
+             super.postMessage(asked.op === 'close' ? { ...asked, op: 'exec', args: ['no close'] } : asked);
+           }
+         })",
+    )?;
+    web.open(0)?;
+    two_syncs_wait(&browser)?;
+    let calls = browser.eval(
+        0,
+        "(async () => {
+           const closed = await ended(tab.close());
+           return [closed, ...(await Promise.all([...waiting, ended(tab.query('SELECT 1'))]))];
+         })()",
+    )?;
+    let calls = calls.as_array().map(Vec::as_slice).unwrap_or_default();
+    match calls {
+        [closed, others @ ..]
+            if closed
+                .as_str()
+                .is_some_and(|why| why.contains("near \"no\""))
+                && others == vec![json!(CLOSED); 3] =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "close(), two waiting calls and a later one: {calls:?}"
+        )),
+    }
+}

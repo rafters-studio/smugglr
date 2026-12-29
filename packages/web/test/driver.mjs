@@ -7,6 +7,10 @@
 //   {"id", "op": "eval", "tab": n, "js": "<expression>"}  evaluates in tab n
 //     (opened at <origin>/ on first use) and answers its value;
 //   {"id", "op": "close", "tab": n}                        closes tab n;
+//   {"id", "op": "die", "tab": n, "words": "<why>"}        throws an error
+//     nothing catches in the worker of tab n's database;
+//   {"id", "op": "workers", "tab": n}                      answers how many
+//     workers hold a database in tab n;
 //   {"id", "op": "clear"}                                  clears the
 //     origin's data: every file in its origin private file system.
 // The browser opens no connection. On Windows one it opens is refused now and
@@ -117,6 +121,8 @@ network.on('Fetch.requestPaused', async ({ requestId, request }) => {
 });
 await network.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
 
+const holding = (page) => page.workers().filter((worker) => worker.url().endsWith('/worker.js'));
+
 const ops = {
   async eval({ tab: n, js }) {
     const page = await tab(n);
@@ -127,6 +133,18 @@ const ops = {
     tabs.delete(n);
     await page.close();
     return null;
+  },
+  async die({ tab: n, words }) {
+    const [worker] = holding(await tab(n));
+    await worker.evaluate((why) => {
+      setTimeout(() => {
+        throw new Error(why);
+      });
+    }, words);
+    return null;
+  },
+  async workers({ tab: n }) {
+    return holding(await tab(n)).length;
   },
   async clear() {
     const page = await context.newPage();
