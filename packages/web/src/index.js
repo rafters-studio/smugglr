@@ -22,6 +22,7 @@ export class Tab extends EventTarget {
   #channel;
   #calls = new Map();
   #next = 0;
+  #dead = null;
 
   /** The record of the first sync open() ran, or null when it ran none. */
   record = null;
@@ -38,6 +39,18 @@ export class Tab extends EventTarget {
         call.reject(new Error(error));
       }
     };
+    // A script that cannot be loaded gives an event with no message; an error
+    // nothing caught in the worker gives one with its words.
+    this.#worker.onerror = ({ message }) =>
+      this.#die(
+        message
+          ? `the tab's worker died: ${message}`
+          : `the tab's worker could not be loaded: ${new URL('./worker.js', import.meta.url)}`,
+      );
+    // Chromium's Worker has no onmessageerror.
+    this.#worker.addEventListener('messageerror', () =>
+      this.#die("the tab's worker died: a message from it could not be read"),
+    );
     this.#channel = new BroadcastChannel(`smugglr:${name}`);
     this.#channel.onmessage = ({ data }) => {
       if (data?.type === 'table-changed') {
@@ -46,8 +59,27 @@ export class Tab extends EventTarget {
     };
   }
 
+  #die(why) {
+    this.#dead = new Error(why);
+    this.#end();
+  }
+
+  // Ends the worker, and with it every call waiting on it and every later one,
+  // and hears no more table-changed.
+  #end() {
+    this.#worker.terminate();
+    this.#channel.close();
+    for (const { reject } of this.#calls.values()) {
+      reject(this.#dead);
+    }
+    this.#calls.clear();
+  }
+
   /** @internal */
   call(op, ...args) {
+    if (this.#dead) {
+      return Promise.reject(this.#dead);
+    }
     const id = this.#next++;
     return new Promise((resolve, reject) => {
       this.#calls.set(id, { resolve, reject });
@@ -88,11 +120,18 @@ export class Tab extends EventTarget {
     return this.call('replay', change, multi);
   }
 
-  /** Closes the tab's database and its worker. */
+  /** Closes the tab's database and its worker; every other call from here on rejects. */
   async close() {
-    await this.call('close');
-    this.#channel.close();
-    this.#worker.terminate();
+    if (this.#dead) {
+      throw this.#dead;
+    }
+    const closing = this.call('close');
+    this.#dead = new Error("the tab's database is closed");
+    try {
+      await closing;
+    } finally {
+      this.#end();
+    }
   }
 }
 

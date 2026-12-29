@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>stores</title>
+<!-- What a bundler does for an app: it finds each package by its name, and
+     says which mode nanostores runs in. -->
+<script>
+  globalThis.process = { env: { NODE_ENV: 'development' } };
+</script>
+<script type="importmap">
+  {
+    "imports": {
+      "@smugglr/web": "./npm/@smugglr/web/src/index.js",
+      "@smugglr/zustand": "./npm/@smugglr/zustand/src/index.js",
+      "@smugglr/nanostores": "./npm/@smugglr/nanostores/src/index.js",
+      "nanostores": "./npm/nanostores/index.js",
+      "zustand/vanilla": "./npm/zustand/esm/vanilla.mjs"
+    }
+  }
+</script>
+<script type="module">
+  import { start } from './src/stores.js';
+
+  window.errors = [];
+  window.app = await start({
+    endpoint: '/place',
+    session: 't-ada',
+    onError: (err) => window.errors.push(String(err)),
+  });
+</script>

@@ -7,6 +7,11 @@
 mod bridges;
 #[path = "steps/browser.rs"]
 mod browser;
+#[path = "steps/npm.rs"]
+mod npm;
+#[cfg(unix)]
+#[path = "steps/publish.rs"]
+mod publish;
 #[path = "steps/standin.rs"]
 mod standin;
 #[path = "steps/tab.rs"]

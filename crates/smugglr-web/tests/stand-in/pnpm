@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Stands in for pnpm when steps/publish.rs runs .github/publish-npm.sh: it
+# reaches no network. $NPM is a file of what is on npm, a release a line, and
+# $NPM.calls keeps each call. The first $LOOKUPS_FAIL lookups of a release
+# fail, and npm refuses to publish $REFUSED.
+echo "$*" >> "$NPM.calls"
+if [ "$1" = view ]; then
+  [ "$(grep -c "^view $2 " "$NPM.calls")" -gt "${LOOKUPS_FAIL:-0}" ] &&
+    grep -qxF "$2" "$NPM" && echo "${2##*@}"
+  exit
+fi
+release="$(jq -r '.name + "@" + .version' "$2/package.json")"
+if [ "$release" = "${REFUSED:-}" ] || grep -qxF "$release" "$NPM"; then
+  exit 1
+fi
+echo "$release" >> "$NPM"
