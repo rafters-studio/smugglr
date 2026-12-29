@@ -151,7 +151,7 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
-      # @smugglr/web's prepack builds its engine, optimized, with wasm-pack.
+      # The smugglr package's prepack builds its engine, optimized, with wasm-pack.
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown

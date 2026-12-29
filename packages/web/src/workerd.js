@@ -1,4 +1,4 @@
-// The engine on Cloudflare Workers, as @smugglr/web/engine resolves there
+// The engine on Cloudflare Workers, as smugglr/engine resolves there
 // (the workerd condition): a Worker cannot fetch the engine's WebAssembly, so
 // it is imported as a module, compiled at deploy, and instantiated here.
 

@@ -1,5 +1,5 @@
 // A Hono Worker a tab keeps in step with (FR-SMUGGLR-062): it answers the
-// place operations @smugglr/web's fetcher asks, over the D1 binding, for the
+// place operations the smugglr package's fetcher asks, over the D1 binding, for the
 // signed-in person's rows only, and makes the stash blob a tab fills itself
 // from with retrieve() (FR-SMUGGLR-077). smugglr ships no server; this is
 // app code, one way to write it.

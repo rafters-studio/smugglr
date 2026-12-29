@@ -1,4 +1,4 @@
-// @smugglr/web: a tab's own SQLite database, kept in step by the engine in
+// The smugglr package: a tab's own SQLite database, kept in step by the engine in
 // the tab with an endpoint the app names (FR-SMUGGLR-062).
 //
 // open() opens the tab's database in the origin private file system and

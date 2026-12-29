@@ -6,19 +6,19 @@ with the Worker in [hono-tab](../hono-tab/README.md), so an item set in a
 store reaches D1, and a row changed there reaches the store.
 
 `src/stores.js` is the whole of it: `start()` opens the tab with
-`@smugglr/web`, makes the two stores with `@smugglr/zustand` and
+`smugglr`, makes the two stores with `@smugglr/zustand` and
 `@smugglr/nanostores`, and returns once each holds its table's rows.
 
 ## Install
 
-An app installs `@smugglr/web` and the package for the store it uses:
+An app installs `smugglr` and the package for the store it uses:
 
 ```console
-$ pnpm add @smugglr/web @smugglr/zustand zustand
+$ pnpm add smugglr @smugglr/zustand zustand
 ```
 
 ```console
-$ pnpm add @smugglr/web @smugglr/nanostores nanostores
+$ pnpm add smugglr @smugglr/nanostores nanostores
 ```
 
 This example itself runs against the packages packed from this repository; see
@@ -62,8 +62,8 @@ $ pnpm install
 $ pnpm test
 ```
 
-`pnpm vendor` gets hono-tab ready and packs `@smugglr/web`, `@smugglr/zustand`
+`pnpm vendor` gets hono-tab ready and packs `smugglr`, `@smugglr/zustand`
 and `@smugglr/nanostores` from this repository, which the example installs.
 `pnpm test` runs hono-tab's Worker in `wrangler dev` with a local D1 and drives
 the page in headless Chromium. It needs Playwright's Chromium, as
-`@smugglr/web`'s own tests do.
+the smugglr package's own tests do.

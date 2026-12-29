@@ -1,4 +1,4 @@
-//! Steps for @smugglr/web (FR-SMUGGLR-062): tabs in headless Chromium kept
+//! Steps for the smugglr package (FR-SMUGGLR-062): tabs in headless Chromium kept
 //! in step with the stand-in endpoint.
 
 use std::path::{Path, PathBuf};
@@ -60,7 +60,7 @@ pub(crate) struct Web {
     /// The folder of an app that installed the packed package, served
     /// instead of the repo's files.
     pub(crate) app: Slot<PathBuf>,
-    /// The module the app imports @smugglr/web as; the repo's files when
+    /// The module the app imports the package as; the repo's files when
     /// none.
     module: Slot<String>,
     /// The app's SQL that makes its tables; SCHEMA when none.
@@ -198,7 +198,7 @@ impl Web {
             .eval(tab, &format!("tab.query({})", json!(rows_sql(table))))
     }
 
-    /// Opens tab `tab` with @smugglr/web, naming the stand-in endpoint, and
+    /// Opens tab `tab` with the package, naming the stand-in endpoint, and
     /// returns the record of the first sync `open()` ran (null when none).
     pub(crate) fn open(&self, tab: usize) -> Result<Json, String> {
         let module = json!(
@@ -326,7 +326,7 @@ fn endpoint_with_rows(web: &Web) -> Result<(), String> {
     web.start(ROWS)
 }
 
-#[when("the app opens a tab with @smugglr/web naming that endpoint")]
+#[when("the app opens a tab with the smugglr package naming that endpoint")]
 fn opens_tab(web: &Web) -> Result<(), String> {
     web.open(0).map(drop)
 }
@@ -470,7 +470,7 @@ fn no_request_since(web: &Web) -> Result<(), String> {
     }
 }
 
-#[given("a tab opened with @smugglr/web naming a stand-in endpoint")]
+#[given("a tab opened with the smugglr package naming a stand-in endpoint")]
 fn tab_naming_endpoint(web: &Web) -> Result<(), String> {
     web.start(ROWS)
 }
@@ -786,7 +786,7 @@ fn replayed(web: &Web) -> Result<(), String> {
     }
 }
 
-#[given("a tab opened with @smugglr/web naming an endpoint that has rows the tab does not")]
+#[given("a tab opened with the smugglr package naming an endpoint that has rows the tab does not")]
 fn endpoint_has_more(web: &Web) -> Result<(), String> {
     in_step(web)?;
     web.at_endpoint("INSERT INTO notes VALUES ('n7', 'only at the endpoint')")
@@ -862,7 +862,7 @@ fn same_record(web: &Web) -> Result<(), String> {
     }
 }
 
-#[given("a tab opened with @smugglr/web that has synced with its endpoint")]
+#[given("a tab opened with the smugglr package that has synced with its endpoint")]
 fn tab_has_synced(web: &Web) -> Result<(), String> {
     in_step(web)
 }
@@ -907,7 +907,7 @@ fn only_app_tables(web: &Web) -> Result<(), String> {
 }
 
 #[given(
-    "a tab opened with @smugglr/web with ignore holding cache_*, naming an endpoint whose cache_pages has rows the tab lacks"
+    "a tab opened with the smugglr package with ignore holding cache_*, naming an endpoint whose cache_pages has rows the tab lacks"
 )]
 fn ignore_cache(web: &Web) -> Result<(), String> {
     web.start(&format!(
@@ -949,6 +949,14 @@ fn cache_unchanged(web: &Web) -> Result<(), String> {
     }
 }
 
+/// The npm name of the package in the folder `name` of packages/.
+pub(crate) fn package(name: &str) -> String {
+    match name {
+        "web" => "smugglr".to_owned(),
+        name => format!("@smugglr/{name}"),
+    }
+}
+
 /// Packs the three npm packages with `pnpm pack`, once; the tarball of
 /// `name`, one of web, zustand and nanostores.
 pub(crate) fn packed(name: &str) -> Result<PathBuf, String> {
@@ -970,7 +978,11 @@ pub(crate) fn packed(name: &str) -> Result<PathBuf, String> {
             Ok(into)
         })
         .clone()?;
-    Ok(into.join(format!("smugglr-{name}-{}.tgz", env!("CARGO_PKG_VERSION"))))
+    Ok(into.join(format!(
+        "{}-{}.tgz",
+        package(name).trim_start_matches('@').replace('/', "-"),
+        env!("CARGO_PKG_VERSION")
+    )))
 }
 
 /// Runs pnpm in `folder` with `args`, building Rust into `target`.
@@ -998,12 +1010,12 @@ pub(crate) fn pnpm(folder: &Path, args: &[&str], target: &Path) -> Result<(), St
 const APP_PAGE: &str = r#"<!doctype html>
 <title>an app</title>
 <script type="importmap">
-{ "imports": { "@smugglr/web": "./node_modules/@smugglr/web/src/index.js" } }
+{ "imports": { "smugglr": "./node_modules/smugglr/src/index.js" } }
 </script>
 "#;
 
 #[given(
-    "an app with @smugglr/web installed from the packed package, and a stand-in endpoint holding rows"
+    "an app with the smugglr package installed from the packed package, and a stand-in endpoint holding rows"
 )]
 fn app_installed(web: &Web) -> Result<(), String> {
     let tarball = packed("web")?;
@@ -1024,9 +1036,9 @@ fn app_installed(web: &Web) -> Result<(), String> {
     web.start(ROWS)
 }
 
-#[when("the app imports @smugglr/web and calls open() naming that endpoint")]
+#[when("the app imports the smugglr package and calls open() naming that endpoint")]
 fn app_imports_and_opens(web: &Web) -> Result<(), String> {
-    web.module.set("@smugglr/web".to_owned());
+    web.module.set("smugglr".to_owned());
     web.open(0).map(drop)
 }
 

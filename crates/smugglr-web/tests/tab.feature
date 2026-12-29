@@ -1,10 +1,10 @@
 # Generated from the legion requirement. Do not hand-edit this file.
-Feature: @smugglr/web is a tab's own database, kept in step by the engine in the tab with an endpoint the app names (FR-SMUGGLR-062)
+Feature: The smugglr package is a tab's own database, kept in step by the engine in the tab with an endpoint the app names (FR-SMUGGLR-062)
 
   @criterion-01a1631e-69ee-71d1-be68-5cf87923e742 @module-front-ends
   Scenario: a first sync fills an empty tab
     Given a stand-in endpoint holding rows in two tables
-    When the app opens a tab with @smugglr/web naming that endpoint
+    When the app opens a tab with the smugglr package naming that endpoint
     Then once open() finishes, the tab's database holds every row the endpoint holds
 
   @criterion-01a1631e-69ee-71d1-be68-5d0baf6528e8 @module-front-ends
@@ -45,7 +45,7 @@ Feature: @smugglr/web is a tab's own database, kept in step by the engine in the
 
   @criterion-01a1631e-69ee-71d1-be68-5d6cead5c5c0 @module-front-ends
   Scenario: no SQL on the wire
-    Given a tab opened with @smugglr/web naming a stand-in endpoint
+    Given a tab opened with the smugglr package naming a stand-in endpoint
     When the tab runs a first sync and the app writes a row and calls sync()
     Then every request the endpoint recorded names one of tables, hashes, rows, weights or write, and none carries SQL
 
@@ -86,19 +86,19 @@ Feature: @smugglr/web is a tab's own database, kept in step by the engine in the
     Then the change was re-sent with a fresh sunset and decided like any change, and the record names it
 
   @criterion-01a14be5-057d-7163-9138-9085df6c897d @module-front-ends
-  Scenario: @smugglr/web gives the CLI's record
-    Given a tab opened with @smugglr/web naming an endpoint that has rows the tab does not
+  Scenario: the smugglr package gives the CLI's record
+    Given a tab opened with the smugglr package naming an endpoint that has rows the tab does not
     When the tab syncs
     Then its run record uses the same field names and status words as the record of smugglr sync --json
 
   @criterion-01a14bed-6a79-7543-91fd-004394124faf @module-front-ends
-  Scenario: @smugglr/web takes an ignore list
-    Given a tab opened with @smugglr/web with ignore holding cache_*, naming an endpoint whose cache_pages has rows the tab lacks
+  Scenario: the smugglr package takes an ignore list
+    Given a tab opened with the smugglr package with ignore holding cache_*, naming an endpoint whose cache_pages has rows the tab lacks
     When the app calls sync()
     Then the tab's cache_pages has not changed
 
   @criterion-01a164ab-3807-74a1-a2bb-fa20725c9077 @module-front-ends
   Scenario: an app installs and imports the package
-    Given an app with @smugglr/web installed from the packed package, and a stand-in endpoint holding rows
-    When the app imports @smugglr/web and calls open() naming that endpoint
+    Given an app with the smugglr package installed from the packed package, and a stand-in endpoint holding rows
+    When the app imports the smugglr package and calls open() naming that endpoint
     Then the tab's database holds every row the endpoint holds

@@ -3,7 +3,7 @@
 // Chromium.
 //
 // Needs vendor/smugglr-web (`pnpm vendor`) and Playwright's Chromium, as
-// @smugglr/web's own tests do (`pnpm exec playwright install
+// the smugglr package's own tests do (`pnpm exec playwright install
 // chromium-headless-shell` in packages/web).
 
 import { execFileSync, spawn } from 'node:child_process';
@@ -18,7 +18,7 @@ const example = fileURLToPath(new URL('..', import.meta.url));
 if (!existsSync(path.join(example, 'vendor/smugglr-web'))) {
   throw new Error('vendor/smugglr-web is missing: run `pnpm vendor` first');
 }
-// @smugglr/web's own Playwright, so the example adds no browser dependency.
+// The smugglr package's own Playwright, so the example adds no browser dependency.
 const { chromium } = createRequire(path.join(example, '../../packages/web/package.json'))('playwright');
 
 /** The key the Worker signs stash blobs with. */

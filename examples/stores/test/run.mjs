@@ -22,7 +22,7 @@ const worker = await start({
       cpSync(path.join(example, file), path.join(assets, file), { recursive: true });
     }
     cpSync(path.join(example, '../hono-tab/test/public/_headers'), path.join(assets, '_headers'));
-    for (const name of ['@smugglr/web', '@smugglr/zustand', '@smugglr/nanostores', 'nanostores', 'zustand']) {
+    for (const name of ['smugglr', '@smugglr/zustand', '@smugglr/nanostores', 'nanostores', 'zustand']) {
       cpSync(path.join(example, 'node_modules', name), path.join(assets, 'npm', name), {
         recursive: true,
         dereference: true,

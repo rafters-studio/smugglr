@@ -1,17 +1,17 @@
 # @smugglr/nanostores
 
-Makes a nanostores map store a view on a table of the tab's database, opened with [@smugglr/web](https://github.com/rafters-studio/smugglr/tree/main/packages/web#readme). The store has one key per row, the row's primary key.
+Makes a nanostores map store a view on a table of the tab's database, opened with [smugglr](https://github.com/rafters-studio/smugglr/tree/main/packages/web#readme). The store has one key per row, the row's primary key.
 
 ## Install
 
 ```
-pnpm add @smugglr/nanostores @smugglr/web nanostores
+pnpm add @smugglr/nanostores smugglr nanostores
 ```
 
 ## Example
 
 ```js
-import { open } from '@smugglr/web';
+import { open } from 'smugglr';
 import { bind } from '@smugglr/nanostores';
 import { map } from 'nanostores';
 

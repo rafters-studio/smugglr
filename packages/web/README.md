@@ -1,11 +1,11 @@
-# @smugglr/web
+# smugglr
 
 The smugglr engine in a browser tab. `open()` gives a tab its own SQLite database, kept in the browser's origin private file system, and syncs it with an endpoint your app names. The app reads and writes the database with SQL.
 
 ## Install
 
 ```
-pnpm add @smugglr/web
+pnpm add smugglr
 ```
 
 The package holds the engine and SQLite, both compiled to WebAssembly.
@@ -13,7 +13,7 @@ The package holds the engine and SQLite, both compiled to WebAssembly.
 ## Example
 
 ```js
-import { open } from '@smugglr/web';
+import { open } from 'smugglr';
 
 const tab = await open({
   endpoint: '/endpoint',

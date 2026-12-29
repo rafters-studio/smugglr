@@ -1,17 +1,17 @@
 # @smugglr/zustand
 
-A zustand middleware that makes one collection of a store's state a view on a table of the tab's database, opened with [@smugglr/web](https://github.com/rafters-studio/smugglr/tree/main/packages/web#readme). The collection is an object with one item per row, keyed by the row's primary key.
+A zustand middleware that makes one collection of a store's state a view on a table of the tab's database, opened with [smugglr](https://github.com/rafters-studio/smugglr/tree/main/packages/web#readme). The collection is an object with one item per row, keyed by the row's primary key.
 
 ## Install
 
 ```
-pnpm add @smugglr/zustand @smugglr/web zustand
+pnpm add @smugglr/zustand smugglr zustand
 ```
 
 ## Example
 
 ```js
-import { open } from '@smugglr/web';
+import { open } from 'smugglr';
 import { smugglr } from '@smugglr/zustand';
 import { createStore } from 'zustand/vanilla';
 

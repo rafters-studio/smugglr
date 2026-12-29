@@ -1,4 +1,4 @@
-// Lays out @smugglr/web before it is packed, so an app that installs it
+// Lays out the smugglr package before it is packed, so an app that installs it
 // imports one module and needs no paths, files or build step of its own:
 // the engine (smugglr-web, built with wasm-pack) goes to src/engine and
 // SQLite's browser build to src/sqlite, beside src/index.js, which loads

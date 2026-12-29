@@ -18,7 +18,7 @@ const raise = (err) => {
 /**
  * The middleware:
  * `createStore(smugglr(config, { tab, table, collection, onError }))`.
- * `tab` is a Tab from @smugglr/web's open(), or a promise of one;
+ * `tab` is a Tab from smugglr's open(), or a promise of one;
  * `collection` names the state's field that holds the table's rows;
  * `onError` hears each write or remove the tab refused. The store offers
  * `store.smugglr.hasHydrated()` and `store.smugglr.onFinishHydration(listener)`,

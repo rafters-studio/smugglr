@@ -2,7 +2,7 @@
 // `notes`, a nanostores map, each a view on the table of its name.
 
 import { bind } from '@smugglr/nanostores';
-import { open } from '@smugglr/web';
+import { open } from 'smugglr';
 import { smugglr } from '@smugglr/zustand';
 import { allTasks, map } from 'nanostores';
 import { createStore } from 'zustand/vanilla';
