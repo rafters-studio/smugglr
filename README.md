@@ -169,6 +169,17 @@ smugglr sync: too much
   Move it with: smugglr stash ./laptop/shop.db <dir> --key-file <path> --node <name> --whole, then smugglr retrieve ./server/shop.db <dir> --key-file <path> --node <name>
 ```
 
+A value over 2 MB is not carried: the record names its row as refused, and every other row moves. `max_value`, written as `max_wire` is, raises that, up to the smaller limit of the two places: 475 MB for a local file, 950 kB for D1, where a value over 950 kB is refused whatever `max_value` says. Here `n2` holds 3 MB, and with `max_value = "4 MB"` the next run carries it:
+
+```
+$ smugglr sync ./laptop/shop.db ./server/shop.db | sed "s#$PWD#.#g"
+smugglr sync: done
+  first sync: a row on one side only is copied as new; deletes are not seen
+  weight: 2 rows, 3.0 MB in 1 table
+  notes: moved, 1 to target, 0 to source, 0 deleted in target, 0 deleted in source, 0 overwritten in target, 0 overwritten in source
+  refused: notes n2: a value of 3000000 bytes in body is over the value limit of 2000000 bytes for ./server/shop.db
+```
+
 ### Dates in the steering column
 
 smugglr reads both copies of a row's steering value as moments in time, so `2026-12-26 15:00:00` is later than `2026-12-26T08:00:00.000Z`. It never changes a date in a database: a row that moves carries the text it had. With nothing set it reads:

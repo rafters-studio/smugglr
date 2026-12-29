@@ -351,6 +351,10 @@ struct Wrote {
     /// The tables not written in full so far: left out, stopped, or holding
     /// a write not made (#711, #717).
     short: BTreeSet<String>,
+    /// The tables holding a new row refused for its value, by the place that
+    /// has it: the target's, then the source's. A cascade there would take
+    /// it (#755).
+    kept: [BTreeSet<String>; 2],
     /// The rows stopped for referencing a row the place they go to does not
     /// hold, by table, each with the table it references (#715).
     orphans: BTreeMap<String, BTreeMap<Vec<String>, String>>,
@@ -381,6 +385,14 @@ const fn index(side: Side) -> usize {
     match side {
         Side::Target => 0,
         Side::Source => 1,
+    }
+}
+
+/// The place a write into `side` is copied from.
+const fn other(side: Side) -> Side {
+    match side {
+        Side::Target => Side::Source,
+        Side::Source => Side::Target,
     }
 }
 
@@ -621,6 +633,37 @@ impl Wrote {
             .collect()
     }
 
+    /// Parts the `deletes` of `table`: those held, those made, and the tables
+    /// the held ones wait for. A delete waits for each table `below` names as
+    /// referencing `table` that is not written in full, or that holds a row
+    /// refused where the delete would be made.
+    fn holds(
+        &self,
+        below: &BTreeMap<String, BTreeSet<String>>,
+        table: &str,
+        deletes: Vec<Write>,
+    ) -> (Vec<Write>, Vec<Write>, Vec<String>) {
+        let waits_for = |side: Side| {
+            let kept = &self.kept[index(side)];
+            below
+                .get(table)
+                .into_iter()
+                .flatten()
+                .filter(|name| self.short.contains(*name) || kept.contains(*name))
+        };
+        let (held, made): (Vec<Write>, Vec<Write>) = deletes
+            .into_iter()
+            .partition(|write| waits_for(write.side).next().is_some());
+        let sides: BTreeSet<usize> = held.iter().map(|write| index(write.side)).collect();
+        let tables: BTreeSet<String> = [Side::Target, Side::Source]
+            .into_iter()
+            .filter(|side| sides.contains(&index(*side)))
+            .flat_map(waits_for)
+            .cloned()
+            .collect();
+        (held, made, tables.into_iter().collect())
+    }
+
     /// Each table begun and not finished, the one being written among them,
     /// with the keys of the writes the places answered as made, leaving none.
     fn unfinished(&mut self) -> BTreeMap<String, Vec<Vec<String>>> {
@@ -785,23 +828,28 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// Makes the table's deletes and records it. Whether any of its rows
-    /// read back different.
+    /// Makes the table's deletes but those `wrote` holds, for the tables of
+    /// `below` it names, and records it. Each row not deleted, or read back
+    /// different, keeps its last hash. Whether any of its rows read back
+    /// different.
+    #[allow(clippy::too_many_arguments)]
     fn delete(
         mut self,
         source: &mut dyn Place,
         target: &mut dyn Place,
         memory: &mut Memory,
+        below: &BTreeMap<String, BTreeSet<String>>,
         wrote: &mut Wrote,
         done: &mut BTreeMap<String, record::Table>,
     ) -> Result<bool, Error> {
         let name = self.table.name.clone();
+        let (held, deletes, waits_for) = wrote.holds(below, &name, self.deletes);
         wrote.writing = Some(name.clone());
         self.mismatched.extend(carry_both(
             &self.table,
             source,
             target,
-            self.deletes,
+            deletes,
             memory,
             &self.last,
             &mut self.next,
@@ -812,9 +860,10 @@ impl Waiting {
         written.extend(wrote.take_written());
         let mismatched = !self.mismatched.is_empty();
         let stops = Stops {
+            held,
+            waits_for,
             orphans: self.orphans,
             mismatched: self.mismatched,
-            ..Stops::default()
         };
         finish(
             &self.table,
@@ -826,35 +875,6 @@ impl Waiting {
             done,
         );
         Ok(mismatched)
-    }
-
-    /// Holds the table's deletes for `tables`, and records it with the rows
-    /// `written`. Each row not deleted, or read back different, keeps its
-    /// last hash. Whether any of its rows read back different.
-    fn hold(
-        self,
-        tables: Vec<String>,
-        written: Vec<Write>,
-        memory: &mut Memory,
-        done: &mut BTreeMap<String, record::Table>,
-    ) -> bool {
-        let mismatched = !self.mismatched.is_empty();
-        let stops = Stops {
-            held: self.deletes,
-            waits_for: tables,
-            orphans: self.orphans,
-            mismatched: self.mismatched,
-        };
-        finish(
-            &self.table,
-            &self.last,
-            self.next,
-            written,
-            &stops,
-            memory,
-            done,
-        );
-        mismatched
     }
 }
 
@@ -876,6 +896,8 @@ impl Waiting {
 /// row refused for its value counts only when the place it goes to holds it
 /// already (#716). Its parent's deletes are held, made in neither place, and
 /// the rows keep their last hash, so the next run decides them again (#711).
+/// A row refused that the place it goes to does not hold is only where it is,
+/// and holds its parent's deletes there (#755).
 #[allow(clippy::too_many_arguments)]
 fn write_all(
     order: Order,
@@ -966,13 +988,7 @@ fn write_all(
     waiting.sort_by_key(|table| std::cmp::Reverse(table.step));
     for table in waiting {
         let name = table.table.name.clone();
-        let tables = waits_for(&below, &name, &wrote.short);
-        let mismatched = if tables.is_empty() {
-            table.delete(&mut *source, &mut *target, memory, wrote, done)?
-        } else {
-            let written = wrote.waiting.remove(&name).unwrap_or_default();
-            table.hold(tables, written, memory, done)
-        };
+        let mismatched = table.delete(&mut *source, &mut *target, memory, &below, wrote, done)?;
         unmatched |= mismatched;
         if mismatched {
             wrote.short.insert(name);
@@ -991,46 +1007,29 @@ fn would_stop(
     done: &mut BTreeMap<String, record::Table>,
 ) {
     for (name, writes, referenced) in would {
-        let tables = if referenced {
-            waits_for(below, &name, &wrote.short)
-        } else {
-            Vec::new()
-        };
         let orphans = wrote.orphans.remove(&name).unwrap_or_default();
-        if tables.is_empty() && orphans.is_empty() {
+        let (held, rest, waits_for) = if referenced {
+            let (deletes, rest) = writes.into_iter().partition(|write| write.op == Op::Down);
+            let (held, made, tables) = wrote.holds(below, &name, deletes);
+            (held, [rest, made].concat(), tables)
+        } else {
+            (Vec::new(), writes, Vec::new())
+        };
+        if held.is_empty() && orphans.is_empty() {
             continue;
         }
-        let (held, rest): (Vec<Write>, Vec<Write>) = writes
-            .into_iter()
-            .partition(|write| write.op == Op::Down && !tables.is_empty());
         let rest = rest
             .into_iter()
             .filter(|write| !orphans.contains_key(&write.key))
             .collect();
         let stops = Stops {
             held,
-            waits_for: tables,
+            waits_for,
             orphans,
             mismatched: Vec::new(),
         };
         done.insert(name, part(rest, &stops, true));
     }
-}
-
-/// The tables `below` names as referencing `table` that are `short`: not
-/// written in full.
-fn waits_for(
-    below: &BTreeMap<String, BTreeSet<String>>,
-    table: &String,
-    short: &BTreeSet<String>,
-) -> Vec<String> {
-    below
-        .get(table)
-        .into_iter()
-        .flatten()
-        .filter(|name| short.contains(*name))
-        .cloned()
-        .collect()
 }
 
 /// What keeps a table from being done.
@@ -1471,7 +1470,8 @@ fn carry(
                 .extend(orphans);
         }
         // A row refused for its value that `to` does not hold leaves nothing
-        // there a cascade could take (#716).
+        // there a cascade could take (#716). It is where it came from, where
+        // one could (#755).
         let new: HashSet<Vec<String>> = refused
             .iter()
             .filter(|row| {
@@ -1481,6 +1481,9 @@ fn carry(
             })
             .map(|row| row.key.0.clone())
             .collect();
+        if !new.is_empty() {
+            wrote.kept[index(other(side))].insert(table.name.clone());
+        }
         wrote.refused.extend(refused);
         let to_change: HashSet<&Vec<String>> = changes.iter().map(|change| &change.key).collect();
         let journaled: Vec<Write> = writes
@@ -1568,13 +1571,17 @@ fn would_side(
     for chunk in side_writes.chunks(CHUNK) {
         let (mut changes, refused) = changes(table, from, chunk, (limit, &place))?;
         let orphans = stop_orphans(table, to, side, &mut changes, &refused, &mut wrote.checks)?;
-        let held_there = refused.iter().any(|row| {
+        let held_there = |row: &&Refused| {
             chunk
                 .iter()
                 .any(|write| write.key == row.key.0 && write.op != Op::Up)
-        });
-        if held_there || !orphans.is_empty() {
+        };
+        let there = refused.iter().filter(held_there).count();
+        if there > 0 || !orphans.is_empty() {
             wrote.short.insert(table.name.clone());
+        }
+        if there < refused.len() {
+            wrote.kept[index(other(side))].insert(table.name.clone());
         }
         wrote.refused.extend(refused);
         if !orphans.is_empty() {
@@ -2539,6 +2546,175 @@ mod tests {
             let [source, target] = pair.held()?;
             assert_eq!(source[0], target[0], "{in_source}: orgs");
             assert_eq!(source[0].len(), 1, "{in_source}: {source:?}");
+        }
+        Ok(())
+    }
+
+    /// A row refused for its value holds the deletes of the rows above it in
+    /// the place that has it, where their cascade would take the only copy:
+    /// whichever place that is, through a chain of foreign keys, in a table
+    /// that references itself, in every mode and in a dry run (#755). Once the
+    /// row references one both places hold, and `max_value` lets it through,
+    /// the next run is done.
+    #[test]
+    #[allow(clippy::too_many_lines)] // One rule, every way round.
+    fn a_refused_row_is_not_taken_by_a_cascade() -> Result<(), Box<dyn std::error::Error>> {
+        // The shape and its tables, the delete, the row beneath it, and each
+        // table held with its rows.
+        type Case<'a> = (
+            &'a str,
+            &'a [&'static str],
+            &'a str,
+            &'a str,
+            &'a [(&'a str, &'a str)],
+        );
+        const LARGE: &str = "zeroblob(64)";
+        let albums = "CREATE TABLE artist (id TEXT PRIMARY KEY, at INTEGER); \
+             CREATE TABLE album (id TEXT PRIMARY KEY, artist TEXT NOT NULL \
+                 REFERENCES artist(id) ON DELETE CASCADE, at INTEGER); \
+             CREATE TABLE track (id TEXT PRIMARY KEY, album TEXT NOT NULL \
+                 REFERENCES album(id) ON DELETE CASCADE, notes BLOB, at INTEGER); \
+             INSERT INTO artist VALUES ('r1', 1), ('r2', 1), ('r3', 1); \
+             INSERT INTO album VALUES ('a1', 'r1', 1), ('a2', 'r2', 1);";
+        let threads = "CREATE TABLE cat (id TEXT PRIMARY KEY, \
+                 parent TEXT REFERENCES cat(id) ON DELETE CASCADE, notes BLOB, at INTEGER); \
+             INSERT INTO cat VALUES ('c1', NULL, NULL, 1), ('c2', NULL, NULL, 1);";
+        let track = format!("INSERT INTO track VALUES ('big', 'a1', {LARGE}, 2)");
+        let cat = format!("INSERT INTO cat VALUES ('big', 'c1', {LARGE}, 2)");
+        let cases: [Case; 3] = [
+            (
+                albums,
+                &["artist", "album", "track"],
+                "DELETE FROM album WHERE id = 'a1'",
+                &track,
+                &[("album", "'a1'")],
+            ),
+            (
+                albums,
+                &["artist", "album", "track"],
+                "DELETE FROM artist WHERE id = 'r1'",
+                &track,
+                &[("artist", "'r1'"), ("album", "'a1'")],
+            ),
+            (
+                threads,
+                &["cat"],
+                "DELETE FROM cat WHERE id = 'c1'",
+                &cat,
+                &[("cat", "'c1'")],
+            ),
+        ];
+        for (shape, tables, delete, row, stopped) in cases {
+            for in_source in [true, false] {
+                for sync_mode in [
+                    SyncMode::Stop,
+                    SyncMode::Source,
+                    SyncMode::Target,
+                    SyncMode::Last,
+                ] {
+                    let case = format!("{delete}, {in_source}, {sync_mode:?}");
+                    let pair = Pair::new("refused-cascade", shape, tables)?;
+                    pair.sql(in_source, delete)?;
+                    pair.sql(!in_source, row)?;
+                    let kept = usize::from(in_source);
+                    let before = pair.held()?[kept].clone();
+                    let small = Options {
+                        max_value: Some(16),
+                        sync_mode,
+                        steering: smugglr_core::steering::Steering {
+                            all: Some("at".to_owned()),
+                            ..Default::default()
+                        },
+                        ..Options::default()
+                    };
+                    let dry = Options {
+                        dryrun: true,
+                        ..small.clone()
+                    };
+                    let preview = pair.sync(&dry)?;
+                    // Run after run, the same.
+                    for record in [preview, pair.sync(&small)?, pair.sync(&small)?] {
+                        assert_ne!(record.status, Status::Done, "{case}: {record}");
+                        assert_eq!(record.refused.len(), 1, "{case}: {record}");
+                        for (table, key) in stopped {
+                            assert_eq!(held_rows(&record, table)?, [[*key]], "{case}");
+                        }
+                    }
+                    assert_eq!(pair.held()?[kept], before, "{case}");
+                    let large = Options {
+                        max_value: None,
+                        ..small
+                    };
+                    // Carried now, the row names the parent that is gone, and
+                    // the person settles it.
+                    let settle = if shape == albums {
+                        "UPDATE track SET album = 'a2' WHERE id = 'big'"
+                    } else {
+                        "UPDATE cat SET parent = 'c2' WHERE id = 'big'"
+                    };
+                    pair.sql(!in_source, settle)?;
+                    let record = pair.sync(&large)?;
+                    assert_eq!(record.status, Status::Done, "{case}: {record}");
+                    let [source, target] = pair.held()?;
+                    assert_eq!(source, target, "{case}");
+                    assert_eq!(
+                        source[tables.len() - 1].len(),
+                        before[tables.len() - 1].len() - usize::from(shape == threads),
+                        "{case}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Of deletes going both ways, only those into the place that has the
+    /// refused row wait (#755).
+    #[test]
+    fn a_refused_row_holds_deletes_only_where_it_is() -> Result<(), Box<dyn std::error::Error>> {
+        let small = Options {
+            max_value: Some(16),
+            ..Options::default()
+        };
+        let dry = Options {
+            dryrun: true,
+            ..small.clone()
+        };
+        let shape = format!(
+            "{BADGES} INSERT INTO org VALUES ('o3'), ('o4'); \
+             INSERT INTO member VALUES ('m3', 'o3', NULL);"
+        );
+        for in_source in [true, false] {
+            let pair = Pair::new("refused-sides", &shape, BADGE_TABLES)?;
+            pair.sql(in_source, "DELETE FROM org WHERE id = 'o3';")?;
+            pair.sql(
+                !in_source,
+                "DELETE FROM org WHERE id = 'o4'; \
+                 INSERT INTO badge VALUES ('b3', 'm3', zeroblob(64));",
+            )?;
+            for options in [&dry, &small] {
+                let record = pair.sync(options)?;
+                assert_eq!(
+                    held_rows(&record, "org")?,
+                    [["'o3'"]],
+                    "{in_source}: {record}"
+                );
+                assert_eq!(held_rows(&record, "member")?, [["'m3'"]], "{in_source}");
+                let TableRecord::Stopped { moved, .. } = &record.tables["org"] else {
+                    return Err("org".into());
+                };
+                let moved = moved.as_ref().ok_or("the other delete is not counted")?;
+                let made = moved.deleted_in_target.len() + moved.deleted_in_source.len();
+                assert_eq!(made, 1, "{in_source}: {record}");
+            }
+            let held = pair.held()?;
+            let (without, with) = (
+                &held[usize::from(!in_source)],
+                &held[usize::from(in_source)],
+            );
+            assert_eq!(without[0].len(), 2, "{in_source}: {without:?}");
+            assert_eq!(with[0].len(), 3, "{in_source}: {with:?}");
+            assert_eq!(with[2].len(), 2, "{in_source}: {with:?}");
         }
         Ok(())
     }

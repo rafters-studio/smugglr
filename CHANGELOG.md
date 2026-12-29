@@ -6,6 +6,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+In 0.6.7 and earlier, a sync could delete a row it had just refused to carry,
+in the only place that had it. It took a new row with a value over `max_value`
+(2 MB when unset) or a place's own limit, which references another row by a
+foreign key with `ON DELETE CASCADE`, and that other row deleted in the other
+place. The run carried the delete, the cascade took the refused row, and the
+run said "done" and exited 0.
+
+### Fixed
+
+- A row refused for its value is no longer taken by a cascade (#755). In the
+  place that has the row, the deletes of the tables it references, directly or
+  through others, are held and named, and the run is not done, as when a table
+  is left out of a run. Delete the row, or raise `max_value` and point the row
+  at a parent both places hold, and the next run makes them.
+
+### Added
+
+- The README says what happens to a value over 2 MB, and what `max_value` does
+  (#755).
+
 ## [0.6.7] - 2026-12-29
 
 The browser package is `smugglr` on npm. Patch release: the command line, the
