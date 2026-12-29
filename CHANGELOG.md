@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-29
+
+The browser package is `smugglr` on npm. Patch release: the command line, the
+Rust crates, the memory format, the stash blob and the mesh wire are
+unchanged since 0.6.6.
+
 ### Changed
 
 - `smugglr` on npm is the browser package from this release on: `pnpm add

@@ -1,6 +1,6 @@
 {
   "name": "@smugglr/nanostores",
-  "version": "0.6.6",
+  "version": "0.6.7",
   "type": "module",
   "description": "A nanostores map store as a view on a table of the tab's database.",
   "license": "MIT",
