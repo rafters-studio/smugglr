@@ -29,11 +29,11 @@ impl Release {
                 .and_then(|()| std::fs::copy(repo.join(file), to))
                 .map_err(|err| format!("{file}: {err}"))?;
         }
-        let on_npm: String = on_npm
+        let on_npm: Vec<String> = on_npm
             .iter()
             .map(|name| format!("@smugglr/{name}@{VERSION}\n"))
             .collect();
-        std::fs::write(folder.join("npm"), on_npm).map_err(|err| err.to_string())?;
+        std::fs::write(folder.join("npm"), on_npm.concat()).map_err(|err| err.to_string())?;
         Ok(Self { folder })
     }
 
