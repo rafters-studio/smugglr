@@ -18,6 +18,15 @@ mesh wire are unchanged.
   `@smugglr/nanostores` to npm at the workspace's version, beside the crates
   (#738). Each has a README with an example. `@smugglr/zustand` and
   `@smugglr/nanostores` on npm were 0.5.0, from before the rewrite.
+- The example `examples/stores`: a zustand store and a nanostores store, each a
+  view on a table of a tab's database that syncs with `examples/hono-tab`
+  (#745).
+
+### Changed
+
+- `pnpm examples` runs every example's test, and CI runs it for each pull
+  request (#745). `examples/hono-multi` can be run now, from its README, and
+  the examples are on hono 5, TypeScript 7 and wrangler 4.177.
 
 ### Fixed
 
@@ -30,6 +39,10 @@ mesh wire are unchanged.
 - A call made after `close()`, or still waiting for its turn when `close()`
   ends the worker, rejects with "the tab's database is closed"; before, it
   waited forever. A sync already running finishes first (#740).
+- `examples/hono-multi` let a request with the header
+  `authorization: Bearer undefined` in when its `TOKEN` secret was not set. It
+  now refuses every request until it is. A Worker copied from the example
+  needs the same change (#745).
 
 ## [0.6.5] - 2026-12-28
 
