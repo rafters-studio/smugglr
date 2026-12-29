@@ -7,8 +7,9 @@ import { Hono } from "hono";
 type Bindings = {
   // The bucket: one object per blob, plus the device list.
   BUCKET: R2Bucket;
-  // The one token the person's devices send.
-  TOKEN: string;
+  // The one token the person's devices send, a Worker secret. Without it the
+  // Worker refuses every request.
+  TOKEN?: string;
 };
 
 const DEVICES = "devices.json";
@@ -16,7 +17,7 @@ const DEVICES = "devices.json";
 const app = new Hono<{ Bindings: Bindings }>();
 
 app.use("*", async (c, next) => {
-  if (c.req.header("authorization") !== `Bearer ${c.env.TOKEN}`) {
+  if (!c.env.TOKEN || c.req.header("authorization") !== `Bearer ${c.env.TOKEN}`) {
     return c.text("unauthorized", 401);
   }
   await next();
