@@ -24,8 +24,8 @@ if (!existsSync(vendor)) {
 const { chromium } = createRequire(path.join(example, '../../packages/web/package.json'))('playwright');
 
 const KEY = 'a1'.repeat(32);
-const SCHEMA = 'CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, body TEXT);' +
-  'CREATE TABLE tags (owner TEXT NOT NULL, name TEXT NOT NULL, n INTEGER, PRIMARY KEY (owner, name));';
+const SCHEMA = 'CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, body TEXT);' +
+  'CREATE TABLE IF NOT EXISTS tags (owner TEXT NOT NULL, name TEXT NOT NULL, n INTEGER, PRIMARY KEY (owner, name));';
 const ROWS = [
   "INSERT INTO sessions VALUES ('t-ada', 'ada'), ('t-grace', 'grace')",
   "INSERT INTO notes VALUES ('n1', 'ada', 'it''s ada''s'), ('n2', 'ada', NULL), ('n3', 'grace', 'grace''s')",
@@ -69,11 +69,17 @@ const dev = spawn(
     '--assets', assets, '--var', `SMUGGLR_KEY:${KEY}`, '--show-interactive-dev-session=false'],
   { cwd: example, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WRANGLER_SEND_METRICS: 'false' } },
 );
+// Settles when wrangler says the Worker is ready, or that it will not be.
+const started = Promise.withResolvers();
+started.promise.catch(() => {}); // heard where it is awaited
 let log = '';
 const logged = (chunk) => {
   log += chunk;
   if (process.env.SMUGGLR_DEBUG) process.stderr.write(chunk);
+  if (log.includes('Ready on ')) started.resolve();
+  if (log.includes('Build failed')) started.reject(new Error(`wrangler dev did not start:\n${log}`));
 };
+dev.on('exit', () => started.reject(new Error(`wrangler dev did not start:\n${log}`)));
 dev.stdout.on('data', logged);
 dev.stderr.on('data', logged);
 
@@ -94,13 +100,7 @@ const check = async (name, body) => {
 };
 
 try {
-  for (let tries = 0; ; tries++) {
-    try {
-      if ((await fetch(`${origin}/`, { signal: AbortSignal.timeout(2000) })).ok) break;
-    } catch {}
-    if (tries > 300 || dev.exitCode !== null || log.includes('Build failed')) throw new Error(`wrangler dev did not start:\n${log}`);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
+  await started.promise;
 
   // A fresh browser context: an origin whose tabs hold nothing yet.
   const page = async () => {
@@ -135,6 +135,14 @@ try {
       assert.deepEqual(here, d1(table, 'ada'), `the tab's ${table}`);
       assert.ok(here.every((row) => row.includes("'ada'")), `another person's row in the tab's ${table}`);
     }
+    // The page loads again: open() runs the schema on the tables it made.
+    await p.evaluate(() => window.tab.close());
+    await p.reload();
+    await p.waitForFunction(() => window.web !== undefined);
+    await p.evaluate(async (o) => {
+      window.tab = await window.web.open(o);
+    }, options('first.db'));
+    assert.deepEqual(await tabRows(p, 'notes'), d1('notes', 'ada'), "the tab's notes after a second open()");
   });
 
   await check('a tab filled by retrieve() from a blob the Worker made, then synced, holds every row D1 holds for the person', async () => {
