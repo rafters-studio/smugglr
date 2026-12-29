@@ -1,10 +1,14 @@
 {
   "name": "@smugglr/web",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.6.5",
   "type": "module",
   "description": "The smugglr engine in a browser tab.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rafters-studio/smugglr.git",
+    "directory": "packages/web"
+  },
   "exports": {
     ".": "./src/index.js",
     "./engine": {
@@ -15,6 +19,9 @@
   "files": [
     "src"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build:wasm": "wasm-pack build ../../crates/smugglr-web --target web --dev --no-pack",
     "prepack": "node scripts/prepack.mjs"

@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A release publishes `@smugglr/web`, `@smugglr/zustand` and
+  `@smugglr/nanostores` to npm at the workspace's version, beside the crates
+  (#738). Each has a README with an example. `@smugglr/zustand` and
+  `@smugglr/nanostores` on npm were 0.5.0, from before the rewrite.
+
 ## [0.6.5] - 2026-12-28
 
 The foreign-key and dates release. Upgrade from 0.6.4, which can lose data

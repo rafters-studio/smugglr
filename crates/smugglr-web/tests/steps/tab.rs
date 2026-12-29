@@ -59,7 +59,7 @@ pub(crate) struct Web {
     before: Slot<Json>,
     /// The folder of an app that installed the packed package, served
     /// instead of the repo's files.
-    app: Slot<PathBuf>,
+    pub(crate) app: Slot<PathBuf>,
     /// The module the app imports @smugglr/web as; the repo's files when
     /// none.
     module: Slot<String>,
@@ -125,7 +125,7 @@ impl Web {
         self.schema.get().unwrap_or_else(|| SCHEMA.to_owned())
     }
 
-    fn folder(&self) -> Result<PathBuf, String> {
+    pub(crate) fn folder(&self) -> Result<PathBuf, String> {
         if let Some(folder) = self.folder.get() {
             return Ok(folder);
         }
@@ -174,7 +174,7 @@ impl Web {
     }
 
     /// Each row of `table` at the endpoint, as `quote()` text, by key.
-    fn endpoint_rows(&self, table: &str) -> Result<Json, String> {
+    pub(crate) fn endpoint_rows(&self, table: &str) -> Result<Json, String> {
         let connection = Connection::open(&self.standin()?.db).map_err(|err| err.to_string())?;
         let mut statement = connection
             .prepare(&rows_sql(table))
@@ -301,6 +301,7 @@ impl Web {
 fn rows_sql(table: &str) -> String {
     match table {
         "notes" => "SELECT quote(id), quote(body) FROM notes ORDER BY id".to_owned(),
+        "todos" => "SELECT quote(id), quote(title) FROM todos ORDER BY id".to_owned(),
         "tags" => "SELECT quote(name), quote(n) FROM tags ORDER BY name".to_owned(),
         other => format!("SELECT quote(url), quote(html) FROM {other} ORDER BY url"),
     }
@@ -948,33 +949,32 @@ fn cache_unchanged(web: &Web) -> Result<(), String> {
     }
 }
 
-/// Packs @smugglr/web with `pnpm pack`, once; the tarball's path.
-fn packed() -> Result<PathBuf, String> {
+/// Packs the three npm packages with `pnpm pack`, once; the tarball of
+/// `name`, one of web, zustand and nanostores.
+pub(crate) fn packed(name: &str) -> Result<PathBuf, String> {
     static PACKED: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
-    PACKED
+    let into = PACKED
         .get_or_init(|| {
             let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
             let into = tmp.join(format!("web-pack-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&into);
             std::fs::create_dir_all(&into).map_err(|err| err.to_string())?;
-            let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/web");
-            pnpm(
-                &web,
-                &["pack", "--pack-destination", &into.display().to_string()],
-                &tmp.join("smugglr-web-pack"),
-            )?;
-            std::fs::read_dir(&into)
-                .map_err(|err| err.to_string())?
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .find(|path| path.extension().is_some_and(|ext| ext == "tgz"))
-                .ok_or_else(|| "pnpm pack made no tarball".to_owned())
+            let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
+            for name in ["web", "zustand", "nanostores"] {
+                pnpm(
+                    &packages.join(name),
+                    &["pack", "--pack-destination", &into.display().to_string()],
+                    &tmp.join("smugglr-web-pack"),
+                )?;
+            }
+            Ok(into)
         })
-        .clone()
+        .clone()?;
+    Ok(into.join(format!("smugglr-{name}-{}.tgz", env!("CARGO_PKG_VERSION"))))
 }
 
 /// Runs pnpm in `folder` with `args`, building Rust into `target`.
-fn pnpm(folder: &Path, args: &[&str], target: &Path) -> Result<(), String> {
+pub(crate) fn pnpm(folder: &Path, args: &[&str], target: &Path) -> Result<(), String> {
     let pnpm = if cfg!(windows) { "pnpm.cmd" } else { "pnpm" };
     let output = std::process::Command::new(pnpm)
         .current_dir(folder)
@@ -1006,7 +1006,7 @@ const APP_PAGE: &str = r#"<!doctype html>
     "an app with @smugglr/web installed from the packed package, and a stand-in endpoint holding rows"
 )]
 fn app_installed(web: &Web) -> Result<(), String> {
-    let tarball = packed()?;
+    let tarball = packed("web")?;
     let app = web.folder()?.join("app");
     std::fs::create_dir_all(&app).map_err(|err| err.to_string())?;
     std::fs::write(
