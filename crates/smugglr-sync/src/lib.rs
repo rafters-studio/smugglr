@@ -19,11 +19,10 @@ use smugglr_core::plan::{
     recover,
 };
 use smugglr_core::record::{self, Record, Refused};
-use smugglr_core::row_hash::row_hash;
 use smugglr_core::steering::{Steering, needs_steering};
 use smugglr_core::weight::{DEFAULT_MAX_VALUE, DEFAULT_MAX_WIRE, Weight, too_much};
 use smugglr_memory::{Files, Memory, Store};
-use smugglr_place::{ForeignKey, Place, Table};
+use smugglr_place::{ForeignKey, Place, Row, Table};
 
 /// How the places connect, as `--sync-type` names it.
 ///
@@ -577,9 +576,9 @@ fn orphans(
         }
         let asked: Vec<Vec<String>> = wanted.keys().cloned().collect();
         let held: HashSet<Vec<String>> = to
-            .rows(parent, &asked)?
+            .read(parent, &asked)?
             .iter()
-            .filter_map(|row| key_of(parent, row))
+            .map(|row| row.key(parent))
             .map(|key| key.iter().map(|value| loose(value)).collect())
             .collect();
         for (reference, children) in wanted {
@@ -589,7 +588,7 @@ fn orphans(
             // foreign key does.
             if held.contains(&loosened)
                 || !to
-                    .rows(parent, std::slice::from_ref(&reference))?
+                    .read(parent, std::slice::from_ref(&reference))?
                     .is_empty()
             {
                 continue;
@@ -1212,12 +1211,36 @@ fn plan_tables(
                 options.steering.format(&table.name),
             ),
         );
+        if let Plan::Move { writes, .. } = &planned {
+            confirm_gone(&table, writes, source, target)?;
+        }
         if let Plan::Stop { .. } = planned {
             memory.set_table(&table.name, agreed(&here, &there, last.clone()));
         }
         plans.push((table, last, planned));
     }
     Ok(plans)
+}
+
+/// Checks each delete of `writes` with the place it follows, where the row is
+/// taken for deleted because reading the table did not give it.
+fn confirm_gone<'a>(
+    table: &Table,
+    writes: &[Write],
+    source: &'a mut dyn Place,
+    target: &'a mut dyn Place,
+) -> Result<(), Error> {
+    for (side, gone_from) in [(Side::Target, source), (Side::Source, target)] {
+        let keys: Vec<Vec<String>> = writes
+            .iter()
+            .filter(|write| write.side == side && write.op == Op::Down)
+            .map(|write| write.key.clone())
+            .collect();
+        for keys in keys.chunks(CHUNK) {
+            gone_from.confirm_gone(table, keys)?;
+        }
+    }
+    Ok(())
 }
 
 /// `last` with each key whose rows are alike in both places, `here` and
@@ -1256,9 +1279,9 @@ fn steered(
         for keys in keys.chunks(CHUNK) {
             values.extend(
                 place
-                    .rows(table, keys)?
-                    .into_iter()
-                    .filter_map(|row| Some((key_of(table, &row)?, row.get(column)?.clone()))),
+                    .read(table, keys)?
+                    .iter()
+                    .filter_map(|row| Some((row.key(table), row.get(column)?.to_owned()))),
             );
         }
         Ok(values)
@@ -1383,10 +1406,8 @@ fn read_hashes(
 ) -> Result<Hashes, Error> {
     let mut hashes = Hashes::new();
     for keys in keys.chunks(CHUNK) {
-        hashes.extend(place.rows(table, keys)?.into_iter().filter_map(|row| {
-            let columns: Vec<&str> = row.iter().map(String::as_str).collect();
-            Some((key_of(table, &row)?, row_hash(&columns)))
-        }));
+        let rows = place.read(table, keys)?;
+        hashes.extend(rows.iter().map(|row| (row.key(table), row.hash())));
     }
     Ok(hashes)
 }
@@ -1528,18 +1549,6 @@ fn carry(
     Ok(mismatched)
 }
 
-/// A row's key, from its columns in column order.
-fn key_of(table: &Table, row: &[String]) -> Option<Vec<String>> {
-    table
-        .key
-        .iter()
-        .map(|column| {
-            let i = table.columns.iter().position(|c| c == column)?;
-            row.get(i).cloned()
-        })
-        .collect()
-}
-
 /// Notes in `wrote` what a run of `writes` would refuse and stop, read as a
 /// run reads them, from each side (#715, #716).
 fn would_carry(
@@ -1606,7 +1615,8 @@ fn limit<'a>(from: &'a dyn Place, to: &'a dyn Place, max_value: u64) -> (u64, &'
 
 /// The Changes for `writes`, with values read from `from`, the other side;
 /// a write whose row `from` no longer holds is left out, and so is one with
-/// a value over `limit`, which is named among the rows refused.
+/// a value over `limit` or too large for `from` to give, which is named among
+/// the rows refused.
 fn changes(
     table: &Table,
     from: &mut dyn Place,
@@ -1620,9 +1630,17 @@ fn changes(
         .collect();
     let mut refused = Vec::new();
     let mut rows: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
-    for row in from.rows(table, &wanted)? {
-        let Some(key) = key_of(table, &row) else {
-            continue;
+    for row in from.read(table, &wanted)? {
+        let key = row.key(table);
+        let row = match row {
+            Row::Whole(row) => row,
+            Row::TooLarge(row) => {
+                let (at, bytes) = row.left_out().unwrap_or_default();
+                let column = table.columns.get(at).map_or("", String::as_str);
+                let limit = (row.limit, row.place.as_str());
+                refused.push(Refused::new(&table.name, &key, column, bytes, limit));
+                continue;
+            }
         };
         match Refused::find(&table.name, &table.columns, &key, &row, (limit, place)) {
             Some(over) => refused.push(over),

@@ -50,8 +50,8 @@ use smugglr_place::{Place, Table};
 
 use super::last_sync::{self, Cursors, later_than_now, trusted};
 use super::{
-    CHUNK, Error, Options, Wrote, changes, cut_off, ignore, key_of, limit, parents_first,
-    read_hashes, shape, store, would_carry,
+    CHUNK, Error, Options, Wrote, changes, cut_off, ignore, limit, parents_first, read_hashes,
+    shape, store, would_carry,
 };
 
 type Key = Vec<String>;
@@ -275,6 +275,9 @@ impl Seen {
 /// them, so the table is read once. The same statement returns any row whose
 /// value does not sort by time: one before the cursor is passed over, and one
 /// that has no moment has the table read whole, as one without a cursor is.
+/// A place that gives those rows in several answers may give one written
+/// during the read and not one written before it, so they are then read again,
+/// and the furthest moment is the first read's.
 /// There the steering values are asked for before any row is read, so a row
 /// written during the run is at or past the cursor the run leaves.
 fn read(
@@ -290,7 +293,7 @@ fn read(
             top: Some(cursor),
             ..Seen::default()
         };
-        let mut past = |place: &mut dyn Place| -> Result<Hashes, Error> {
+        let past = |place: &mut dyn Place, seen: &mut Seen| -> Result<Hashes, Error> {
             let mut hashes = Hashes::new();
             for (key, hash, values) in place.hashes_from(table, columns, cursor)? {
                 if seen.take(table, steering, &values) >= Some(cursor) {
@@ -299,7 +302,12 @@ fn read(
             }
             Ok(hashes)
         };
-        let (mut here, mut there) = (past(source)?, past(target)?);
+        let (mut here, mut there) = (past(source, &mut seen)?, past(target, &mut seen)?);
+        if source.read_in_pages() || target.read_in_pages() {
+            let top = seen.top;
+            (here, there) = (past(source, &mut seen)?, past(target, &mut seen)?);
+            seen.top = top;
+        }
         if !seen.cursorless {
             let absent = |from: &Hashes, of: &Hashes| -> Vec<Key> {
                 from.keys()
@@ -416,12 +424,10 @@ fn stamps(
         .collect();
     let mut found = BTreeMap::new();
     for keys in keys.chunks(CHUNK) {
-        for row in place.rows(table, keys)? {
-            let values = at.iter().filter_map(|i| row.get(*i)).map(String::as_str);
-            if let (Some(key), Furthest::At(value)) =
-                (key_of(table, &row), furthest(values, steering.format))
-            {
-                found.insert(key, value.to_owned());
+        for row in place.read(table, keys)? {
+            let values = at.iter().map(|i| row.get(*i).unwrap_or("''"));
+            if let Furthest::At(value) = furthest(values, steering.format) {
+                found.insert(row.key(table), value.to_owned());
             }
         }
     }

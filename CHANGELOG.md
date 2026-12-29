@@ -6,6 +6,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A service's table that does not fit one answer is read in pages by its
+  primary key, on either engine (#750). A D1 table over 50 MB used to stop the
+  sync with D1's own error; it now syncs. A page still refused as too large is
+  read again smaller, and a row that fits no answer by itself is refused and
+  named in the record while every other row moves. A row the pages did not give
+  is looked up before it is taken for deleted, and the run stops if it is still
+  there. A table that fits is read in one request, as before.
+- `max_answer` in the config sets the most one answer of a service may carry,
+  written as `max_wire` is, for every service or for one under
+  `[places."<address>"]`, in place of the limit smugglr knows for it (#750).
+
+### Changed
+
+- `--discover` no longer calls a D1 table over 50 MB blocking, and its JSON no
+  longer has `table_limit` (#750).
+- For programs that use the crates: `Transport::table_limit` is now
+  `answer_limit`, `Place::table_limit` is gone, `Place` gains `read`, which
+  gives a row too large for an answer as one, `confirm_gone` and
+  `read_in_pages`, each with a default, and `migratr::Request` and `Config` have a `max_answer` (#750).
+
 ## [0.6.7] - 2026-12-29
 
 The browser package is `smugglr` on npm. Patch release: the command line, the

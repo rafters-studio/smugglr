@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use smugglr::Config;
+use smugglr::config::MaxAnswer;
 use smugglr_core::envelope::GRAVEYARD;
 use smugglr_core::plan::SyncMode;
 use smugglr_core::weight::DEFAULT_MAX_VALUE;
@@ -63,7 +64,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     if args.first().is_some_and(|arg| arg == "remove") {
         return remove(&args[1..]);
     }
-    let (place, settings, replay) = match parse(args) {
+    let (place, max_answer, settings, replay) = match parse(args) {
         Ok(parsed) => parsed,
         Err(Refusal::Usage(err)) => {
             eprintln!("{err}\n{HELP}");
@@ -74,7 +75,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(USAGE);
         }
     };
-    let mut place = match smugglr_place::open(&place) {
+    let mut place = match max_answer.open(&place) {
         Ok(place) => place,
         Err(err) => {
             eprintln!("{err}");
@@ -113,7 +114,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 /// `smugglr mesh remove <node> --key-file <path>`: tells the mesh `node` is
 /// gone for good. The node's name takes the place a database takes in `parse`.
 fn remove(args: &[String]) -> ExitCode {
-    let (node, settings, _) = match parse(args) {
+    let (node, _, settings, _) = match parse(args) {
         Ok(parsed) => parsed,
         Err(Refusal::Usage(err) | Refusal::Key(err)) => {
             eprintln!("{err}\n{HELP}");
@@ -143,7 +144,7 @@ enum Refusal {
 
 /// The place, the node's settings and the change to replay, if any, a
 /// command line gives, with the config's.
-fn parse(args: &[String]) -> Result<(String, Settings, Option<String>), Refusal> {
+fn parse(args: &[String]) -> Result<(String, MaxAnswer, Settings, Option<String>), Refusal> {
     let (mut places, mut key_file, mut sync_mode) = (Vec::new(), None, SyncMode::Stop);
     let mut replay = None;
     let mut args = args.iter();
@@ -184,6 +185,7 @@ fn parse(args: &[String]) -> Result<(String, Settings, Option<String>), Refusal>
     let config = Config::load(&config_dir).map_err(|err| Refusal::Usage(err.to_string()))?;
     Ok((
         place,
+        config.max_answer,
         Settings {
             store: Arc::new(smugglr_memory::Files::new(&config_dir)),
             keys,

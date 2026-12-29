@@ -6,7 +6,7 @@
 //! databases found by a name filter that also matches other names; every
 //! parameter text only; integers back as plain JSON numbers; its own
 //! `_cf_*` tables not to be read; foreign keys always on, whatever a pragma
-//! says; temp tables refused. It runs a batch as one transaction, which
+//! says; temp tables refused; no answer over 50 MB. It runs a batch as one transaction, which
 //! is the stand-in's own assumption, not D1's documented behaviour (d1.rs).
 //! Before a release the @hosted scenario runs against the real service with
 //! credentials.
@@ -107,7 +107,20 @@ fn answer(mut stream: TcpStream, name: &str, path: &str, api: &str) -> std::io::
             }),
         ),
     };
-    let envelope = envelope.to_string();
+    let (mut status, mut envelope) = (status, envelope.to_string());
+    if envelope.len() > ANSWER_LIMIT {
+        status = "400 Bad Request";
+        envelope = json!({
+            "success": false,
+            "errors": [{
+                "code": 7500,
+                "message": "D1 query result exceeded the maximum response size limit of 50 MB",
+            }],
+            "messages": [],
+            "result": null,
+        })
+        .to_string();
+    }
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
@@ -115,6 +128,9 @@ fn answer(mut stream: TcpStream, name: &str, path: &str, api: &str) -> std::io::
         envelope.len()
     )
 }
+
+/// The most bytes D1 answers with.
+const ANSWER_LIMIT: usize = 50_000_000;
 
 type Refusal = (&'static str, u32, String);
 
@@ -628,4 +644,37 @@ fn names_account_and_uuid(world: &World) -> Result<(), String> {
     } else {
         Err(format!("the identity is {identity:?}"))
     }
+}
+
+/// A D1 table of over 50 MB moves whole, on either engine, and `--discover`
+/// finds nothing a sync could not get past in it.
+#[test]
+fn a_d1_table_over_one_answer_syncs() -> Result<(), String> {
+    const FILES: &str = "CREATE TABLE files (id TEXT PRIMARY KEY, data BLOB, at INTEGER)";
+    for engine in ["s50", "2jz-gte"] {
+        let world = World::default();
+        let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60) \
+             INSERT INTO files SELECT 'f' || i, randomblob(450000), 1700000000 + i FROM n";
+        let (address, _) = d1(&world, "shop", "d1.db", &format!("{FILES}; {rows}"))?;
+        world.source.set(address);
+        world.target.set(world.place("field.db", FILES)?);
+        let config = world.config()?;
+        std::fs::create_dir_all(&config).map_err(|err| err.to_string())?;
+        std::fs::write(
+            config.join("config.toml"),
+            format!("engine = \"{engine}\"\nsteering = \"at\"\n"),
+        )
+        .map_err(|err| err.to_string())?;
+        let found = world.sync(&["--discover"])?;
+        let said = String::from_utf8_lossy(&found.stdout).into_owned();
+        assert_eq!(found.status.code(), Some(0), "{engine}: {said}");
+        assert!(!said.contains("blocking"), "{engine}: {said}");
+        world.sync_ok()?;
+        let all = "SELECT id, hex(data), at FROM files ORDER BY id";
+        let folder = world.folder()?;
+        let held = |file: &str| rows_of(&folder.join(file).display().to_string(), all);
+        assert_eq!(held("field.db")?.len(), 60, "{engine}");
+        assert!(held("field.db")? == held("d1.db")?, "{engine}");
+    }
+    Ok(())
 }

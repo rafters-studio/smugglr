@@ -15,10 +15,11 @@ use smugglr_core::change::{Change, Op};
 use smugglr_core::hex::unhex;
 use smugglr_core::ignore::Ignore;
 use smugglr_core::row_hash::row_hash;
+use smugglr_core::steering::Moment;
 
 use crate::queries;
 use crate::value::param;
-use crate::{Error, ForeignKey, Key, Place, Table};
+use crate::{Error, ForeignKey, Key, Place, Row, Table, TooLarge};
 
 /// A service that speaks HTTP-SQL: at an `http://` or `https://` address,
 /// or reached through an adapter ([`Transport`]).
@@ -30,6 +31,41 @@ pub struct HttpSql {
     self_referencing: BTreeSet<String>,
     /// Whether the service enforces foreign keys, once asked.
     enforced: Option<bool>,
+    /// The most bytes one answer may carry, when the person says
+    /// ([`HttpSql::max_answer`]).
+    max_answer: Option<u64>,
+    /// The tables whose last [`Place::hashes`] took several answers.
+    paged: BTreeSet<String>,
+    /// Whether the last [`Place::hashes_from`] did.
+    from_in_pages: bool,
+}
+
+/// HTTP-SQL's error code for a request or an answer over a service's limit.
+pub(crate) const TOO_LARGE: &str = "payload_too_large";
+
+/// The answer limit of a service that refuses an answer for its size and
+/// whose limit is not known: a libSQL server's, the lowest known.
+const ASSUMED_LIMIT: u64 = 10_000_000;
+
+/// The bytes a row is taken to need until rows of its table are read.
+const FIRST_GUESS: u64 = 1_000;
+
+/// What an answer carries for each statement of a batch beside its rows, but
+/// for its columns' names: D1 says how it ran.
+const PER_STATEMENT: u64 = 512;
+
+/// How often a table is read in pages before a count of its rows that does
+/// not agree stops the run.
+const READS: usize = 3;
+
+/// What a service answered a read with.
+#[derive(Debug)]
+enum Answer {
+    /// Its rows, each its columns' `quote()` text.
+    Rows(Vec<Vec<String>>),
+    /// They take more than one answer carries; the bytes they need, when
+    /// known.
+    TooLarge(Option<u64>),
 }
 
 /// How HTTP-SQL requests reach a service: an HTTP POST to its URL, or an
@@ -57,8 +93,13 @@ pub trait Transport: std::fmt::Debug {
         crate::LOCAL_LIMIT
     }
 
-    /// The service's table limit ([`Place::table_limit`]); none by default.
-    fn table_limit(&self) -> Option<u64> {
+    /// The most bytes one answer of the service carries, a batch's results
+    /// together: a table that takes more is read in pages sized from it
+    /// (FR-SMUGGLR-071). An answer the service refuses to give for its size
+    /// comes back from [`Transport::send`] as an error with HTTP-SQL's code
+    /// `payload_too_large`, and is asked for again in smaller parts. None,
+    /// no limit known, by default.
+    fn answer_limit(&self) -> Option<u64> {
         None
     }
 
@@ -140,27 +181,66 @@ impl HttpSql {
             transport,
             self_referencing: BTreeSet::new(),
             enforced: None,
+            max_answer: None,
+            paged: BTreeSet::new(),
+            from_in_pages: false,
         }
+    }
+
+    /// The same service, asked for at most `most` bytes in one answer in
+    /// place of its adapter's own limit ([`Transport::answer_limit`]) when
+    /// there is one: a read that would take more says so instead of
+    /// answering, whether or not the service has a limit.
+    #[must_use]
+    pub fn max_answer(mut self, most: Option<u64>) -> Self {
+        self.max_answer = most;
+        self
+    }
+
+    /// The most bytes one answer carries.
+    fn answer_limit(&self) -> u64 {
+        self.max_answer
+            .or_else(|| self.transport.answer_limit())
+            .unwrap_or(ASSUMED_LIMIT)
     }
 
     fn failed(&self, what: impl std::fmt::Display) -> Error {
         Error::Adapter(format!("{}: {what}", self.address))
     }
 
-    /// Sends `body` and returns the success envelope.
-    fn post(&self, body: &Json) -> Result<Json, Error> {
+    /// Sends `body` and returns the success envelope, or the error's.
+    fn send(&self, body: &Json) -> Result<Result<Json, Json>, Error> {
         let (succeeded, envelope) = self.transport.send(body).map_err(|err| self.failed(err))?;
-        if succeeded {
+        Ok(if succeeded {
             Ok(envelope)
         } else {
-            let error = &envelope["error"];
-            Err(self.failed(format_args!(
-                "{} {}",
-                error["code"].as_str().unwrap_or("error"),
-                error["message"]
-                    .as_str()
-                    .map_or_else(|| envelope.to_string(), str::to_owned)
-            )))
+            Err(envelope)
+        })
+    }
+
+    /// What the service refused, from its error envelope.
+    fn refused(&self, envelope: &Json) -> Error {
+        let error = &envelope["error"];
+        self.failed(format_args!(
+            "{} {}",
+            error["code"].as_str().unwrap_or("error"),
+            error["message"]
+                .as_str()
+                .map_or_else(|| envelope.to_string(), str::to_owned)
+        ))
+    }
+
+    /// Sends `body` and returns the success envelope.
+    fn post(&self, body: &Json) -> Result<Json, Error> {
+        self.send(body)?.map_err(|envelope| self.refused(&envelope))
+    }
+
+    /// [`HttpSql::post`], or `None` when the answer is too large to give.
+    fn post_within(&self, body: &Json) -> Result<Option<Json>, Error> {
+        match self.send(body)? {
+            Ok(envelope) => Ok(Some(envelope)),
+            Err(envelope) if envelope["error"]["code"] == TOO_LARGE => Ok(None),
+            Err(envelope) => Err(self.refused(&envelope)),
         }
     }
 
@@ -182,13 +262,14 @@ impl HttpSql {
         if statements.is_empty() {
             return Ok(Vec::new());
         }
-        let batch: Vec<Json> = statements
-            .iter()
-            .map(|(sql, params)| json!({"sql": sql, "params": params}))
-            .collect();
-        let response = self.post(&json!({"batch": batch, "atomic": atomic}))?;
+        let response = self.post(&batch_of(statements, atomic))?;
+        self.results(&response, statements.len())
+    }
+
+    /// A batch's result for each of its `count` statements.
+    fn results(&self, response: &Json, count: usize) -> Result<Vec<Json>, Error> {
         match response["results"].as_array() {
-            Some(results) if results.len() == statements.len() => Ok(results.clone()),
+            Some(results) if results.len() == count => Ok(results.clone()),
             _ => Err(self.failed("a batch answered without a result for each statement")),
         }
     }
@@ -218,24 +299,371 @@ impl HttpSql {
 
     /// The row each key names, as its columns' `quote()` text; `None` where
     /// the key holds no row.
-    fn read(&self, table: &Table, keys: &[&Key]) -> Result<Vec<Option<Vec<String>>>, Error> {
+    fn by_key(&self, table: &Table, keys: &[&Key]) -> Result<Vec<Option<Row>>, Error> {
+        if self.max_answer.is_some() {
+            return self.read_within(table, keys);
+        }
         // A value over the place's limit is never quoted, so the service
         // never fails the read; the engine refuses and names it.
         let sql = queries::row_within(table, self.value_limit());
-        let statements = keys
-            .iter()
-            .map(|key| Ok((sql.clone(), params(key)?)))
-            .collect::<Result<Vec<Statement>, Error>>()?;
-        self.batch(&statements, false)?
-            .iter()
-            .map(|result| {
-                self.rows_of(result)?
-                    .first()
-                    .map(|row| self.texts(row))
-                    .transpose()
-            })
-            .collect()
+        // No more statements than there is room to answer.
+        let most = self
+            .transport
+            .answer_limit()
+            .and_then(|limit| usize::try_from(limit / (PER_STATEMENT + FIRST_GUESS)).ok())
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut rows = Vec::with_capacity(keys.len());
+        for keys in keys.chunks(most) {
+            let statements = keys
+                .iter()
+                .map(|key| Ok((sql.clone(), params(key)?)))
+                .collect::<Result<Vec<Statement>, Error>>()?;
+            let Some(response) = self.post_within(&batch_of(&statements, false))? else {
+                rows.extend(self.read_within(table, keys)?);
+                continue;
+            };
+            for result in self.results(&response, keys.len())? {
+                let row = self.rows_of(&result)?;
+                let row = row.first().map(|row| self.texts(row)).transpose()?;
+                rows.push(row.map(Row::Whole));
+            }
+        }
+        Ok(rows)
     }
+
+    /// [`HttpSql::by_key`] in batches whose rows are each given only when they
+    /// fit their share of the answer. One that does not says its bytes, and
+    /// is read again with others as large, or by itself; one too large for an
+    /// answer of its own is read by [`HttpSql::too_large`].
+    fn read_within(&self, table: &Table, keys: &[&Key]) -> Result<Vec<Option<Row>>, Error> {
+        let limit = self.answer_limit();
+        let width = table.columns.len();
+        let sql = queries::row_within(table, self.value_limit());
+        let around = around(width);
+        let mut rows: Vec<Option<Row>> = vec![None; keys.len()];
+        let mut left: Vec<(u64, usize)> = (0..keys.len()).map(|i| (FIRST_GUESS, i)).collect();
+        // Less when the service refuses what its limit should allow.
+        let mut room = limit;
+        while !left.is_empty() {
+            left.sort_unstable();
+            let fit = (1..)
+                .zip(&left)
+                .take_while(|(n, (bytes, _))| n * (bytes + around) <= room)
+                .count()
+                .max(1);
+            let chunk: Vec<(u64, usize)> = left.drain(..fit).collect();
+            let share = if fit == 1 { limit } else { room / fit as u64 }.saturating_sub(around);
+            let sql = queries::within(&sql, width, share);
+            let statements = chunk
+                .iter()
+                .map(|&(_, i)| Ok((sql.clone(), params(keys[i])?)))
+                .collect::<Result<Vec<Statement>, Error>>()?;
+            let Some(response) = self.post_within(&batch_of(&statements, false))? else {
+                if let [(_, i)] = chunk[..] {
+                    rows[i] = self.too_large(table, keys[i])?;
+                } else {
+                    room /= 2;
+                    left.extend(chunk);
+                }
+                continue;
+            };
+            for ((_, i), result) in chunk.into_iter().zip(self.results(&response, fit)?) {
+                match self.fitting(&result, share)? {
+                    Answer::Rows(found) => rows[i] = found.into_iter().next().map(Row::Whole),
+                    Answer::TooLarge(_) if fit == 1 => rows[i] = self.too_large(table, keys[i])?,
+                    Answer::TooLarge(bytes) => left.push((bytes.unwrap_or(limit), i)),
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The row `key` names, which one answer cannot carry: each value that
+    /// takes more than its share of one is left out, so the engine refuses the
+    /// row and names it, and moves every other.
+    fn too_large(&self, table: &Table, key: &Key) -> Result<Option<Row>, Error> {
+        let limit = self.answer_limit();
+        let width = table.columns.len();
+        let room = limit.saturating_sub(around(width));
+        // quote() makes a blob twice its size, and JSON may make text larger
+        // again. Less still when the service carries less than its limit.
+        let mut share = limit / (8 * width.max(1) as u64);
+        loop {
+            let sql = queries::within(&queries::row_within(table, share), width, room);
+            let result = self.post_within(&json!({"sql": sql, "params": params(key)?}))?;
+            let answer = result.map(|result| self.fitting(&result, room));
+            if let Some(Answer::Rows(rows)) = answer.transpose()? {
+                return Ok(rows.into_iter().next().map(|row| {
+                    let values: Vec<Result<String, u64>> = row
+                        .into_iter()
+                        .map(|value| match value.strip_prefix("@over ") {
+                            Some(bytes) => Err(bytes.parse().unwrap_or(u64::MAX)),
+                            None => Ok(value),
+                        })
+                        .collect();
+                    // Smaller by now, it fits.
+                    let whole: Result<Vec<String>, u64> = values.iter().cloned().collect();
+                    whole.map_or_else(
+                        |_| {
+                            Row::TooLarge(TooLarge {
+                                values,
+                                limit,
+                                place: self.address.clone(),
+                            })
+                        },
+                        Row::Whole,
+                    )
+                }));
+            }
+            if share == 0 {
+                return Err(self.failed(format_args!(
+                    "the row {} of {} does not fit one answer, at most {limit} bytes",
+                    key.join(", "),
+                    table.name
+                )));
+            }
+            share /= 8;
+        }
+    }
+
+    /// The rows of a statement [`queries::within`] made with `room`.
+    fn fitting(&self, result: &Json, room: u64) -> Result<Answer, Error> {
+        let rows = self.rows_of(result)?;
+        let bytes = rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(Json::as_u64)
+            .ok_or_else(|| self.failed("an answer without its size"))?;
+        if bytes == 0 {
+            return Ok(Answer::Rows(Vec::new()));
+        }
+        if bytes > room {
+            return Ok(Answer::TooLarge(Some(bytes)));
+        }
+        rows.iter()
+            .map(|row| self.texts(row.get(1..).unwrap_or_default()))
+            .collect::<Result<_, _>>()
+            .map(Answer::Rows)
+    }
+
+    /// Runs one statement that selects `width` columns of `quote()` text.
+    fn ask(&self, sql: &str, params: &[Json], width: usize) -> Result<Answer, Error> {
+        let room = self
+            .max_answer
+            .map(|limit| limit.saturating_sub(around(width)));
+        let body = match room {
+            Some(room) => json!({"sql": queries::within(sql, width, room), "params": params}),
+            None => json!({"sql": sql, "params": params}),
+        };
+        let answer = match (self.post_within(&body)?, room) {
+            (None, _) => return Ok(Answer::TooLarge(None)),
+            (Some(result), Some(room)) => self.fitting(&result, room)?,
+            (Some(result), None) => Answer::Rows(
+                self.rows_of(&result)?
+                    .iter()
+                    .map(|row| self.texts(row))
+                    .collect::<Result<_, _>>()?,
+            ),
+        };
+        match &answer {
+            Answer::Rows(rows) if rows.iter().any(|row| row.len() != width) => {
+                Err(self.failed("a row without all of its columns"))
+            }
+            _ => Ok(answer),
+        }
+    }
+
+    /// Every row of `table`, or those `filter` finds, in pages by its primary
+    /// key: what `each` makes of the key and the row, whose values are what
+    /// `cells` selects after the key, the columns `at`.
+    ///
+    /// The rows are counted before and after. When both counts agree and the
+    /// pages gave another number, rows were missed, or as many were added as
+    /// deleted meanwhile, and the table is read again; a third time stops the
+    /// run. When the counts differ, others wrote during the read, and a row it
+    /// did not give may be one they added: a key taken for deleted is looked
+    /// up first ([`Place::confirm_gone`]).
+    fn pages<T>(
+        &self,
+        table: &Table,
+        (cells, at): (&str, &[usize]),
+        filter: Option<&str>,
+        each: impl Fn(Key, Row) -> T,
+    ) -> Result<Vec<T>, Error> {
+        if table.key.is_empty() {
+            return Err(self.failed(format_args!(
+                "{} does not fit one answer, and has no primary key to read it in pages by",
+                table.name
+            )));
+        }
+        let count = || {
+            self.query(&queries::count(table, filter), &[])?
+                .first()
+                .and_then(|row| row.first())
+                .and_then(Json::as_u64)
+                .ok_or_else(|| self.failed(format_args!("the count of {}", table.name)))
+        };
+        let mut before = count()?;
+        let mut given = 0;
+        for _ in 0..READS {
+            let rows = self.pages_once(table, (cells, at), filter, &each)?;
+            let after = count()?;
+            given = rows.len() as u64;
+            if given == before || before != after {
+                return Ok(rows);
+            }
+            before = after;
+        }
+        Err(self.failed(format_args!(
+            "{} holds {before} rows and gave {given} in pages, so it cannot be read whole: \
+             two rows may share a key that holds NULL",
+            table.name
+        )))
+    }
+
+    /// The pages, once.
+    ///
+    /// A page is as many rows as take half of what one answer carries, by the
+    /// bytes of the page before it, since how a service counts them is its
+    /// own. One refused as too large is read again smaller.
+    fn pages_once<T>(
+        &self,
+        table: &Table,
+        (cells, at): (&str, &[usize]),
+        filter: Option<&str>,
+        each: impl Fn(Key, Row) -> T,
+    ) -> Result<Vec<T>, Error> {
+        let width = table.key.len();
+        let most = (self.answer_limit() / 2).max(1);
+        let mut aim = most;
+        let mut count = (aim / FIRST_GUESS).max(1);
+        let mut after: Option<Key> = None;
+        let mut all = Vec::new();
+        loop {
+            let page = |cells: &str| queries::page(table, cells, filter, after.as_ref(), count);
+            let params = after.as_ref().map_or(Ok(Vec::new()), |key| params(key))?;
+            // The last key read, and whether the table ends there.
+            let (end, last) = match self.ask(&page(cells), &params, width + at.len())? {
+                Answer::Rows(rows) => {
+                    let bytes: u64 = rows
+                        .iter()
+                        .flatten()
+                        .map(|text| text.len() as u64 + queries::CELL)
+                        .sum();
+                    let read = rows.len() as u64;
+                    let end = rows.last().map(|row| row[..width].to_vec());
+                    all.extend(rows.into_iter().map(|mut key| {
+                        let row = key.split_off(width);
+                        each(key, Row::Whole(row))
+                    }));
+                    let last = read < count;
+                    aim = (aim + aim / 2).min(most);
+                    count = (read * aim / bytes.max(1)).max(1);
+                    (end, last)
+                }
+                Answer::TooLarge(Some(bytes)) if count > 1 => {
+                    let fewer = u128::from(count) * u128::from(aim) / u128::from(bytes);
+                    count = u64::try_from(fewer).unwrap_or(1).clamp(1, count - 1);
+                    continue;
+                }
+                Answer::TooLarge(_) if count > 1 => {
+                    aim = (aim / 2).max(1);
+                    count /= 2;
+                    continue;
+                }
+                // One row: its key, and then the row as it is read by key.
+                Answer::TooLarge(_) => {
+                    let keys = self.ask(&page(&queries::keyed(table, &[])), &params, width)?;
+                    let Answer::Rows(mut keys) = keys else {
+                        return Err(self.failed(format_args!(
+                            "a key of {} does not fit one answer",
+                            table.name
+                        )));
+                    };
+                    let end = keys.pop();
+                    if let Some(key) = &end
+                        && let Some(row) = self.by_key(table, &[key])?.pop().flatten()
+                    {
+                        all.push(each(key.clone(), only(row, at)));
+                    }
+                    let last = end.is_none();
+                    (end, last)
+                }
+            };
+            if last {
+                return Ok(all);
+            }
+            // A key whose text quote() cuts short, at a NUL, names no place
+            // to go on from.
+            if end == after {
+                return Err(self.failed(format_args!(
+                    "{} cannot be read past the key {}",
+                    table.name,
+                    end.unwrap_or_default().join(", ")
+                )));
+            }
+            after = end;
+        }
+    }
+
+    /// Every row of `table`, or those `filter` finds, and its key, as `each`
+    /// takes them: in one answer when they fit one, else in pages, which it
+    /// says.
+    fn whole<T>(
+        &self,
+        table: &Table,
+        filter: Option<&str>,
+        each: impl Fn(Key, Row) -> T,
+    ) -> Result<(Vec<T>, bool), Error> {
+        let limit = self.value_limit();
+        let sql = queries::quoted_rows(table, limit);
+        let sql = filter.map_or_else(|| sql.clone(), |filter| format!("{sql} WHERE {filter}"));
+        let width = table.key.len();
+        match self.ask(&sql, &[], width + table.columns.len())? {
+            Answer::Rows(rows) => {
+                let rows = rows.into_iter().map(|mut key| {
+                    let row = key.split_off(width.min(key.len()));
+                    each(key, Row::Whole(row))
+                });
+                Ok((rows.collect(), false))
+            }
+            Answer::TooLarge(_) => {
+                let at: Vec<usize> = (0..table.columns.len()).collect();
+                let cells = queries::keyed_rows(table, limit);
+                Ok((self.pages(table, (&cells, &at), filter, each)?, true))
+            }
+        }
+    }
+}
+
+/// Only the values of `row` in the columns `at`.
+fn only(row: Row, at: &[usize]) -> Row {
+    match row {
+        Row::Whole(row) => Row::Whole(at.iter().filter_map(|&i| row.get(i).cloned()).collect()),
+        Row::TooLarge(row) => Row::TooLarge(TooLarge {
+            values: at
+                .iter()
+                .filter_map(|&i| row.values.get(i).cloned())
+                .collect(),
+            ..row
+        }),
+    }
+}
+
+/// `statements` as one request.
+fn batch_of(statements: &[Statement], atomic: bool) -> Json {
+    let batch: Vec<Json> = statements
+        .iter()
+        .map(|(sql, params)| json!({"sql": sql, "params": params}))
+        .collect();
+    json!({"batch": batch, "atomic": atomic})
+}
+
+/// What an answer carries beside the rows of a statement that selects
+/// `width` columns, their names among it.
+fn around(width: usize) -> u64 {
+    PER_STATEMENT + 16 * width as u64
 }
 
 fn params(texts: &[String]) -> Result<Vec<Json>, Error> {
@@ -284,10 +712,6 @@ impl Place for HttpSql {
 
     fn value_limit(&self) -> u64 {
         self.transport.value_limit()
-    }
-
-    fn table_limit(&self) -> Option<u64> {
-        self.transport.table_limit()
     }
 
     fn identity(&mut self) -> Result<String, Error> {
@@ -403,7 +827,6 @@ impl Place for HttpSql {
     }
 
     fn hashes(&mut self, table: &Table) -> Result<Vec<(Key, [u8; 16])>, Error> {
-        let width = table.key.len();
         if self.transport.hashes_where_rows_live() {
             return self
                 .query(&queries::hex_hashes(table, self.value_limit()), &[])?
@@ -419,15 +842,45 @@ impl Place for HttpSql {
                 })
                 .collect();
         }
-        self.query(&queries::quoted_rows(table, self.value_limit()), &[])?
-            .iter()
-            .map(|row| {
-                let mut texts = self.texts(row)?;
-                let columns = texts.split_off(width.min(texts.len()));
-                let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
-                Ok((texts, row_hash(&columns)))
-            })
-            .collect()
+        let (hashes, paged) = self.whole(table, None, |key, row| (key, row.hash()))?;
+        if paged {
+            self.paged.insert(table.name.clone());
+        } else {
+            self.paged.remove(&table.name);
+        }
+        Ok(hashes)
+    }
+
+    fn hashes_from(
+        &mut self,
+        table: &Table,
+        columns: &[String],
+        from: Moment,
+    ) -> Result<Vec<(Key, [u8; 16], Vec<String>)>, Error> {
+        let filter = crate::from_filter(self, table, columns, from);
+        let (rows, paged) = self.whole(table, Some(&filter), |key, row| {
+            crate::hashed_from(table, columns, key, &row)
+        })?;
+        self.from_in_pages = paged;
+        Ok(rows)
+    }
+
+    fn read_in_pages(&self) -> bool {
+        self.from_in_pages
+    }
+
+    fn values(&mut self, table: &Table, columns: &[String]) -> Result<Vec<Vec<String>>, Error> {
+        match self.ask(&queries::values(table, columns), &[], columns.len())? {
+            Answer::Rows(rows) => Ok(rows),
+            Answer::TooLarge(_) => {
+                let at: Vec<usize> = crate::positions(table, columns).collect();
+                let cells = queries::keyed(table, columns);
+                self.pages(table, (&cells, &at), None, |_, row| {
+                    let text = |i| row.get(i).unwrap_or("''").to_owned();
+                    (0..at.len()).map(text).collect()
+                })
+            }
+        }
     }
 
     fn select(&mut self, sql: &str, texts: &[String]) -> Result<Vec<Vec<String>>, Error> {
@@ -438,8 +891,38 @@ impl Place for HttpSql {
     }
 
     fn rows(&mut self, table: &Table, keys: &[Key]) -> Result<Vec<Vec<String>>, Error> {
+        self.read(table, keys)?
+            .into_iter()
+            .map(|row| match row {
+                Row::Whole(row) => Ok(row),
+                Row::TooLarge(ref large) => Err(self.failed(format_args!(
+                    "the row {} of {} does not fit one answer, at most {} bytes",
+                    row.key(table).join(", "),
+                    table.name,
+                    large.limit
+                ))),
+            })
+            .collect()
+    }
+
+    fn read(&mut self, table: &Table, keys: &[Key]) -> Result<Vec<Row>, Error> {
         let keys: Vec<&Key> = keys.iter().collect();
-        Ok(self.read(table, &keys)?.into_iter().flatten().collect())
+        Ok(self.by_key(table, &keys)?.into_iter().flatten().collect())
+    }
+
+    fn confirm_gone(&mut self, table: &Table, keys: &[Key]) -> Result<(), Error> {
+        if !self.paged.contains(&table.name) {
+            return Ok(());
+        }
+        match self.read(table, keys)?.first() {
+            None => Ok(()),
+            Some(row) => Err(self.failed(format_args!(
+                "{} holds the row {}, which reading it in pages did not give; nothing is taken \
+                 for deleted. Run again",
+                table.name,
+                row.key(table).join(", ")
+            ))),
+        }
     }
 
     fn write(&mut self, table: &Table, changes: &[Change]) -> Result<Vec<Key>, Error> {
@@ -448,12 +931,16 @@ impl Place for HttpSql {
             .filter(|change| change.from.is_some())
             .map(|change| &change.key)
             .collect();
-        let mut read = self.read(table, &conditional)?.into_iter();
+        let mut read = self.by_key(table, &conditional)?.into_iter();
         let mut statements = Vec::new();
         let mut keys = Vec::new();
         for change in changes {
             let here = if change.from.is_some() {
-                read.next().flatten()
+                // One too large to read has no condition to write it on.
+                match read.next().flatten() {
+                    Some(Row::Whole(row)) => Some(row),
+                    _ => None,
+                }
             } else {
                 None
             };
@@ -693,6 +1180,205 @@ mod tests {
             )));
             assert!(found.contains(&(vec!["z".to_owned()], vec![None])));
         }
+        Ok(())
+    }
+
+    /// A service of small answers whose every parameter may go as D1's
+    /// adapter sends it: text, and the statement turning it back.
+    #[derive(Debug)]
+    struct Paged {
+        connection: std::rc::Rc<rusqlite::Connection>,
+        d1: bool,
+    }
+
+    impl Transport for Paged {
+        fn send(&self, request: &Json) -> Result<(bool, Json), String> {
+            let words = |err: rusqlite::Error| format!("{err}: {request}");
+            let (sql, params) = if self.d1 {
+                crate::d1::translate(request)?
+            } else {
+                let sql = request["sql"].as_str().unwrap_or("").to_owned();
+                (
+                    sql,
+                    request["params"].as_array().cloned().unwrap_or_default(),
+                )
+            };
+            let params = params.iter().map(|param| match param {
+                Json::Number(n) => n.as_i64().map_or_else(
+                    || rusqlite::types::Value::Real(n.as_f64().unwrap_or(0.0)),
+                    rusqlite::types::Value::Integer,
+                ),
+                Json::String(text) => rusqlite::types::Value::Text(text.clone()),
+                Json::Object(tagged) if tagged["$type"] == "bigint" => {
+                    let digits = tagged["$value"].as_str().unwrap_or("");
+                    rusqlite::types::Value::Integer(digits.parse().unwrap_or(0))
+                }
+                Json::Object(tagged) => rusqlite::types::Value::Blob(
+                    smugglr_core::hex::unbase64(tagged["$value"].as_str().unwrap_or(""))
+                        .unwrap_or_default(),
+                ),
+                _ => rusqlite::types::Value::Null,
+            });
+            let mut prepared = self.connection.prepare(&sql).map_err(words)?;
+            let width = prepared.column_count();
+            let rows = prepared
+                .query_map(rusqlite::params_from_iter(params), |row| {
+                    (0..width)
+                        .map(|i| {
+                            Ok(match row.get::<_, rusqlite::types::Value>(i)? {
+                                rusqlite::types::Value::Integer(n) => json!(n),
+                                rusqlite::types::Value::Text(text) => json!(text),
+                                _ => Json::Null,
+                            })
+                        })
+                        .collect::<rusqlite::Result<Vec<Json>>>()
+                })
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                .map_err(words)?;
+            Ok((true, json!({ "rows": rows })))
+        }
+    }
+
+    /// Values that sort by their type, look like another's, or are alike to a
+    /// collation and not to another.
+    const VALUES: &[&str] = &[
+        "NULL",
+        "NULL",
+        "''",
+        "'a'",
+        "'A'",
+        "'a '",
+        "'a  '",
+        "'b'",
+        "'B'",
+        "'ab'",
+        "'aB'",
+        "'Z'",
+        "'it''s'",
+        "'\u{e9}'",
+        "'\u{c9}'",
+        "'\u{1f980}'",
+        "'1'",
+        "'12'",
+        "'012'",
+        "'1.0'",
+        "'1e3'",
+        "' 7'",
+        "'-5'",
+        "'9223372036854775807'",
+        "'9223372036854775808'",
+        "0",
+        "1",
+        "-1",
+        "2",
+        "12",
+        "50",
+        "1000",
+        "9007199254740993",
+        "9223372036854775807",
+        "9223372036854775806",
+        "-9223372036854775808",
+        "0.5",
+        "1.5",
+        "-0.1",
+        "0.1",
+        "0.30000000000000004",
+        "0.3",
+        "1e300",
+        "-1e300",
+        "5e-324",
+        "9007199254740992.0",
+        "9.223372036854775807e18",
+        "X''",
+        "X'00'",
+        "X'61'",
+        "X'3132'",
+        "X'FF'",
+        "X'0061'",
+    ];
+
+    /// Tables of every kind of key SQLite allows, some thousand of them made
+    /// by rule, each give the same rows in pages as in one answer, asked as
+    /// HTTP-SQL and libSQL are and as D1 is. A table where two rows have one
+    /// key, both holding NULL, may be refused instead, never given in part.
+    #[test]
+    #[allow(clippy::too_many_lines)] // One rule, top to bottom.
+    fn every_key_gives_the_same_rows_in_pages() -> Result<(), Error> {
+        let mut state = 0x2026_1229_u64;
+        let mut next = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            usize::try_from(state >> 33).unwrap_or_default() % below
+        };
+        let (mut read, mut refused) = (0, 0);
+        for made in 0..1_500 {
+            let columns = 1 + next(3);
+            let mut declared = Vec::new();
+            let mut key = Vec::new();
+            for i in 0..columns {
+                let kind = ["", "TEXT", "INTEGER", "REAL", "NUMERIC", "BLOB"][next(6)];
+                let collate = ["", "", "COLLATE NOCASE", "COLLATE RTRIM"][next(4)];
+                declared.push(format!("k{i} {kind} {collate}"));
+                let own = ["", "", "", "COLLATE BINARY", "COLLATE NOCASE"][next(5)];
+                let order = ["", "", "DESC"][next(3)];
+                key.push(format!("k{i} {own} {order}"));
+            }
+            // The key's columns in another order than the table's.
+            key.rotate_left(next(columns));
+            let without = ["", "", "WITHOUT ROWID"][next(3)];
+            let mut sql = vec![format!(
+                "CREATE TABLE t ({}, n INTEGER, PRIMARY KEY ({})) {without}",
+                declared.join(", "),
+                key.join(", ")
+            )];
+            sql.extend((0..60).map(|n| {
+                let values: Vec<&str> = (0..columns).map(|_| VALUES[next(VALUES.len())]).collect();
+                format!("INSERT INTO t VALUES ({}, {n})", values.join(", "))
+            }));
+            let connection =
+                rusqlite::Connection::open_in_memory().map_err(|source| Error::Sqlite {
+                    address: "made".to_owned(),
+                    source,
+                })?;
+            for sql in &sql {
+                // A row the table does not take is not in it.
+                let _ = connection.execute_batch(sql);
+            }
+            let connection = std::rc::Rc::new(connection);
+            for d1 in [false, true] {
+                let service = |most| -> Result<HttpSql, Error> {
+                    let service = Paged {
+                        connection: std::rc::Rc::clone(&connection),
+                        d1,
+                    };
+                    Ok(HttpSql::through("made", Box::new(service)).max_answer(most))
+                };
+                let mut whole = service(None)?;
+                let table = whole.tables()?.remove(0);
+                let mut want = whole.hashes(&table)?;
+                want.sort();
+                let keys: std::collections::BTreeSet<_> =
+                    want.iter().map(|(key, _)| key.clone()).collect();
+                match service(Some(1_800))?.hashes(&table) {
+                    Ok(mut found) => {
+                        found.sort();
+                        assert_eq!(found, want, "{made}, D1 {d1}: {}", sql[0]);
+                        read += 1;
+                    }
+                    Err(err) => {
+                        assert!(
+                            keys.len() < want.len(),
+                            "{made}, D1 {d1}: {err}: {}",
+                            sql[0]
+                        );
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        println!("{read} read alike, {refused} refused");
+        assert!(read > 2_500, "{read} read, {refused} refused");
         Ok(())
     }
 

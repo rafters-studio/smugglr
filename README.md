@@ -139,7 +139,7 @@ op run --environment=<id> -- smugglr sync ./shop.db d1://shop
 
 Before it reads a row, smugglr checks that both places hold the same tables with the same columns. A difference stops the run and writes nothing. Tables a sync should not touch in a shared database go in the config's `ignore` list, and the check skips them. `sqlite_*` and D1's `_cf_*` tables are ignored without being listed. `--table` limits which tables move, not which are checked.
 
-D1 refuses any query whose result is over 50 MB, and smugglr reads each table of a D1 database in one query. A table whose rows come to more than 50 MB of text stops the sync with D1's own message, `D1 query result exceeded the maximum response size limit of 50 MB`, exit 3, and nothing is written. Until smugglr reads D1 in pages, put such a table in the config's `ignore` list and move it another way.
+A service gives only so much in one answer: 50 MB from D1. A table that fits is read in one request; one that does not is read in pages by its primary key, so no table is too big to sync for its size. An answer still refused as too large is asked for again in smaller parts. A row that fits no answer by itself is refused and named in the record, and every other row moves. The rows of a table read in pages are counted before and after, and a row the pages did not give is looked up before it is taken for deleted; if the place still holds it, or the count says rows are missing, the run stops with exit 3 and writes nothing. That is also what happens to such a table when two of its rows share a key that holds `NULL`. `max_answer` in the config sets another limit.
 
 A sync writes rows parents before children, then deletes them children before parents. A parent's deletes wait while a table that references it is not synced in full by the run: left out by `--table`, stopped, or holding a row refused or read back different. Its rows may not have moved yet, and a cascade in the other place would take them. The record names the held rows and the tables they wait for, the run is not done, and the first run that syncs those tables makes the deletes. A row the run would write into a place that enforces foreign keys, referencing a row that place does not hold and the run does not write there, stops by name instead of being refused: most often its parent was deleted there while the other place pointed the row at it. Put the parent back where it was deleted, or delete the row or point it at a row both places hold, and the next run is done. One change needs the other order: a row in a table that foreign keys reference is deleted and its `UNIQUE` value given to another row, new or old, both since the last sync. The other place still holds the deleted row, refuses the value with `UNIQUE constraint failed`, exit 4, and so does every run after it. In the place that changed, give the row that now holds the value a temporary one and sync; then set the value back and sync again. Syncing between the delete and the reuse avoids it.
 
@@ -168,6 +168,17 @@ smugglr sync: too much
   Too much for one sync: 2 rows, 44 B in 1 table.
   Move it with: smugglr stash ./laptop/shop.db <dir> --key-file <path> --node <name> --whole, then smugglr retrieve ./server/shop.db <dir> --key-file <path> --node <name>
 ```
+
+`max_answer` sets the most one answer of a service may carry, written as `max_wire` is, in place of the limit smugglr knows for it: for every service at the top of the file, for one under its address as the command line names it. Without it, D1's is 50 MB, and a service at an `https://` address is asked for a whole table until it refuses one.
+
+```toml
+max_answer = "20 MB"
+
+[places."d1://shop"]
+max_answer = "5 MB"
+```
+
+With `max_answer` set, the service adds up a read's bytes before it answers, so it reads those rows twice, and one that bills by rows read bills for both. A size that cannot be read is a usage error, exit 2.
 
 ### Dates in the steering column
 

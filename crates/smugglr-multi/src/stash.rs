@@ -77,6 +77,8 @@ pub fn stash(
         }
         let empty = Vec::new();
         if !whole {
+            let gone = before.keys().filter(|key| !now.contains_key(*key));
+            place.confirm_gone(table, &gone.cloned().collect::<Vec<_>>())?;
             for (key, hash) in &before {
                 if !now.contains_key(key) {
                     changes.push((key.clone(), Some(*hash), None, &empty));

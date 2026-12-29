@@ -181,9 +181,11 @@ pub struct Record {
     pub refused: Vec<Refused>,
 }
 
-/// A row not moved because one of its values was over the value limit: the
-/// row, the value's column and bytes, the limit and the place whose limit it
-/// passed (FR-SMUGGLR-071).
+/// A row not moved because one of its values was over the value limit, or
+/// because the row does not fit one answer of its service: the row, the
+/// value's column and bytes, the limit and the place whose limit it passed
+/// (FR-SMUGGLR-071). When the value's bytes are not over the limit, it is the
+/// row that did not fit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refused {
     /// The row's table.
@@ -240,6 +242,20 @@ impl Refused {
 
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.bytes <= self.limit {
+            // The value fits, and its row does not.
+            return write!(
+                f,
+                "refused: {} {}: the row, with a value of {} bytes in {}, does not fit one answer, \
+                 at most {} bytes from {}",
+                printable(&self.table),
+                keys(std::slice::from_ref(&self.key)),
+                self.bytes,
+                printable(&self.column),
+                self.limit,
+                printable(&self.place)
+            );
+        }
         write!(
             f,
             "refused: {} {}: a value of {} bytes in {} is over the value limit of {} bytes \

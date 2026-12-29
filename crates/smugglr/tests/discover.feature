@@ -1,5 +1,5 @@
 # Generated from the legion requirement. Do not hand-edit this file.
-# FR-SMUGGLR-085 rev 3 holds the --discover scenarios.
+# FR-SMUGGLR-085 rev 4 holds the --discover scenarios.
 Feature: smugglr sync --discover says what two places are and what a sync would meet
 
   @criterion-01a1b3a8-880c-7682-8bd1-4cdb859dbf81 @module-smugglr
