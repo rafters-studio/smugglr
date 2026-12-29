@@ -75,7 +75,7 @@ const binary = smugglr();
 const work = mkdtempSync(path.join(tmpdir(), 'hono-multi-'));
 const env = {
   ...process.env,
-  PATH: `${path.dirname(binary)}${path.delimiter}${process.env.PATH}`,
+  PATH: [path.dirname(binary), path.join(example, 'node_modules/.bin'), process.env.PATH].join(path.delimiter),
   TOKEN: 'a-token',
   WRANGLER_SEND_METRICS: 'false',
 };
@@ -88,7 +88,9 @@ const started = [];
 // Starts a `wrangler dev` command on a free port, with its bucket in a folder
 // of its own, and gives the address it says it is ready on.
 function start(command) {
-  const dev = spawn('bash', ['-c', `exec ${command} --port 0 --persist-to "$STATE" --show-interactive-dev-session=false`], {
+  // Not through pnpm: the signal that stops it must reach wrangler itself.
+  const direct = command.replace(/^pnpm exec /, '');
+  const dev = spawn('bash', ['-c', `exec ${direct} --port 0 --persist-to "$STATE" --show-interactive-dev-session=false`], {
     cwd: example,
     env: { ...inFolder('.'), STATE: path.join(work, `state-${started.length}`) },
     stdio: ['ignore', 'pipe', 'pipe'],
