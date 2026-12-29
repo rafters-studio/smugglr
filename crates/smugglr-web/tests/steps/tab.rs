@@ -1351,3 +1351,48 @@ fn rejects_waiting_at_close(web: &Web) -> Result<(), String> {
         Err(format!("the calls waiting at close(): {waiting}"))
     }
 }
+
+/// When the worker cannot close the database, `close()` rejects with its
+/// reason, and the calls waiting on the tab and later ones reject too (#740).
+#[test]
+fn a_close_that_fails_leaves_no_call_waiting() -> Result<(), String> {
+    let web = Web::default();
+    rejects_when_close_fails(&web).inspect_err(|_| web.tell())
+}
+
+fn rejects_when_close_fails(web: &Web) -> Result<(), String> {
+    web.start(ROWS)?;
+    let browser = web.browser()?;
+    // The worker is asked, for the close, to run SQL it refuses.
+    browser.eval(
+        0,
+        "void (window.Worker = class extends Worker {
+           postMessage(asked) {
+             super.postMessage(asked.op === 'close' ? { ...asked, op: 'exec', args: ['no close'] } : asked);
+           }
+         })",
+    )?;
+    web.open(0)?;
+    two_syncs_wait(&browser)?;
+    let calls = browser.eval(
+        0,
+        "(async () => {
+           const closed = await ended(tab.close());
+           return [closed, ...(await Promise.all([...waiting, ended(tab.query('SELECT 1'))]))];
+         })()",
+    )?;
+    let calls = calls.as_array().map(Vec::as_slice).unwrap_or_default();
+    match calls {
+        [closed, others @ ..]
+            if closed
+                .as_str()
+                .is_some_and(|why| why.contains("near \"no\""))
+                && others == vec![json!(CLOSED); 3] =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "close(), two waiting calls and a later one: {calls:?}"
+        )),
+    }
+}
