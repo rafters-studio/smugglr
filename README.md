@@ -320,6 +320,10 @@ $ smugglr sync laptop/shop.db server/shop.db 2>&1 | sed "s#$PWD#.#g"
 
 The exit code of that run, taken from the binary and not the pipe, was 2.
 
+## In a web app
+
+A web app can use smugglr through [`@smugglr/web`](packages/web/README.md): a browser tab gets a SQLite database of its own, and syncs it with an endpoint the app names. [`@smugglr/zustand`](packages/zustand/README.md) and [`@smugglr/nanostores`](packages/nanostores/README.md) make a store a view on a table of the tab's database.
+
 ## A large first sync
 
 `smugglr stash` writes rows into a signed blob in a directory; `smugglr retrieve` applies the blob at the other place. Both sides share one key file of 64 hex digits (`openssl rand -hex 32 > shop.key`) and name themselves with `--node`.

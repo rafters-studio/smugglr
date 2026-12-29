@@ -140,3 +140,30 @@ jobs:
           for crate in smugglr-core smugglr-place smugglr-memory smugglr-sync smugglr-multi smugglr-mesh smugglr-web smugglr; do
             publish_crate "$crate"
           done
+
+  # The three browser packages. npm trusted publishing knows this workflow by
+  # its file name, and takes only a GitHub-hosted runner.
+  publish-npm:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      # @smugglr/web's prepack builds its engine, optimized, with wasm-pack.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # No registry-url: it writes a token setting to .npmrc, and there is no
+      # token.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - run: pnpm install --frozen-lockfile
+      - name: Publish packages
+        run: bash .github/publish-npm.sh
