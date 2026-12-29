@@ -243,17 +243,11 @@ fn holds_text_only(declared: &str) -> bool {
             .any(|kind| declared.contains(kind))
 }
 
-/// [`quoted_rows`], for only the rows with a value in one of `columns` that
+/// The condition that finds the rows with a value in one of `columns` that
 /// [`at_or_past`] finds, and those with a value in none of them, which no
 /// moment says anything of. `indexed` when an index begins with each of
 /// `columns`: one without has every row read, whatever the others have.
-pub(crate) fn quoted_rows_from(
-    table: &Table,
-    limit: u64,
-    columns: &[String],
-    from: Moment,
-    indexed: bool,
-) -> String {
+pub(crate) fn from(table: &Table, columns: &[String], from: Moment, indexed: bool) -> String {
     let past: Vec<String> = columns
         .iter()
         .map(|column| {
@@ -266,18 +260,124 @@ pub(crate) fn quoted_rows_from(
         .iter()
         .map(|column| format!("{} IS NULL", ident(column)))
         .collect();
-    format!(
-        "{} WHERE {} OR ({})",
-        quoted_rows(table, limit),
-        past.join(" OR "),
-        empty.join(" AND ")
-    )
+    format!("{} OR ({})", past.join(" OR "), empty.join(" AND "))
 }
 
 /// The `quote()` text of each of `columns`, for every row of the table.
 pub(crate) fn values(table: &Table, columns: &[String]) -> String {
     format!("SELECT {} FROM {}", quoted(columns), ident(&table.name))
 }
+
+/// Each row's key columns' `quote()` text, then that of each of `columns`.
+pub(crate) fn keyed(table: &Table, columns: &[String]) -> String {
+    quoted(&[table.key.as_slice(), columns].concat())
+}
+
+/// The first `rows` rows in key order, only those `filter` finds and only
+/// those past the key `after`, whose columns are parameters `?1` onward.
+pub(crate) fn page(
+    table: &Table,
+    cells: &str,
+    filter: Option<&str>,
+    after: Option<&crate::Key>,
+    rows: u64,
+) -> String {
+    let past = after.map(|after| past(&table.key, after));
+    let conditions: Vec<String> = filter
+        .map(str::to_owned)
+        .into_iter()
+        .chain(past)
+        .map(|condition| format!("({condition})"))
+        .collect();
+    let conditions = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
+    format!(
+        "SELECT {cells} FROM {}{conditions} ORDER BY {} LIMIT {rows}",
+        ident(&table.name),
+        in_order(&table.key).join(", ")
+    )
+}
+
+/// What a key is sorted by: its columns, as an index on it has them, and then
+/// each again byte by byte, since a key may tell apart two values its
+/// columns' own collation does not (`id TEXT COLLATE NOCASE, PRIMARY KEY (id
+/// COLLATE BINARY)`).
+fn in_order(key: &[String]) -> Vec<String> {
+    let columns = key.iter().map(|column| ident(column));
+    let bytes = key
+        .iter()
+        .map(|column| format!("{} COLLATE BINARY", ident(column)));
+    columns.chain(bytes).collect()
+}
+
+/// How many rows `table` has, or how many `filter` finds.
+pub(crate) fn count(table: &Table, filter: Option<&str>) -> String {
+    let filter = filter.map_or_else(String::new, |filter| format!(" WHERE {filter}"));
+    format!("SELECT count(*) FROM {}{filter}", ident(&table.name))
+}
+
+/// The row's key is past `after`, as [`in_order`] sorts them: a comparison
+/// of all its columns at once, which an index on the key answers. That
+/// compares nothing with NULL, which SQLite allows in a key and sorts first,
+/// so a key that holds one is compared column by column.
+///
+/// The `+` leaves a parameter without an affinity. D1's adapter sends each as
+/// text in a `CAST`, whose affinity SQLite would give the column's own value
+/// first: the text `'12'` in a column of no type would be compared as 12, and
+/// be passed over.
+fn past(key: &[String], after: &crate::Key) -> String {
+    let columns = in_order(key);
+    let params: Vec<String> = (0..columns.len())
+        .map(|i| format!("+?{}", i % key.len() + 1))
+        .collect();
+    if !after.iter().any(|value| value == "NULL") {
+        return format!("({}) > ({})", columns.join(", "), params.join(", "));
+    }
+    let further = |i: usize| {
+        let word = if after[i % key.len()] == "NULL" {
+            "IS NOT"
+        } else {
+            ">"
+        };
+        format!("{} {word} {}", columns[i], params[i])
+    };
+    let alike = |i: usize| format!("{} IS {}", columns[i], params[i]);
+    (0..columns.len())
+        .map(|i| {
+            let each: Vec<String> = (0..i).map(alike).chain([further(i)]).collect();
+            each.join(" AND ")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// The rows of `sql`, `width` columns of `quote()` text, only when they take
+/// at most `room` bytes of JSON together: each row's columns come after those
+/// bytes, and one row of the bytes and NULLs says there are no rows or they
+/// take more. So a service that would answer with any size never does.
+pub(crate) fn within(sql: &str, width: usize, room: u64) -> String {
+    // Named, so an answer that lists its columns does not repeat each one's
+    // whole expression.
+    let names: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
+    let bytes: Vec<String> = names
+        .iter()
+        .map(|name| format!("length(CAST(json_quote({name}) AS BLOB)) + {CELL}"))
+        .collect();
+    format!(
+        "WITH p({}) AS NOT MATERIALIZED ({sql}) SELECT s.n, p.* FROM \
+         (SELECT coalesce(sum({ROW} + {}), 0) AS n FROM p) AS s LEFT JOIN p ON s.n <= {room}",
+        names.join(", "),
+        bytes.join(" + ")
+    )
+}
+
+/// What an answer may carry around each value, such as libSQL's
+/// `{"type":"text","value":},`, and around each row.
+pub(crate) const CELL: u64 = 32;
+pub(crate) const ROW: u64 = 32;
 
 /// One column's `quote()` text, by key, as [`quoted_within`] gives it.
 pub(crate) fn value(table: &Table, column: &str, limit: u64) -> String {
@@ -311,11 +411,15 @@ pub(crate) fn hex_hashes(table: &Table, limit: u64) -> String {
 /// where the rows live.
 pub(crate) fn quoted_rows(table: &Table, limit: u64) -> String {
     format!(
-        "SELECT {}, {} FROM {}",
-        quoted(&table.key),
-        quoted_within(table, limit),
+        "SELECT {} FROM {}",
+        keyed_rows(table, limit),
         ident(&table.name)
     )
+}
+
+/// What [`quoted_rows`] selects.
+pub(crate) fn keyed_rows(table: &Table, limit: u64) -> String {
+    format!("{}, {}", quoted(&table.key), quoted_within(table, limit))
 }
 
 /// Each row's key columns' `quote()` text, then the bytes of all its
@@ -586,7 +690,7 @@ mod tests {
         );
     }
 
-    /// The keys of the rows [`quoted_rows_from`] finds past `cursor` in
+    /// The keys of the rows [`from`](super::from) finds past `cursor` in
     /// `rows` of a table `notes (id, <columns>)`, each column `indexed` or
     /// not, and how SQLite finds them.
     #[cfg(feature = "native")]
@@ -616,7 +720,11 @@ mod tests {
             self_keyed: false,
         };
         let from = Moment::read(cursor, None).ok_or("the cursor is no date")?;
-        let sql = super::quoted_rows_from(&table, 1 << 20, &table.columns[1..], from, indexed);
+        let sql = format!(
+            "{} WHERE {}",
+            quoted_rows(&table, 1 << 20),
+            super::from(&table, &table.columns[1..], from, indexed)
+        );
         let text = |sql: &str, column: usize| -> rusqlite::Result<Vec<String>> {
             connection
                 .prepare(sql)?

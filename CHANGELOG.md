@@ -25,6 +25,24 @@ run said "done" and exited 0.
 
 - The README says what happens to a value over 2 MB, and what `max_value` does
   (#755).
+- A service's table that does not fit one answer is read in pages by its
+  primary key, on either engine (#750). A D1 table over 50 MB used to stop the
+  sync with D1's own error; it now syncs. A table that fits is read in one
+  request, as before. The run stops, naming the table, when a row does not fit
+  one answer by itself, or when the pages do not give as many rows as the table
+  holds before and after, three times over.
+- `max_answer` in the config sets the most one answer of a service may carry,
+  written as `max_wire` is, for every service or for one under
+  `[places."<address>"]`, in place of the limit smugglr knows for it (#750).
+
+### Changed
+
+- `--discover` no longer calls a D1 table over 50 MB blocking, and its JSON no
+  longer has `table_limit` (#750).
+- For programs that use the crates: `Transport::table_limit` is now
+  `answer_limit`, `Place::table_limit` is gone, `Place` gains `read_in_pages`,
+  with a default, and `migratr::Request` and `Config` have a `max_answer`
+  (#750).
 
 ## [0.6.7] - 2026-12-29
 

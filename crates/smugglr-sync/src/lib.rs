@@ -5,6 +5,8 @@
 
 mod engine_2jz_gte;
 mod last_sync;
+#[cfg(test)]
+mod pages;
 mod shape;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};

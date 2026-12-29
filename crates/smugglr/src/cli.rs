@@ -246,18 +246,20 @@ fn sync_once(command: &Sync) -> ExitCode {
 }
 
 fn sync_run(command: &Sync) -> ExitCode {
-    // The tables to ignore, max_wire, max_value and the steering columns come
-    // from the config, never from a flag.
+    // The tables to ignore, max_wire, max_value, max_answer and the steering
+    // columns come from the config, never from a flag.
     let mut options = command.options.clone();
     let dir = options
         .config_dir
         .clone()
         .or_else(smugglr_memory::config_dir);
     let mut settings = smugglr::config::Migratr::default();
+    let mut max_answer = smugglr::config::MaxAnswer::default();
     if let Some(dir) = &dir {
         match Config::load(dir) {
             Ok(config) => {
                 settings = config.migratr;
+                max_answer = config.max_answer;
                 options.ignore = config.ignore;
                 options.max_wire = config.max_wire;
                 options.max_value = config.max_value;
@@ -276,8 +278,9 @@ fn sync_run(command: &Sync) -> ExitCode {
     if command.discover {
         return crate::discover::run(source, target, &options.ignore, command.json);
     }
-    let places =
-        smugglr_place::open(source).and_then(|source| Ok((source, smugglr_place::open(target)?)));
+    let places = max_answer
+        .open(source)
+        .and_then(|source| Ok((source, max_answer.open(target)?)));
     let (mut source, mut target) = match places {
         Ok(places) => places,
         Err(err) => return usage(&err.to_string()),
@@ -293,6 +296,7 @@ fn sync_run(command: &Sync) -> ExitCode {
             dir: migrations,
             safe: settings.safe != Some(false),
             options,
+            max_answer,
         };
         drop((source, target));
         return carry_command(&request, command.json);

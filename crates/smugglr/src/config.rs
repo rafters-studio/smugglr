@@ -16,8 +16,11 @@
 //! outbox holds, in bytes or text like `max_wire`, and `peers`, hosts a
 //! mesh node announces itself to on a network that carries no broadcast
 //! (FR-SMUGGLR-078); and `max_value`, the largest value a row may hold to
-//! move, in bytes or text like `max_wire` (FR-SMUGGLR-071); and `[migratr]`,
-//! its `dir` of migrations and whether it is `safe` (FR-SMUGGLR-083). Other
+//! move, in bytes or text like `max_wire` (FR-SMUGGLR-071); and
+//! `max_answer`, the most one answer of a service may carry, written the same
+//! way, for every service or, under `[places."<address>"]`, for the one at
+//! that address, in place of the limit smugglr knows of the service; a table
+//! that takes more is read in pages (FR-SMUGGLR-071); and `[migratr]`, its `dir` of migrations and whether it is `safe` (FR-SMUGGLR-083). Other
 //! settings are left alone, `last_sync` among them: the 2jz-gte engine reads
 //! and writes it (FR-SMUGGLR-087).
 
@@ -28,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use smugglr_core::steering::{Format, Steering};
+use smugglr_place::Place;
 
 /// The config file's name in smugglr's config directory.
 pub const FILE: &str = "config.toml";
@@ -53,6 +57,8 @@ pub struct Config {
     pub peers: Vec<String>,
     /// The largest value a row may hold to move; `None` when not set, 2 MB.
     pub max_value: Option<u64>,
+    /// The most one answer of a service may carry.
+    pub max_answer: MaxAnswer,
     /// The most a wazzup is answered with before it is too much; `None`
     /// when not set, 8 MB.
     pub mesh_wire: Option<u64>,
@@ -63,6 +69,29 @@ pub struct Config {
     pub migratr: Migratr,
     /// The engine a sync runs on; `None` when not set, s50.
     pub engine: Option<smugglr_sync::Engine>,
+}
+
+/// The most bytes one answer of a service may carry, for every service and
+/// by a service's address; where neither is set, the service's own limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MaxAnswer {
+    all: Option<u64>,
+    places: BTreeMap<String, u64>,
+}
+
+impl MaxAnswer {
+    /// Opens the place at `address`, as [`smugglr_place::open`] does, a
+    /// service with the limit set for it.
+    ///
+    /// # Errors
+    /// As [`smugglr_place::open`].
+    pub fn open(&self, address: &str) -> Result<Box<dyn Place>, smugglr_place::Error> {
+        if smugglr_place::file_path(address).is_some() {
+            return smugglr_place::open(address);
+        }
+        let most = self.places.get(address).copied().or(self.all);
+        Ok(Box::new(smugglr_place::service(address)?.max_answer(most)))
+    }
 }
 
 /// The `[migratr]` section.
@@ -83,6 +112,9 @@ struct File {
     max_wire: Option<toml::Value>,
     backpressure: Option<toml::Value>,
     max_value: Option<toml::Value>,
+    max_answer: Option<toml::Value>,
+    #[serde(default)]
+    places: BTreeMap<String, PlaceFile>,
     mesh_wire: Option<toml::Value>,
     stash_max: Option<toml::Value>,
     #[serde(default)]
@@ -103,6 +135,12 @@ struct File {
 struct TableFile {
     steering: Option<String>,
     format: Option<String>,
+}
+
+/// One place's settings as the file holds them.
+#[derive(Debug, Default, Deserialize)]
+struct PlaceFile {
+    max_answer: Option<toml::Value>,
 }
 
 /// Why the config could not be read.
@@ -170,6 +208,16 @@ fn parse(text: &str) -> Result<Config, Problem> {
     let max_wire = size("max_wire", file.max_wire)?;
     let backpressure = size("backpressure", file.backpressure)?;
     let max_value = size("max_value", file.max_value)?;
+    let mut max_answer = MaxAnswer {
+        all: size("max_answer", file.max_answer)?,
+        ..MaxAnswer::default()
+    };
+    for (address, settings) in file.places {
+        let name = format!("max_answer for {address}");
+        if let Some(most) = size(&name, settings.max_answer)? {
+            max_answer.places.insert(address, most);
+        }
+    }
     let mesh_wire = size("mesh_wire", file.mesh_wire)?;
     let stash_max = size("stash_max", file.stash_max)?;
     let engine = file
@@ -205,6 +253,7 @@ fn parse(text: &str) -> Result<Config, Problem> {
         backpressure,
         peers: file.peers,
         max_value,
+        max_answer,
         mesh_wire,
         stash_max,
         migratr: file.migratr,
@@ -340,6 +389,28 @@ mod tests {
         let max_value = |text| parse(text).ok().map(|config| config.max_value);
         assert_eq!(max_value("max_value = \"1 MB\""), Some(Some(1_000_000)));
         assert_eq!(max_value(""), Some(None));
+    }
+
+    #[test]
+    fn max_answer_is_read_for_every_service_and_for_one() -> Result<(), Problem> {
+        let config = parse(
+            "max_answer = \"5 MB\"\n[places.\"d1://shop\"]\nmax_answer = 2048\n\
+             [places.\"d1://other\"]\ncolour = \"blue\"\n",
+        )?;
+        assert_eq!(config.max_answer.all, Some(5_000_000));
+        let places = [("d1://shop".to_owned(), 2048)];
+        assert_eq!(config.max_answer.places, places.into());
+        for text in [
+            "max_answer = \"lots\"",
+            "[places.\"d1://shop\"]\nmax_answer = -1",
+        ] {
+            let refused = parse(text);
+            assert!(
+                matches!(&refused, Err(Problem::Setting(why)) if why.contains("max_answer")),
+                "{refused:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

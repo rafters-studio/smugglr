@@ -1,5 +1,6 @@
 # Generated from the legion requirement. Do not hand-edit this file.
 # FR-SMUGGLR-081 rev 3 holds the scenarios of a first sync's baseline.
+# FR-SMUGGLR-071 rev 15 holds the scenarios of a service's answers.
 Feature: one sync between two places, with places and memory as they are
 
   @criterion-01a14bed-7cc2-7a31-be37-6083dd3bd3e7 @module-places
@@ -219,3 +220,17 @@ Feature: one sync between two places, with places and memory as they are
     When the agent runs smugglr sync on them
     Then the record names the 2 MB value as over the limit, with the place
     And the target holds the small row
+
+  @criterion-01a2c3b3-ade7-7740-ae6a-1e6e9131479d @module-places
+  Scenario: a table larger than one answer syncs whole
+    Given a local file and a service whose answers are smaller than its table of notes
+    When the agent runs smugglr sync on them
+    Then the file holds every row of notes
+    And each row's hash is the same as when the table is read in one answer
+
+  @criterion-01a2c3b3-ade7-7740-ae6a-1e78a241f423 @module-places
+  Scenario: the config sets the most one answer carries
+    Given a service, and a config that sets max_answer for its address below what its table of notes needs
+    When the agent runs smugglr sync on them
+    Then no answer the service gave is larger than max_answer
+    And the file holds every row of notes

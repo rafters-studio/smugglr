@@ -163,13 +163,6 @@ pub trait Place {
         LOCAL_LIMIT
     }
 
-    /// The most bytes of a table's rows one result can carry from the
-    /// place: a table over it cannot be read whole (FR-SMUGGLR-085). None,
-    /// no limit, by default, as for a local file.
-    fn table_limit(&self) -> Option<u64> {
-        None
-    }
-
     /// Who the place is: its address by default, and for a hosted place
     /// what names it there, such as a D1 database's account and uuid
     /// (FR-SMUGGLR-085).
@@ -227,34 +220,22 @@ pub trait Place {
         columns: &[String],
         from: Moment,
     ) -> Result<Vec<(Key, [u8; 16], Vec<String>)>, Error> {
-        let width = table.key.len();
-        let at: Vec<usize> = columns
-            .iter()
-            .filter_map(|column| table.columns.iter().position(|c| c == column))
-            .collect();
-        // Asked of the place's schema, before the one statement that reads the
-        // table's rows: which question finds them fastest. Both find the same
-        // rows, so a service that refuses the PRAGMA is one with no index; a
-        // place that is gone says so when the rows are read.
-        let name = format!("'{}'", table.name.replace('\'', "''"));
-        let indexed = self
-            .select(queries::INDEXED, &[name])
-            .unwrap_or_default()
-            .concat();
-        let indexed = columns
-            .iter()
-            .all(|column| indexed.iter().any(|i| i.eq_ignore_ascii_case(column)));
-        let sql = queries::quoted_rows_from(table, self.value_limit(), columns, from, indexed);
+        let sql = format!(
+            "{} WHERE {}",
+            queries::quoted_rows(table, self.value_limit()),
+            from_filter(self, table, columns, from)
+        );
         Ok(self
             .select(&sql, &[])?
             .into_iter()
-            .map(|mut key| {
-                let row = key.split_off(width.min(key.len()));
-                let steering = at.iter().filter_map(|&at| row.get(at).cloned()).collect();
-                let row: Vec<&str> = row.iter().map(String::as_str).collect();
-                (key, smugglr_core::row_hash::row_hash(&row), steering)
-            })
+            .map(|row| hashed_from(table, columns, row))
             .collect())
+    }
+
+    /// Whether the last [`Place::hashes_from`] took several answers, so a row
+    /// written while it was read may be missing beside one written after it.
+    fn read_in_pages(&self) -> bool {
+        false
     }
 
     /// The `quote()` text of each row's values in `columns`, for every row of
@@ -306,6 +287,45 @@ pub trait Place {
     /// # Errors
     /// When the place cannot be written; nothing is then written.
     fn write(&mut self, table: &Table, changes: &[Change]) -> Result<Vec<Key>, Error>;
+}
+
+/// The condition [`Place::hashes_from`] asks `place` with.
+fn from_filter<P: Place + ?Sized>(
+    place: &mut P,
+    table: &Table,
+    columns: &[String],
+    from: Moment,
+) -> String {
+    // Asked of the place's schema, before the one statement that reads the
+    // table's rows: which question finds them fastest. Both find the same
+    // rows, so a service that refuses the PRAGMA is one with no index; a
+    // place that is gone says so when the rows are read.
+    let name = format!("'{}'", table.name.replace('\'', "''"));
+    let indexed = place
+        .select(queries::INDEXED, &[name])
+        .unwrap_or_default()
+        .concat();
+    let indexed = columns
+        .iter()
+        .all(|column| indexed.iter().any(|i| i.eq_ignore_ascii_case(column)));
+    queries::from(table, columns, from, indexed)
+}
+
+/// A row [`Place::hashes_from`] read, its key first: its key, its hash and
+/// its values in `columns`.
+fn hashed_from(
+    table: &Table,
+    columns: &[String],
+    mut key: Vec<String>,
+) -> (Key, [u8; 16], Vec<String>) {
+    let row = key.split_off(table.key.len().min(key.len()));
+    let steering = columns
+        .iter()
+        .filter_map(|column| table.columns.iter().position(|c| c == column))
+        .filter_map(|at| row.get(at).cloned())
+        .collect();
+    let row: Vec<&str> = row.iter().map(String::as_str).collect();
+    (key, smugglr_core::row_hash::row_hash(&row), steering)
 }
 
 /// Database addresses that name another engine.
