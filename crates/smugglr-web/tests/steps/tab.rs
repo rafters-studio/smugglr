@@ -1136,3 +1136,132 @@ fn syncs_in_foreign_key_order(web: &Web) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Makes `ended(call)` in a tab: what a call rejected with, or that it did
+/// not end within 10 seconds.
+const ENDED: &str = "window.ended = (call) => Promise.race([
+       call.then(() => 'resolved', (err) => String(err)),
+       new Promise((done) => setTimeout(() => done('still waiting'), 10_000)),
+     ]);";
+
+/// `open()` rejects, saying so, when its worker's script cannot be loaded
+/// (#736).
+#[test]
+fn open_rejects_when_its_worker_cannot_load() -> Result<(), String> {
+    let web = Web::default();
+    rejects_with_no_worker(&web).inspect_err(|_| web.tell())
+}
+
+fn rejects_with_no_worker(web: &Web) -> Result<(), String> {
+    // An app that serves the package's module and not its worker.
+    let app = web.folder()?.join("app");
+    let module = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/web/src/index.js");
+    std::fs::create_dir_all(app.join("web"))
+        .and_then(|()| std::fs::write(app.join("index.html"), "<!doctype html>"))
+        .and_then(|()| std::fs::copy(module, app.join("web/index.js")))
+        .map_err(|err| err.to_string())?;
+    web.app.set(app);
+    web.start("")?;
+    let why = web.browser()?.eval(
+        0,
+        &format!(
+            "(async () => {{
+               {ENDED}
+               const {{ open }} = await import('/web/index.js');
+               return ended(open({{ endpoint: '/endpoint' }}));
+             }})()"
+        ),
+    )?;
+    let want = format!(
+        "Error: the tab's worker could not be loaded: {}/web/worker.js",
+        web.standin()?.origin
+    );
+    if why == json!(want) {
+        Ok(())
+    } else {
+        Err(format!("open(): {why}"))
+    }
+}
+
+/// When the worker dies, every call waiting on it rejects, and every later
+/// one (#736).
+#[test]
+fn calls_reject_when_the_worker_dies() -> Result<(), String> {
+    let web = Web::default();
+    rejects_after_death(
+        &web,
+        |browser| browser.die(0, "out of order"),
+        "out of order",
+    )
+    .inspect_err(|_| web.tell())
+}
+
+/// A message from the worker that cannot be read answers no call, so it ends
+/// the worker as an error does (#736). The browser makes none on demand: the
+/// page fires the event.
+#[test]
+fn calls_reject_when_the_worker_cannot_be_read() -> Result<(), String> {
+    let web = Web::default();
+    let garble = |browser: &Browser| {
+        browser
+            .eval(
+                0,
+                "void worker.dispatchEvent(new MessageEvent('messageerror'))",
+            )
+            .map(drop)
+    };
+    rejects_after_death(&web, garble, "a message from it could not be read")
+        .inspect_err(|_| web.tell())
+}
+
+fn rejects_after_death(
+    web: &Web,
+    die: impl Fn(&Browser) -> Result<(), String>,
+    why: &str,
+) -> Result<(), String> {
+    web.start(ROWS)?;
+    let browser = web.browser()?;
+    browser.eval(
+        0,
+        "void (window.Worker = class extends Worker {
+           constructor(...args) {
+             super(...args);
+             window.worker = this;
+           }
+         })",
+    )?;
+    web.open(0)?;
+    // The page holds the lock a sync takes, so both syncs wait.
+    browser.eval(
+        0,
+        &format!(
+            "(async () => {{
+               {ENDED}
+               await new Promise((held) => {{
+                 navigator.locks.request('smugglr:app.db', () => {{
+                   held();
+                   return new Promise(() => {{}});
+                 }});
+               }});
+               window.waiting = [ended(tab.sync()), ended(tab.sync())];
+             }})()"
+        ),
+    )?;
+    die(&browser)?;
+    let waiting = browser.eval(0, "Promise.all(waiting)")?;
+    let later = browser.eval(
+        0,
+        "Promise.all([tab.query('SELECT 1'), tab.sync(), tab.close()].map(ended))",
+    )?;
+    for (calls, count) in [(&waiting, 2), (&later, 3)] {
+        let calls = calls.as_array().map(Vec::as_slice).unwrap_or_default();
+        let rejected = |call: &Json| {
+            call.as_str()
+                .is_some_and(|call| call.contains("the tab's worker died") && call.contains(why))
+        };
+        if calls.len() != count || !calls.iter().all(rejected) {
+            return Err(format!("waiting calls: {waiting}; later calls: {later}"));
+        }
+    }
+    Ok(())
+}

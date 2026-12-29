@@ -196,6 +196,12 @@ impl Browser {
         self.answer(id).map(drop)
     }
 
+    /// Throws an error with `words` in the worker of tab `tab`'s database.
+    pub(crate) fn die(&self, tab: usize, words: &str) -> Result<(), String> {
+        let id = self.send(json!({"op": "die", "tab": tab, "words": words}))?;
+        self.answer(id).map(drop)
+    }
+
     /// Clears the origin's data.
     pub(crate) fn clear(&self) -> Result<(), String> {
         let id = self.send(json!({"op": "clear"}))?;

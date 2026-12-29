@@ -7,6 +7,8 @@
 //   {"id", "op": "eval", "tab": n, "js": "<expression>"}  evaluates in tab n
 //     (opened at <origin>/ on first use) and answers its value;
 //   {"id", "op": "close", "tab": n}                        closes tab n;
+//   {"id", "op": "die", "tab": n, "words": "<why>"}        throws an error
+//     nothing catches in the worker of tab n's database;
 //   {"id", "op": "clear"}                                  clears the
 //     origin's data: every file in its origin private file system.
 // The browser opens no connection. On Windows one it opens is refused now and
@@ -126,6 +128,16 @@ const ops = {
     const page = await tab(n);
     tabs.delete(n);
     await page.close();
+    return null;
+  },
+  async die({ tab: n, words }) {
+    const page = await tab(n);
+    const worker = page.workers().find((one) => one.url().endsWith('/worker.js'));
+    await worker.evaluate((why) => {
+      setTimeout(() => {
+        throw new Error(why);
+      });
+    }, words);
     return null;
   },
   async clear() {
