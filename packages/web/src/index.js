@@ -59,10 +59,14 @@ export class Tab extends EventTarget {
     };
   }
 
-  // Ends the worker, and with it every call waiting on it and every later one,
-  // and hears no more table-changed.
   #die(why) {
     this.#dead = new Error(why);
+    this.#end();
+  }
+
+  // Ends the worker, and with it every call waiting on it and every later one,
+  // and hears no more table-changed.
+  #end() {
     this.#worker.terminate();
     this.#channel.close();
     for (const { reject } of this.#calls.values()) {
@@ -116,11 +120,18 @@ export class Tab extends EventTarget {
     return this.call('replay', change, multi);
   }
 
-  /** Closes the tab's database and its worker. */
+  /** Closes the tab's database and its worker; every other call from here on rejects. */
   async close() {
-    await this.call('close');
-    this.#channel.close();
-    this.#worker.terminate();
+    if (this.#dead) {
+      throw this.#dead;
+    }
+    const closing = this.call('close');
+    this.#dead = new Error("the tab's database is closed");
+    try {
+      await closing;
+    } finally {
+      this.#end();
+    }
   }
 }
 
