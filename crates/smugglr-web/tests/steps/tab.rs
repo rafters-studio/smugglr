@@ -1249,6 +1249,11 @@ fn rejects_after_death(
            constructor(...args) {
              super(...args);
              window.worker = this;
+             window.terminated = 0;
+           }
+           terminate() {
+             window.terminated += 1;
+             super.terminate();
            }
          })",
     )?;
@@ -1270,12 +1275,9 @@ fn rejects_after_death(
             return Err(format!("waiting calls: {waiting}; later calls: {later}"));
         }
     }
-    let started = Instant::now();
-    while browser.workers(0)? != json!(0) {
-        if started.elapsed() > Duration::from_secs(5) {
-            return Err("the dead tab's worker still runs".to_owned());
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    // The page counts it: when the browser reports a worker gone is a race.
+    if browser.eval(0, "window.terminated")? != json!(1) {
+        return Err("the dead tab's worker was not ended".to_owned());
     }
     // Another tab's sync tells the origin; the page itself hears it.
     let heard = browser.eval(

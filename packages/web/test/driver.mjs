@@ -9,8 +9,6 @@
 //   {"id", "op": "close", "tab": n}                        closes tab n;
 //   {"id", "op": "die", "tab": n, "words": "<why>"}        throws an error
 //     nothing catches in the worker of tab n's database;
-//   {"id", "op": "workers", "tab": n}                      answers how many
-//     workers hold a database in tab n;
 //   {"id", "op": "clear"}                                  clears the
 //     origin's data: every file in its origin private file system.
 // The browser opens no connection. On Windows one it opens is refused now and
@@ -142,9 +140,6 @@ const ops = {
       });
     }, words);
     return null;
-  },
-  async workers({ tab: n }) {
-    return holding(await tab(n)).length;
   },
   async clear() {
     const page = await context.newPage();
