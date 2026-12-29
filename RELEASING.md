@@ -23,6 +23,18 @@ The release PR sets the new version in `Cargo.toml` and in
 `packages/web/package.json`, `packages/zustand/package.json` and
 `packages/nanostores/package.json`. `cargo test` fails while one differs.
 
+Before the tag is pushed, run every example's test on the release commit:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --dir packages/web exec playwright install chromium-headless-shell
+pnpm examples
+```
+
+It runs each folder in `examples/` against the packages packed and the binary
+built from that commit, and fails if one fails or has no test. CI runs it on
+each pull request. Do not push the tag while it fails.
+
 ## First publish to crates.io: the operator's
 
 crates.io trusted publishing can only be configured for a crate that already

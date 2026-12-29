@@ -64,6 +64,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
 
+  # Every example's own test, against the packages packed and the binary built
+  # from this commit.
+  examples:
+    name: examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir packages/web exec playwright install --with-deps chromium-headless-shell
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm examples
+
   # One runner per target the installer serves, against the published release.
   install:
     name: install (${{ matrix.os }})

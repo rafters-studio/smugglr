@@ -23,6 +23,17 @@ tables are the same (`schema.sql`). The Worker names only those tables, and
 reads only the rows whose owner is the signed-in person. A write that touches
 another person's row, or gives a row another owner, is refused with 403.
 
+## Install
+
+An app installs the tab's side, and the engine its Worker uses, from npm:
+
+```console
+$ pnpm add @smugglr/web
+```
+
+This example itself runs against the package packed from this repository; see
+Run it locally.
+
 ## The place operations
 
 The tab names `POST /place`:
@@ -33,9 +44,15 @@ import { open } from '@smugglr/web';
 const tab = await open({
   endpoint: 'https://app.example/place',
   headers: { authorization: `Bearer ${session}` },
-  schema: SCHEMA,
+  schema: `
+    CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, body TEXT);
+    CREATE TABLE IF NOT EXISTS tags (owner TEXT NOT NULL, name TEXT NOT NULL, n INTEGER, PRIMARY KEY (owner, name));
+  `,
 });
 ```
+
+`schema` runs on each `open()`, and the tab's database is still there from the
+last page load, so it must be able to run again: `CREATE TABLE IF NOT EXISTS`.
 
 Each request is one place operation as JSON: `tables`, `hashes`, `rows`,
 `weights` or `write`. Rows travel as SQLite's `quote()` text, each row's hash
