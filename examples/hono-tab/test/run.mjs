@@ -1,29 +1,15 @@
-// Runs the example Worker locally (wrangler dev, with a local D1) and keeps
-// tabs built by @smugglr/web, packed from this repository, in step with it
-// in headless Chromium. Each check prints one line; any failure exits 1.
-//
-// Needs vendor/smugglr-web (`pnpm vendor`) and Playwright's Chromium, as
-// @smugglr/web's own tests do (`pnpm exec playwright install
-// chromium-headless-shell` in packages/web).
+// Keeps tabs built by @smugglr/web, packed from this repository, in step with
+// the example Worker, run locally, in headless Chromium. Each check prints
+// one line; any failure exits 1. ./worker.mjs says what it needs.
 
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { cpSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { KEY, start } from './worker.mjs';
 
 const example = fileURLToPath(new URL('..', import.meta.url));
-const vendor = path.join(example, 'vendor/smugglr-web');
-if (!existsSync(vendor)) {
-  throw new Error('vendor/smugglr-web is missing: run `pnpm vendor` first');
-}
-// @smugglr/web's own Playwright, so the example adds no browser dependency.
-const { chromium } = createRequire(path.join(example, '../../packages/web/package.json'))('playwright');
 
-const KEY = 'a1'.repeat(32);
 const SCHEMA = 'CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, body TEXT);' +
   'CREATE TABLE IF NOT EXISTS tags (owner TEXT NOT NULL, name TEXT NOT NULL, n INTEGER, PRIMARY KEY (owner, name));';
 const ROWS = [
@@ -36,81 +22,24 @@ const QUERY = {
   tags: 'SELECT quote(owner), quote(name), quote(n) FROM tags',
 };
 
-const work = mkdtempSync(path.join(tmpdir(), 'hono-tab-'));
-const persist = path.join(work, 'state');
-const assets = path.join(work, 'public');
-cpSync(path.join(example, 'test/public'), assets, { recursive: true });
-cpSync(vendor, path.join(assets, 'smugglr-web'), { recursive: true });
-
-const wrangler = (...args) =>
-  execFileSync('pnpm', ['exec', 'wrangler', ...args], { cwd: example, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const worker = await start({
+  schema: path.join(example, 'schema.sql'),
+  rows: ROWS,
+  layOut(assets) {
+    cpSync(path.join(example, 'test/public'), assets, { recursive: true });
+    cpSync(path.join(example, 'vendor/smugglr-web'), path.join(assets, 'smugglr-web'), { recursive: true });
+  },
+});
+const { origin, check } = worker;
 
 // The rows D1 holds, by the person who owns them, as quote() text.
-function d1(table, owner) {
-  const sql = `${QUERY[table]} WHERE owner = '${owner}' ORDER BY 1, 2`;
-  const out = wrangler('d1', 'execute', 'DB', '--local', '--persist-to', persist, '--json', '--command', sql);
-  return JSON.parse(out)[0].results.map((row) => Object.values(row));
-}
-
-const port = await new Promise((resolve) => {
-  const server = createServer().listen(0, '127.0.0.1', () => {
-    const { port } = server.address();
-    server.close(() => resolve(port));
-  });
-});
-const origin = `http://127.0.0.1:${port}`;
-
-wrangler('d1', 'execute', 'DB', '--local', '--persist-to', persist, '--file', 'schema.sql');
-wrangler('d1', 'execute', 'DB', '--local', '--persist-to', persist, '--command', ROWS);
-
-const dev = spawn(
-  'pnpm',
-  ['exec', 'wrangler', 'dev', '--ip', '127.0.0.1', '--port', String(port), '--persist-to', persist,
-    '--assets', assets, '--var', `SMUGGLR_KEY:${KEY}`, '--show-interactive-dev-session=false'],
-  { cwd: example, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WRANGLER_SEND_METRICS: 'false' } },
-);
-// Settles when wrangler says the Worker is ready, or that it will not be.
-const started = Promise.withResolvers();
-started.promise.catch(() => {}); // heard where it is awaited
-let log = '';
-const logged = (chunk) => {
-  log += chunk;
-  if (process.env.SMUGGLR_DEBUG) process.stderr.write(chunk);
-  if (log.includes('Ready on ')) started.resolve();
-  if (log.includes('Build failed')) started.reject(new Error(`wrangler dev did not start:\n${log}`));
-};
-dev.on('exit', () => started.reject(new Error(`wrangler dev did not start:\n${log}`)));
-dev.stdout.on('data', logged);
-dev.stderr.on('data', logged);
-
-const browser = await chromium.launch();
-let failed = false;
-const check = async (name, body) => {
-  try {
-    let timer;
-    const late = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`no answer in 120 s\n${log.slice(-4000)}`)), 120_000);
-    });
-    await Promise.race([body(), late]).finally(() => clearTimeout(timer));
-    console.log(`ok   ${name}`);
-  } catch (err) {
-    failed = true;
-    console.log(`FAIL ${name}\n     ${String(err?.message ?? err).split('\n').join('\n     ')}`);
-  }
-};
+const d1 = (table, owner) => worker.sql(`${QUERY[table]} WHERE owner = '${owner}' ORDER BY 1, 2`);
 
 try {
-  await started.promise;
-
-  // A fresh browser context: an origin whose tabs hold nothing yet.
+  const loaded = (p) => p.waitForFunction(() => window.web !== undefined);
   const page = async () => {
-    const context = await browser.newContext();
-    const p = await context.newPage();
-    if (process.env.SMUGGLR_DEBUG) {
-      p.on('console', (message) => process.stderr.write(`tab: ${message.text()}\n`));
-    }
-    await p.goto(`${origin}/`);
-    await p.waitForFunction(() => window.web !== undefined);
+    const p = await worker.page();
+    await loaded(p);
     return p;
   };
   const options = (name, extra = {}) => ({
@@ -138,7 +67,7 @@ try {
     // The page loads again: open() runs the schema on the tables it made.
     await p.evaluate(() => window.tab.close());
     await p.reload();
-    await p.waitForFunction(() => window.web !== undefined);
+    await loaded(p);
     await p.evaluate(async (o) => {
       window.tab = await window.web.open(o);
     }, options('first.db'));
@@ -150,8 +79,7 @@ try {
     assert.equal(response.status, 200, await response.clone().text());
     const blob = await response.text();
     // A row changed after the stash arrives with the sync that follows.
-    wrangler('d1', 'execute', 'DB', '--local', '--persist-to', persist, '--command',
-      "UPDATE notes SET body = 'changed after the stash' WHERE id = 'n2'");
+    worker.sql("UPDATE notes SET body = 'changed after the stash' WHERE id = 'n2'");
     const p = await page();
     const records = await p.evaluate(
       async ({ o, blob, multi }) => {
@@ -200,8 +128,6 @@ try {
     assert.equal(response.status, 401);
   });
 } finally {
-  await browser.close();
-  dev.kill();
-  rmSync(work, { recursive: true, force: true });
+  await worker.stop();
 }
-process.exit(failed ? 1 : 0);
+process.exit(worker.failed() ? 1 : 0);

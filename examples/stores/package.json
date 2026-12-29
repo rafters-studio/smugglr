@@ -1,0 +1,19 @@
+{
+  "name": "stores",
+  "private": true,
+  "type": "module",
+  "description": "A zustand store and a nanostores store, each a view on a table of a tab's database, kept in step with hono-tab's Worker.",
+  "license": "MIT",
+  "main": "src/stores.js",
+  "scripts": {
+    "vendor": "node test/vendor.mjs",
+    "test": "node test/run.mjs"
+  },
+  "dependencies": {
+    "@smugglr/nanostores": "link:./vendor/smugglr-nanostores",
+    "@smugglr/web": "link:../hono-tab/vendor/smugglr-web",
+    "@smugglr/zustand": "link:./vendor/smugglr-zustand",
+    "nanostores": "1.5.5",
+    "zustand": "5.1.1"
+  }
+}

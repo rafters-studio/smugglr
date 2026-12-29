@@ -1,5 +1,8 @@
 {
   "name": "smugglr-workspace",
   "private": true,
+  "scripts": {
+    "examples": "node examples/run.mjs"
+  },
   "packageManager": "pnpm@12.14.0"
 }
