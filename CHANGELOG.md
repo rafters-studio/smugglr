@@ -31,7 +31,7 @@ run said "done" and exited 0.
   request, as before. The run stops, naming the table, when a row does not fit
   one answer by itself, or when the pages do not give as many rows as the table
   holds before and after, three times over.
-- `max_answer` in the config sets the most one answer of a service may carry,
+- `max_answer` in the config sets the most one answer of a service may carry when rows are read,
   written as `max_wire` is, for every service or for one under
   `[places."<address>"]`, in place of the limit smugglr knows for it (#750).
 
