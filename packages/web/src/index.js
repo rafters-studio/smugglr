@@ -59,10 +59,12 @@ export class Tab extends EventTarget {
     };
   }
 
-  // Ends the worker, and with it every call waiting on it and every later one.
+  // Ends the worker, and with it every call waiting on it and every later one,
+  // and hears no more table-changed.
   #die(why) {
     this.#dead = new Error(why);
     this.#worker.terminate();
+    this.#channel.close();
     for (const { reject } of this.#calls.values()) {
       reject(this.#dead);
     }

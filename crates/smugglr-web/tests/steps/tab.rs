@@ -1263,5 +1263,29 @@ fn rejects_after_death(
             return Err(format!("waiting calls: {waiting}; later calls: {later}"));
         }
     }
-    Ok(())
+    let started = Instant::now();
+    while browser.workers(0)? != json!(0) {
+        if started.elapsed() > Duration::from_secs(5) {
+            return Err("the dead tab's worker still runs".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Another tab's sync tells the origin; the page itself hears it.
+    let heard = browser.eval(
+        0,
+        "(async () => {
+           events.length = 0;
+           const [ear, mouth] = [1, 2].map(() => new BroadcastChannel('smugglr:app.db'));
+           const told = new Promise((done) => { ear.onmessage = () => done(); });
+           mouth.postMessage({ type: 'table-changed', table: 'notes', keys: [[\"'n1'\"]] });
+           await told;
+           await new Promise((done) => setTimeout(done, 500));
+           return events;
+         })()",
+    )?;
+    if heard == json!([]) {
+        Ok(())
+    } else {
+        Err(format!("the dead tab fired table-changed: {heard}"))
+    }
 }
