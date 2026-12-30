@@ -78,7 +78,7 @@ const BARCODE_ANEW: &str = r#"{"up": [
     {"op": "drop_column", "table": "album", "column": {"name": "barcode", "type": "INTEGER", "unique": true}},
     {"op": "add_column", "table": "album", "column": {"name": "barcode", "type": "INTEGER"}}]}"#;
 /// One that every other table references.
-const NO_CODE: &str = r#"{"up": [{"op": "drop_column", "table": "artist",
+pub(crate) const NO_CODE: &str = r#"{"up": [{"op": "drop_column", "table": "artist",
     "column": {"name": "code", "type": "TEXT", "unique": true}}]}"#;
 
 const TABLES: [&str; 4] = ["artist", "album", "credit", "sale"];
@@ -503,7 +503,9 @@ fn the_laptop_ran_them(world: &World, carrying: &Carrying) -> Result<(), String>
     said(
         world,
         4,
-        "snapshot: ./.migratr/snapshots/laptop.smugglr.db\nThe local database ran [20261101000000, \
+        "snapshot: ./.migratr/snapshots/laptop.smugglr.db\nMigration 20261102000000_dear does not \
+         name the tables it changes, as raw SQL does not, so what it did to their rows could not be \
+         checked.\nThe local database ran [20261101000000, \
          20261102000000]. Check it, then run the command again to carry it to there.\n",
     )?;
     let laptop = carrying.laptop()?;

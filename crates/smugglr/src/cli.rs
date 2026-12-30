@@ -62,8 +62,11 @@ The first place named is the source, the second the target.
                            reaches a place. --migratr takes neither --watch nor
                            --table.
                            safe under [migratr], true by default, is the first
-                           sync, the snapshot, its verification and the
-                           comparison before a rebuild; false skips them.
+                           sync, the snapshot, its verification, a check that
+                           the migration changed no row of a table it does not
+                           name, and the comparison before a rebuild; false
+                           skips them. Raw SQL names no table, so a migration
+                           with it is not checked, and the run says so.
                            A rebuild does not lock the target: the app must not
                            write during a rebuild.
                            The snapshot, kept until the final sync is in step,

@@ -70,6 +70,28 @@ Feature: that migration goes wrong, and no row is lost
       | Cloudflare D1 |
       | a file        |
 
+  @module-smugglr
+  Scenario Outline: a migration that empties a table it does not name is stopped before it is carried
+    Given a shop whose albums have tracks, on a laptop and in <place>, in step
+    When she writes a migration that takes a column from a table others reference
+    And she carries
+    Then it stops and names the table that lost its rows, the place is as it was, and the snapshot is the way back
+    When she carries
+    Then it stops until the snapshot is put back, and nothing has changed
+    When she puts the snapshot back, and writes a migration with raw SQL in its place
+    And she carries
+    Then it says that one could not be checked, and the laptop has run it with every track
+    When she carries
+    Then both sides hold every track
+    When she turns safe off, and writes the migration again
+    And she carries
+    Then nothing is checked, and the laptop has run it
+
+    Examples:
+      | place         |
+      | Cloudflare D1 |
+      | a file        |
+
   @criterion-01a1aa82-c6d3-75d9-9c48-04cb0fae386f @module-smugglr
   Scenario Outline: a rebuild that would lose rows is refused before anything is dropped
     Given a parent table on a laptop and there, in step, and a rebuild of it with <trouble>

@@ -5,9 +5,9 @@ use rstest_bdd_macros::{given, then, when};
 use serde_json::json;
 
 use crate::a_migration_carried::{
-    ADD_TAG, BY_HAND, Carrying, FIRST, TAG, VISITS, a_laptop, as_the_laptop, configure, exec,
-    exec_there, ledger, migratr, place_address, printed, record, said, said_json, snapshot_path,
-    tables, write,
+    ADD_TAG, BY_HAND, Carrying, FIRST, NO_CODE, TAG, VISITS, a_laptop, as_the_laptop, configure,
+    exec, exec_there, ledger, migrations, migratr, place_address, printed, record, said, said_json,
+    snapshot_path, tables, write,
 };
 use crate::setup::{World, rows_of, sql_on};
 use crate::week_of_selling::waits;
@@ -306,6 +306,143 @@ fn it_names_the_version(world: &World, carrying: &Carrying) -> Result<(), String
          that migration's file. Nothing changed.\n",
     )?;
     carrying.unchanged()
+}
+
+// A migration that empties a table it does not name.
+
+/// migratr 0.3.0 rebuilds a table with the tables that reference it, and
+/// empties those that reference them (migratr #108): a fault it reports
+/// nothing of. With it mended, this story needs another.
+const TRACKS: &str = r#"{"up": [{"op": "create_table", "table": "track", "columns": [
+    {"name": "id", "type": "TEXT", "primary_key": 1},
+    {"name": "album_id", "type": "TEXT",
+     "references": {"table": "album", "column": "id", "on_delete": "CASCADE"}}]}]}"#;
+const THREE_TRACKS: &str =
+    "INSERT INTO track VALUES ('t1', 'post'), ('t2', 'post'), ('t3', 'pastel');";
+
+fn tracks(path: &str) -> Result<usize, String> {
+    Ok(rows_of(path, "SELECT * FROM track")?.len())
+}
+
+#[given("a shop whose albums have tracks, on a laptop and in {place}, in step")]
+fn a_shop_with_tracks(world: &World, carrying: &Carrying, place: String) -> Result<(), String> {
+    a_laptop(world, carrying)?;
+    write(world, "20261003000000_tracks.json", TRACKS)?;
+    let laptop = carrying.laptop()?;
+    migratr(world, &laptop, true)?;
+    sql_on(&laptop, THREE_TRACKS)?;
+    carrying.make(world, place.contains("D1"), VISITS)?;
+    carrying.run(world, &["--migratr"])?;
+    let (code, said) = printed(world)?;
+    if code == Some(0) && tracks(&carrying.there()?)? == 3 {
+        Ok(())
+    } else {
+        Err(format!("smugglr exited {code:?}, printing {said}"))
+    }
+}
+
+#[then(
+    "it stops and names the table that lost its rows, the place is as it was, and the snapshot is the way back"
+)]
+fn it_names_the_emptied_table(world: &World, carrying: &Carrying) -> Result<(), String> {
+    said(
+        world,
+        4,
+        "The migration changed rows of a table it does not name: track, in 3 of its rows, the \
+         first 't1'. Nothing was carried to there.\nThe snapshot \
+         ./.migratr/snapshots/laptop.smugglr-before.db is the way back.\n",
+    )?;
+    let held = tracks(&aside(world)?)?;
+    if held != 3 {
+        return Err(format!("the snapshot holds {held} tracks"));
+    }
+    carrying.place_unchanged()
+}
+
+fn aside(world: &World) -> Result<String, String> {
+    let path = snapshot_path(world)?.with_file_name("laptop.smugglr-before.db");
+    Ok(path.display().to_string())
+}
+
+#[then("it stops until the snapshot is put back, and nothing has changed")]
+fn it_waits_for_the_snapshot(world: &World, carrying: &Carrying) -> Result<(), String> {
+    said(
+        world,
+        3,
+        "The last migration changed rows of a table it does not name, and \
+         ./.migratr/snapshots/laptop.smugglr-before.db holds them as they were. Move it over \
+         ./laptop.db and run again. Nothing changed.\n",
+    )?;
+    carrying.unchanged()
+}
+
+#[when("she puts the snapshot back, and writes a migration with raw SQL in its place")]
+fn she_puts_it_back(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let words = |err: std::io::Error| err.to_string();
+    std::fs::rename(aside(world)?, carrying.laptop()?).map_err(words)?;
+    let dir = migrations(world)?;
+    std::fs::rename(
+        dir.join("20261202000000_no_code.json"),
+        dir.with_file_name("later.json"),
+    )
+    .map_err(words)?;
+    write(
+        world,
+        "20261201000000_dear.json",
+        r#"{"up": [{"op": "raw_sql", "up": "CREATE VIEW dear AS SELECT id FROM album WHERE price > 20",
+            "down": "DROP VIEW dear"}]}"#,
+    )
+}
+
+#[then("it says that one could not be checked, and the laptop has run it with every track")]
+fn it_could_not_be_checked(world: &World, carrying: &Carrying) -> Result<(), String> {
+    said(
+        world,
+        4,
+        "snapshot: ./.migratr/snapshots/laptop.smugglr.db\nMigration 20261201000000_dear does not \
+         name the tables it changes, as raw SQL does not, so what it did to their rows could not be \
+         checked.\nThe local database ran [20261201000000]. Check it, then run the command again \
+         to carry it to there.\n",
+    )?;
+    let laptop = carrying.laptop()?;
+    rows_of(&laptop, "SELECT * FROM dear")?;
+    match tracks(&laptop)? {
+        3 => carrying.place_unchanged(),
+        held => Err(format!("the laptop holds {held} tracks")),
+    }
+}
+
+#[then("both sides hold every track")]
+fn both_hold_every_track(world: &World, carrying: &Carrying) -> Result<(), String> {
+    as_the_laptop(world, carrying, (4, "7", 1))?;
+    let held = [tracks(&carrying.laptop()?)?, tracks(&carrying.there()?)?];
+    if held == [3, 3] {
+        Ok(())
+    } else {
+        Err(format!("the tracks are {held:?}"))
+    }
+}
+
+#[when("she turns safe off, and writes the migration again")]
+fn she_writes_it_again(world: &World) -> Result<(), String> {
+    write(world, "20261202000000_no_code.json", NO_CODE)?;
+    configure(world, "", false)
+}
+
+#[then("nothing is checked, and the laptop has run it")]
+fn nothing_is_checked(world: &World, carrying: &Carrying) -> Result<(), String> {
+    said(
+        world,
+        4,
+        "The local database ran [20261202000000]. Check it, then run the command again to carry it \
+         to there.\n",
+    )?;
+    let held = ledger(&carrying.laptop()?)?.len();
+    if held == 5 {
+        carrying.place_unchanged()
+    } else {
+        Err(format!("the laptop's ledger holds {held}"))
+    }
 }
 
 // A rebuild that would lose rows.
