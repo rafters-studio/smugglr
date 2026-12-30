@@ -123,7 +123,7 @@ impl Shops {
 
 /// The line of a table that moved rows: to the target and the source,
 /// deleted in each, overwritten in each.
-fn moved(table: &str, counts: [usize; 6]) -> String {
+pub(crate) fn moved(table: &str, counts: [usize; 6]) -> String {
     let [
         to_target,
         to_source,
