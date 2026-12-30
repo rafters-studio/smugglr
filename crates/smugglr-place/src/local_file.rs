@@ -121,6 +121,16 @@ impl Place for LocalFile {
         &self.address
     }
 
+    fn version(&mut self) -> Result<Option<(i64, u64)>, Error> {
+        // The first moves when another connection commits, the second when
+        // this one writes, its triggers' rows included.
+        let others = self
+            .connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|source| self.sqlite(source))?;
+        Ok(Some((others, self.connection.total_changes())))
+    }
+
     fn tables(&mut self) -> Result<Vec<Table>, Error> {
         let names = self
             .connection

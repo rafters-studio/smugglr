@@ -20,6 +20,14 @@ run said "done" and exited 0.
   through others, are held and named, and the run is not done, as when a table
   is left out of a run. Delete the row, or raise `max_value` and point the row
   at a parent both places hold, and the next run makes them.
+- A `smugglr mesh` node no longer reads its whole database when nothing has
+  changed in it (#758). Since the first mesh release, 0.6.1, a node read and
+  hashed every row again and again, waiting only twice as long as the last
+  read took: on a large database about a third of a core, for as long as it
+  ran. Two nodes on a database of 1.2 GB used 436 and 490 minutes of CPU in
+  about 25 hours. A node now asks SQLite whether anything was committed since
+  it last looked, and reads the tables only then. When something did change,
+  a look still reads every table.
 
 ### Added
 
