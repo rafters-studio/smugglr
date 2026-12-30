@@ -24,7 +24,8 @@ use smugglr_mesh::{BACKPRESSURE, K, MESH_WIRE, PORT, STASH_MAX, Settings, key_id
 
 use crate::cli::{STOPPED, USAGE};
 
-const HELP: &str = "usage: smugglr mesh <place> --key-file <path> [--sync-mode stop|last]
+pub(crate) const HELP: &str =
+    "usage: smugglr mesh <place> --key-file <path> [--sync-mode stop|last]
        smugglr sync <place> --sync-type mesh (the same flags)
        smugglr mesh <place> --key-file <path> --replay <change hash>
        smugglr mesh keygen --key-file <path>

@@ -15,6 +15,13 @@ run said "done" and exited 0.
 
 ### Fixed
 
+- `smugglr sync --migratr` uses migratr 0.3.1 (#783). In 0.6.4 to 0.6.7 a
+  migration that rebuilt a table could delete rows, or empty their references,
+  in the tables two or more levels below it, and the run said "done". That is
+  so for a foreign key with `ON DELETE CASCADE`, `SET NULL`, or `SET DEFAULT`
+  with no default. One level was enough where the foreign key names its table
+  in single quotes. Updating does not bring lost rows back; migratr's
+  changelog for 0.3.1 says how to tell whether a migration did it.
 - A row refused for its value is no longer taken by a cascade (#755). In the
   place that has the row, the deletes of the tables it references, directly or
   through others, are held and named, and the run is not done, as when a table
@@ -51,6 +58,38 @@ run said "done" and exited 0.
   read up to 100 to a statement, on every service. A read that D1 still
   refuses as overloaded is asked again after 10 seconds, three times, and then
   the run stops with D1's own words.
+- `smugglr sync --migratr` checks what a migration did before it is carried
+  (#776). migratr 0.3.0 can empty a table two levels below the one it rebuilds,
+  such as `sale` in `artist` <- `album` <- `sale` (migratr #108), and smugglr
+  0.6.4 to 0.6.7 then emptied it in the other place too, said in step, and
+  removed the snapshot. Now, when a migration changes rows of a table it does
+  not name, the first run names the table and exits 4 with nothing carried. The
+  snapshot is kept as `.migratr/snapshots/<database>.smugglr-before.db`, and
+  `--migratr`, a plain `smugglr sync` of that database and a `smugglr stash`
+  from it go on once it is put back, as the message says how to. Tables you
+  `ignore` are looked at too, since nothing else may hold their rows. A run
+  killed before the check is held back as well, and the next `--migratr` run
+  makes the check and goes on when no such row changed. A migration with raw
+  SQL cannot be checked, and the run says so. `safe = false` skips it all, for
+  a migration that is meant to change such rows.
+- The snapshot of `--migratr` is named by the database's whole file name,
+  `laptop.db.smugglr.db` (#776). `laptop.db` and a `laptop.sqlite` beside it
+  shared one name, so one could take the other's for its own. Finish a carry
+  begun with an earlier release before you upgrade: its snapshot has the old
+  name, so the second run stops for want of one.
+
+- A `smugglr mesh` node that is started again still owes its changes to a
+  machine that is asleep (#772). From 0.6.1 to 0.6.7 it forgot the peers it had
+  heard, so in a mesh of three or more, what it wrote before the sleeping one
+  woke never reached that one, and no node said so. Two machines were not
+  affected. A node now keeps its peers, with their last addresses, in smugglr's
+  own files, until `smugglr mesh remove` takes one off. The first start of the
+  new version has no such record yet: start it with every machine awake. If a
+  node was started again while a machine slept, compare the databases, or bring
+  the one that slept up to date with stash and retrieve.
+- A peer whose address the system refuses no longer keeps a `smugglr mesh` node
+  from sending to the others (#772). The node took the refusal for a full send
+  buffer, said so in its log, and sent nothing more that moment.
 
 ### Added
 

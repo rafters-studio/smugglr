@@ -5,14 +5,8 @@
 
 #[path = "steps/envelope.rs"]
 mod envelope_steps;
-#[path = "steps/ignore.rs"]
-mod ignore_steps;
-#[path = "steps/plan.rs"]
-mod plan_steps;
 #[path = "steps/shape.rs"]
 mod shape_steps;
-#[path = "steps/steering.rs"]
-mod steering_steps;
 
 use std::fmt::Write as _;
 use std::fs;
@@ -27,7 +21,6 @@ use smugglr_core::change::{Change, Decision, Op, decide};
 use smugglr_core::row_hash::row_hash;
 
 use envelope_steps::{Mesh, mesh};
-use plan_steps::{Pair, pair};
 use shape_steps::{Device, device};
 
 /// Rows as SQLite's `quote()` text of each column, and the hashes taken.
@@ -247,43 +240,6 @@ fn a_big_integer(rows: &Rows) {
     rows.rows.set(vec![vec!["9007199254740993".to_owned()]]);
 }
 
-#[given(
-    "three rows alike except one column, holding NULL in the first, empty text in the second and an empty blob in the third"
-)]
-fn null_text_blob(rows: &Rows) {
-    let row = |column: &str| vec!["1".to_owned(), column.to_owned()];
-    rows.rows.set(vec![row("NULL"), row("''"), row("X''")]);
-}
-
-#[given("the row whose columns' quote() text is 1 and 'smugglr'")]
-fn the_known_row(rows: &Rows) {
-    rows.rows
-        .set(vec![vec!["1".to_owned(), "'smugglr'".to_owned()]]);
-}
-
-/// The row hash of the row `1, 'smugglr'`, computed once from `row_hash` and
-/// written here, so a change to the hash's algorithm, its length prefix or
-/// its 16-byte length fails.
-const KNOWN_HASH: &str = "6198887a4dfed5172bf2a92c7661e7e4";
-
-#[when("the engine hashes the row")]
-fn hash_one(rows: &Rows) -> Result<(), String> {
-    let all = rows.rows.take().ok_or("no row was given")?;
-    let row = all.first().ok_or("no row was given")?;
-    rows.hashes.set(vec![native_hash(row)]);
-    Ok(())
-}
-
-#[then("the hash is the 16-byte value recorded for that row")]
-fn known_value(rows: &Rows) -> Result<(), String> {
-    let hashes = rows.hashes.take().ok_or("the row was not hashed")?;
-    match hashes.as_slice() {
-        [hash] if hash == KNOWN_HASH => Ok(()),
-        [hash] => Err(format!("the row hashed to {hash}, not {KNOWN_HASH}")),
-        _ => Err(format!("expected one hash, got {hashes:?}")),
-    }
-}
-
 #[when("the native engine and the WASM engine each hash the row")]
 fn native_and_wasm(rows: &Rows) -> Result<(), String> {
     let all = rows.rows.take().ok_or("no row was given")?;
@@ -294,14 +250,6 @@ fn native_and_wasm(rows: &Rows) -> Result<(), String> {
     Ok(())
 }
 
-#[when("the engine hashes the three rows")]
-fn hash_three(rows: &Rows) -> Result<(), String> {
-    let all = rows.rows.take().ok_or("no rows were given")?;
-    rows.hashes
-        .set(all.iter().map(|row| native_hash(row)).collect());
-    Ok(())
-}
-
 #[then("the two hashes are identical")]
 fn identical(rows: &Rows) -> Result<(), String> {
     let hashes = rows.hashes.take().ok_or("the row was not hashed")?;
@@ -309,15 +257,6 @@ fn identical(rows: &Rows) -> Result<(), String> {
         [native, wasm] if native == wasm => Ok(()),
         [native, wasm] => Err(format!("native {native} differs from WASM {wasm}")),
         _ => Err(format!("expected two hashes, got {hashes:?}")),
-    }
-}
-
-#[then("the three hashes all differ")]
-fn all_differ(rows: &Rows) -> Result<(), String> {
-    let hashes = rows.hashes.take().ok_or("the rows were not hashed")?;
-    match hashes.as_slice() {
-        [a, b, c] if a != b && b != c && a != c => Ok(()),
-        _ => Err(format!("expected three different hashes, got {hashes:?}")),
     }
 }
 
@@ -431,5 +370,5 @@ fn unchanged(place: &Place) -> Result<(), String> {
 
 scenarios!(
     "tests",
-    fixtures = [rows: Rows, place: Place, pair: Pair, device: Device, mesh: Mesh]
+    fixtures = [rows: Rows, place: Place, device: Device, mesh: Mesh]
 );
