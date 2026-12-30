@@ -243,29 +243,40 @@ fn hashes(place: &mut dyn Place, table: &Table) -> Result<Hashes, smugglr_place:
     Ok(place.hashes(&table)?.into_iter().collect())
 }
 
-/// Each table of `place` that `named` leaves out, with its rows' hashes; the
-/// tables a sync ignores too, since no other place may hold their rows.
+/// Whether a row of `table` may be told by its key. One of a table the person
+/// ignores may not, as it may be ignored for what it holds, nor one of a table
+/// with no key, whose key here is the whole row ([`hashes`]).
+fn may_tell(table: &Table, ignore: &Ignore) -> bool {
+    !table.key.is_empty() && !ignore.ignores(&table.name)
+}
+
+/// What a table held: its rows' hashes, and whether a row of it may be told.
+type Held = (Hashes, bool);
+
+/// What each table of `place` that `named` leaves out holds; the tables that
+/// `ignore` names too, since no other place may hold their rows.
 fn unnamed(
     place: &mut dyn Place,
     named: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Hashes>, Error> {
+    ignore: &Ignore,
+) -> Result<BTreeMap<String, Held>, Error> {
     let mut held = BTreeMap::new();
     for table in place.tables().map_err(stop)? {
         let left_out = !named.iter().any(|n| n.eq_ignore_ascii_case(&table.name));
         if left_out && !Ignore::default().ignores(&table.name) && !table.columns.is_empty() {
-            let hashes = hashes(place, &table).map_err(stop)?;
-            held.insert(table.name.clone(), hashes);
+            let rows = hashes(place, &table).map_err(stop)?;
+            held.insert(table.name.clone(), (rows, may_tell(&table, ignore)));
         }
     }
     Ok(held)
 }
 
 /// The tables of `place` that no longer hold the rows in `before`, each with
-/// how many differ and the first.
-fn changed(place: &mut dyn Place, before: BTreeMap<String, Hashes>) -> Result<Vec<String>, Error> {
+/// how many differ, and the first when it may be told.
+fn changed(place: &mut dyn Place, before: BTreeMap<String, Held>) -> Result<Vec<String>, Error> {
     let tables = place.tables().map_err(stop)?;
     let mut changed = Vec::new();
-    for (name, held) in before {
+    for (name, (held, may_tell)) in before {
         let now = match tables.iter().find(|t| t.name == name) {
             Some(table) => hashes(place, table).map_err(stop)?,
             None => Hashes::new(),
@@ -273,10 +284,11 @@ fn changed(place: &mut dyn Place, before: BTreeMap<String, Hashes>) -> Result<Ve
         let keys: BTreeSet<&Key> = held.keys().chain(now.keys()).collect();
         let mut differ = keys.iter().filter(|key| held.get(**key) != now.get(**key));
         if let Some(first) = differ.next() {
+            let first = format!(", the first {}", first.join(", "));
             changed.push(format!(
-                "{name}, in {} of its rows, the first {}",
+                "{name}, in {} of its rows{}",
                 differ.count() + 1,
-                first.join(", ")
+                if may_tell { &first } else { "" }
             ));
         }
     }
@@ -290,16 +302,25 @@ fn changed(place: &mut dyn Place, before: BTreeMap<String, Hashes>) -> Result<Ve
 fn run_checked(
     executor: &mut RusqliteExecutor,
     place: &mut dyn Place,
-    files: &[Migration],
-    one: &Migration,
+    (files, one): (&[Migration], &Migration),
+    ignore: &Ignore,
 ) -> Result<(Vec<String>, Result<(), Error>), Error> {
     let before = if names_its_tables(one) {
-        unnamed(place, &named_tables(std::slice::from_ref(one))?)?
+        unnamed(place, &named_tables(std::slice::from_ref(one))?, ignore)?
     } else {
         BTreeMap::new()
     };
     let ran = up(executor, files, Some(one.version));
     Ok((changed(place, before)?, ran.map(drop).map_err(stop)))
+}
+
+/// What is said of a migration that does not name its tables, once it ran.
+fn not_checked(one: &Migration) -> String {
+    format!(
+        "Migration {}_{} does not name the tables it changes, as raw SQL does not, so what it \
+         did to their rows could not be checked.",
+        one.version, one.name
+    )
 }
 
 /// How often the schema of `executor`'s database was changed. A migration that
@@ -571,10 +592,18 @@ impl Run<'_> {
             .collect();
         let undone = before.iter().any(|row| !held(&here, row));
         // The ledgers are alike too once a migration was undone, which brings
-        // no row back; the schema's count tells that from one that never ran.
+        // no row back. The schema's count tells that from one that never ran,
+        // but for one that changes rows alone, as raw SQL can: when one is
+        // pending, the rows tell.
         let count = schema_version(&self.local)?.wrapping_add(1);
-        let none_ran = since.is_empty() && !undone && count == schema_version(&snapshot)?;
+        let mut none_ran = since.is_empty() && !undone && count == schema_version(&snapshot)?;
         drop(snapshot);
+        let pending = |m: &&Migration| !here.iter().any(|row| row.version == m.version);
+        if none_ran && !self.migrations.iter().filter(pending).all(names_its_tables) {
+            let mut held = smugglr_place::open(&aside.display().to_string()).map_err(stop)?;
+            let differ = differing(held.as_mut(), self.source.as_mut(), &Ignore::default());
+            none_ran = differ.map_err(stop)?.is_empty();
+        }
         if none_ran {
             self.said.push(
                 "The last run was cut off before its migration had run, so this one goes on."
@@ -584,11 +613,22 @@ impl Run<'_> {
             if undone || !self.as_run_again(&aside, &here, &since)? {
                 return Err(self.held(&aside));
             }
+            let since = self
+                .migrations
+                .iter()
+                .filter(|m| since.contains(&m.version));
+            let (checked, not): (Vec<_>, Vec<_>) = since.partition(|m| names_its_tables(m));
             self.said.push(
-                "The last run was cut off before it had checked its migration. It is checked now: \
-                 no row changed in a table it does not name, so this run goes on."
+                "The last run was cut off before it was done, and this one goes on from there."
                     .to_owned(),
             );
+            if !checked.is_empty() {
+                let versions: Vec<u64> = checked.iter().map(|m| m.version).collect();
+                self.said.push(format!(
+                    "Checked now: {versions:?} changed no row of a table it does not name."
+                ));
+            }
+            self.said.extend(not.into_iter().map(not_checked));
         }
         if self.request.options.dryrun {
             self.snapshot = aside;
@@ -625,7 +665,8 @@ impl Run<'_> {
             let mut executor = RusqliteExecutor::new(open_file(&copy)?);
             let mut place = smugglr_place::open(&copy.display().to_string()).map_err(stop)?;
             for one in ran.iter().filter(|m| since.contains(&m.version)) {
-                let (lost, end) = run_checked(&mut executor, place.as_mut(), &ran, one)?;
+                let (lost, end) =
+                    run_checked(&mut executor, place.as_mut(), (&ran, one), &self.ignore)?;
                 if !lost.is_empty() || end.is_err() {
                     return Ok(false);
                 }
@@ -673,7 +714,12 @@ impl Run<'_> {
                 .map_err(stop);
         }
         let place = self.source.as_mut();
-        let (lost, ran) = run_checked(&mut self.local, place, &self.migrations, one)?;
+        let (lost, ran) = run_checked(
+            &mut self.local,
+            place,
+            (&self.migrations, one),
+            &self.ignore,
+        )?;
         if !lost.is_empty() {
             return Err(Error::NotDone(format!(
                 "Migration {}_{} changed rows of a table it does not name: {}. Nothing was \
@@ -690,11 +736,7 @@ impl Run<'_> {
             return ran;
         }
         if !names_its_tables(one) {
-            self.said.push(format!(
-                "Migration {}_{} does not name the tables it changes, as raw SQL does not, so \
-                 what it did to their rows could not be checked.",
-                one.version, one.name
-            ));
+            self.said.push(not_checked(one));
         }
         Ok(())
     }
@@ -722,10 +764,17 @@ impl Run<'_> {
         drop(copy);
         if let Some(row) = differ.first() {
             let _ = std::fs::remove_file(&taken);
+            let tables = self.source.tables().map_err(stop)?;
+            let table = tables.iter().find(|table| table.name == row.0);
+            let first = if table.is_some_and(|table| may_tell(table, &self.ignore)) {
+                format!("first at {}", row_name(row))
+            } else {
+                let rows = differ.iter().filter(|(table, _)| *table == row.0).count();
+                format!("first in {}, in {rows} of its rows", row.0)
+            };
             return Err(Error::Stop(format!(
-                "The snapshot does not match the local database (first at {}), so no migration \
-                 ran. Nothing is lost: run again.",
-                row_name(row)
+                "The snapshot does not match the local database ({first}), so no migration \
+                 ran. Nothing is lost: run again."
             )));
         }
         std::fs::rename(&taken, &self.snapshot).map_err(stop)

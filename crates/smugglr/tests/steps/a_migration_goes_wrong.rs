@@ -444,10 +444,12 @@ fn tracks(path: &str) -> Result<usize, String> {
     Ok(rows_of(path, "SELECT * FROM track")?.len())
 }
 
-/// Kept only on the laptop, in a table the config ignores.
+/// Kept only on the laptop, in tables the config ignores, one with no key.
 const KEPT_AWAY: &str = "CREATE TABLE kept_away (id TEXT PRIMARY KEY,
         album_id TEXT REFERENCES album (id) ON DELETE CASCADE);
-    INSERT INTO kept_away VALUES ('k1', 'post');";
+    INSERT INTO kept_away VALUES ('k1', 'post');
+    CREATE TABLE kept_words (album_id TEXT REFERENCES album (id) ON DELETE CASCADE, word TEXT);
+    INSERT INTO kept_words VALUES ('post', 'swordfish'), ('pastel', 'a word');";
 
 #[given(
     "a shop whose albums have tracks, on a laptop that keeps {journal}, and in {place}, in step"
@@ -489,8 +491,8 @@ const NOT_BACK: &str = "The last migration changed rows of a table it does not n
 /// What a sync and a stash add, which do not look at the rows.
 const WHICH: &str = " smugglr sync with --migratr says which, and goes on by itself when no such row \
      changed.";
-const CUT_OFF: &str = "The last run was cut off before it had checked its migration. It is checked now: \
-     no row changed in a table it does not name, so this run goes on.\n";
+const CUT_OFF: &str =
+    "The last run was cut off before it was done, and this one goes on from there.";
 const NONE_RAN: &str =
     "The last run was cut off before its migration had run, so this one goes on.\n";
 
@@ -556,7 +558,8 @@ fn the_laptop_has_run_it(world: &World, carrying: &Carrying) -> Result<(), Strin
 fn it_checks_that_one(world: &World, carrying: &Carrying) -> Result<(), String> {
     let ran = "snapshot: ./.migratr/snapshots/laptop.db.smugglr.db\nThe local database ran \
          [20261110000000]. Check it, then run the command again to carry it to there.\n";
-    said(world, 4, &format!("{CUT_OFF}{ran}"))?;
+    let checked = "Checked now: [20261110000000] changed no row of a table it does not name.";
+    said(world, 4, &format!("{CUT_OFF}\n{checked}\n{ran}"))?;
     carrying.unchanged()
 }
 
@@ -597,7 +600,7 @@ fn she_drops_the_albums(world: &World) -> Result<(), String> {
 )]
 fn it_names_the_emptied_table(world: &World, carrying: &Carrying) -> Result<(), String> {
     let lost = "Migration 20261202000000_no_albums changed rows of a table it does not name: \
-         kept_away, in 1 of its rows, the first 'k1'; track, in 3 of its rows, the first 't1'. \
+         kept_away, in 1 of its rows; kept_words, in 2 of its rows; track, in 3 of its rows, the first 't1'. \
          Nothing was carried to there.\n";
     said(world, 4, &format!("{lost}{PUT_BACK}"))?;
     let held = tracks(&aside(world)?)?;
@@ -623,15 +626,14 @@ fn she_edits_a_credit(carrying: &Carrying) -> Result<(), String> {
 )]
 fn it_waits_for_the_snapshot(world: &World, carrying: &Carrying) -> Result<(), String> {
     let differ = "Rows that differ from the snapshot now, by table: album 3, credit 1, \
-         kept_away 1, track 3.\n";
+         kept_away 1, kept_words 2, track 3.\n";
     said(world, 3, &format!("{NOT_BACK}\n{PUT_BACK}{differ}"))?;
     carrying.unchanged()
 }
 
 #[then("it stops for the rows that are not back, and nothing has changed")]
 fn it_stops_for_the_rows(world: &World, carrying: &Carrying) -> Result<(), String> {
-    let differ =
-        "Rows that differ from the snapshot now, by table: album 3, kept_away 1, track 3.\n";
+    let differ = "Rows that differ from the snapshot now, by table: album 3, kept_away 1, kept_words 2, track 3.\n";
     said(world, 3, &format!("{NOT_BACK}\n{PUT_BACK}{differ}"))?;
     carrying.unchanged()
 }
@@ -784,16 +786,60 @@ fn she_writes_another(world: &World) -> Result<(), String> {
     )
 }
 
+const NOT_CHECKED: &str = "Migration 20261201000000_dear does not name the tables it changes, as raw \
+     SQL does not, so what it did to their rows could not be checked.\n";
+const RAN_DEAR: &str = "The local database ran [20261201000000]. Check it, then run the command again \
+     to carry it to there.\n";
+const TAKEN: &str = "snapshot: ./.migratr/snapshots/laptop.db.smugglr.db\n";
+
+/// Sets the snapshot aside again, as a run killed just before it gives the
+/// snapshot its name back leaves it.
+fn killed_at_the_end(world: &World) -> Result<(), String> {
+    std::fs::rename(snapshot_path(world)?, aside(world)?).map_err(|err| err.to_string())
+}
+
+#[when("that run had been killed just before its end, and she carries")]
+fn she_goes_on(world: &World, carrying: &Carrying) -> Result<(), String> {
+    killed_at_the_end(world)?;
+    carrying.run(world, &["--migratr"])
+}
+
+#[then("it goes on from there, and says again that one could not be checked")]
+fn it_says_so_again(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let want = format!("{CUT_OFF}\n{NOT_CHECKED}{TAKEN}{RAN_DEAR}");
+    said(world, 4, &want)?;
+    carrying.unchanged()
+}
+
+const NO_TRACKS: &str = "20261201500000_no_tracks.json";
+
+/// Both ledgers and both schemas are alike again, and the tracks are gone.
+#[when("a run of raw SQL that deletes the tracks is killed there, and migratr takes it down")]
+fn the_tracks_are_deleted(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let raw = json!({"op": "raw_sql", "up": "DELETE FROM track", "down": "SELECT 1"});
+    write(world, NO_TRACKS, &json!({"up": [raw]}).to_string())?;
+    carrying.run(world, &["--migratr"])?;
+    killed_at_the_end(world)?;
+    migratr(world, &carrying.laptop()?, false).map(drop)
+}
+
+#[then("it stops for the tracks that are not back, and nothing has changed")]
+fn it_stops_for_the_tracks(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let differ = "Rows that differ from the snapshot now, by table: track 3.\n";
+    said(world, 3, &format!("{NOT_BACK}\n{PUT_BACK}{differ}"))?;
+    carrying.unchanged()
+}
+
+#[when("she puts the snapshot back, and that migration away")]
+fn she_puts_it_back(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let words = |err: std::io::Error| err.to_string();
+    std::fs::rename(aside(world)?, carrying.laptop()?).map_err(words)?;
+    std::fs::remove_file(migrations(world)?.join(NO_TRACKS)).map_err(words)
+}
+
 #[then("it says that one could not be checked, and the laptop has run it with every track")]
 fn it_could_not_be_checked(world: &World, carrying: &Carrying) -> Result<(), String> {
-    said(
-        world,
-        4,
-        "snapshot: ./.migratr/snapshots/laptop.db.smugglr.db\nMigration 20261201000000_dear does not \
-         name the tables it changes, as raw SQL does not, so what it did to their rows could not be \
-         checked.\nThe local database ran [20261201000000]. Check it, then run the command again \
-         to carry it to there.\n",
-    )?;
+    said(world, 4, &format!("{TAKEN}{NOT_CHECKED}{RAN_DEAR}"))?;
     let laptop = carrying.laptop()?;
     rows_of(&laptop, "SELECT * FROM dear")?;
     match tracks(&laptop)? {

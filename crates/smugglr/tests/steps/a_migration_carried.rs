@@ -207,7 +207,9 @@ pub(crate) fn configure(world: &World, more: &str, safe: bool) -> Result<(), Str
         .replace('\\', "\\\\");
     std::fs::write(
         config.join("config.toml"),
-        format!("ignore = [\"visit\", \"kept_away\"]\n{more}\n[migratr]\ndir = \"{dir}\"\nsafe = {safe}\n"),
+        format!(
+            "ignore = [\"visit\", \"kept_*\"]\n{more}\n[migratr]\ndir = \"{dir}\"\nsafe = {safe}\n"
+        ),
     )
     .map_err(|err| err.to_string())
 }

@@ -123,7 +123,15 @@ Feature: that migration goes wrong, and no row is lost
     And she writes a migration with raw SQL in place of that one
     And she carries
     Then it says that one could not be checked, and the laptop has run it with every track
+    When that run had been killed just before its end, and she carries
+    Then it goes on from there, and says again that one could not be checked
     When she carries
+    Then both sides hold every track
+    When a run of raw SQL that deletes the tracks is killed there, and migratr takes it down
+    And she carries
+    Then it stops for the tracks that are not back, and nothing has changed
+    When she puts the snapshot back, and that migration away
+    And she carries
     Then both sides hold every track
     When she turns safe off, and writes the migration again
     And she carries
