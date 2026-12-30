@@ -1048,10 +1048,10 @@ mod tests {
     }
 
     #[test]
-    fn the_first_resend_still_comes_within_the_repair_limit()
+    fn a_change_with_nothing_sent_after_it_is_first_resent_within_a_second()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut outbox = sent("first", 1)?;
-        let now = Instant::now() + LONGEST;
+        let now = Instant::now() + Duration::from_secs(1);
         let timing = acknowledging(now, 0);
         assert_eq!(outbox.resends(now, &timing, 10, |_, _| false)?.len(), 1);
         Ok(())

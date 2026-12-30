@@ -206,82 +206,10 @@ pub fn remove(settings: &Settings, node: &str) -> Result<(), Error> {
 /// # Errors
 /// When the node holds no key, its socket cannot be opened, or its place or
 /// what smugglr keeps for it cannot be read or written.
-#[allow(clippy::too_many_lines)] // Most of it is the one list of a node's fields.
 pub fn run(place: &mut dyn Place, settings: &Settings, stop: &AtomicBool) -> Result<(), Error> {
-    // The newest key signs and seals; the one before it is still accepted.
-    let held = &settings.keys[settings.keys.len().saturating_sub(2)..];
-    if held.is_empty() {
-        return Err(Error::NoKey);
-    }
-    let socket = bind(settings.port)?;
-    let reader = socket.try_clone()?;
     let named = Arc::new(Mutex::new(literal(&settings.peers)));
-    let folder = folder(place);
-    let ran = format!("{folder}/ran");
-    let since = last_ran(settings, &ran)?;
-    let past_sunset = say_if_past_sunset(settings, &ran, place.address())?;
-    let removed_file = format!("{folder}/removed.json");
-    let removed = removed_nodes(settings, &removed_file)?;
-    let local = Local::open(place, settings, &folder, now())?;
-    let outbox = open_outbox(settings, &folder, &removed)?;
-    let mut node = Node {
-        settings,
-        socket,
-        to: SocketAddr::from(([255, 255, 255, 255], settings.port)),
-        seal: held.iter().rev().map(sealing).collect(),
-        sign: held.iter().rev().map(signing).collect(),
-        local,
-        outbox,
-        sending: Sending::default(),
-        receiving: Receiving::new(limit(place, settings).0),
-        peers: BTreeSet::new(),
-        timing: HashMap::new(),
-        sent: std::cell::Cell::new(0),
-        resent: std::cell::Cell::new(0),
-        counted: Instant::now(),
-        addresses: HashMap::new(),
-        heard_at: HashMap::new(),
-        start: OsRng.next_u64(),
-        joining_until: Instant::now() + JOIN,
-        said_wazzup: None,
-        arrived_joining: Vec::new(),
-        since,
-        asking: Vec::new(),
-        last_ask: 0,
-        ask_on_joining: !past_sunset,
-        wazzups: Vec::new(),
-        answers: Vec::new(),
-        woken_by: HashMap::new(),
-        noted_ran: None,
-        place_address: place.address().to_owned(),
-        stashes: Stashes {
-            wants: past_sunset,
-            ..Stashes::default()
-        },
-        told_too_much: BTreeSet::new(),
-        removed,
-        removed_file,
-        clash: None,
-        named: named.clone(),
-        silent: HashMap::new(),
-        keys: HashMap::new(),
-        own: own_address(settings.port).into_iter().collect(),
-        heard: HashMap::new(),
-        waiting: Vec::new(),
-        echoes: VecDeque::new(),
-        window: Window::new(),
-        scanned: None,
-        scan_took: Duration::ZERO,
-        scan_full: false,
-        lost: 0,
-        announced: None,
-        ran,
-        resent_unsaid: 0,
-        said_resent: None,
-        unopened: 0,
-        said_unopened: None,
-        tidied: Instant::now(),
-    };
+    let mut node = Node::new(place, settings, named.clone())?;
+    let reader = node.socket.try_clone()?;
     let (tx, rx) = mpsc::channel();
     let reading = AtomicBool::new(true);
     let resolving = start_resolving(settings, named);
@@ -618,6 +546,90 @@ struct Node<'a> {
     unopened: usize,
     said_unopened: Option<Instant>,
     tidied: Instant,
+}
+
+impl<'a> Node<'a> {
+    /// The node whose database is `place`, its socket open and nothing sent,
+    /// with what smugglr keeps for it.
+    #[allow(clippy::too_many_lines)] // Most of it is the one list of a node's fields.
+    fn new(
+        place: &mut dyn Place,
+        settings: &'a Settings,
+        named: Arc<Mutex<Vec<SocketAddr>>>,
+    ) -> Result<Self, Error> {
+        // The newest key signs and seals; the one before it is still accepted.
+        let held = &settings.keys[settings.keys.len().saturating_sub(2)..];
+        if held.is_empty() {
+            return Err(Error::NoKey);
+        }
+        let socket = bind(settings.port)?;
+        let folder = folder(place);
+        let ran = format!("{folder}/ran");
+        let since = last_ran(settings, &ran)?;
+        let past_sunset = say_if_past_sunset(settings, &ran, place.address())?;
+        let removed_file = format!("{folder}/removed.json");
+        let removed = removed_nodes(settings, &removed_file)?;
+        let local = Local::open(place, settings, &folder, now())?;
+        let outbox = open_outbox(settings, &folder, &removed)?;
+        Ok(Self {
+            settings,
+            socket,
+            to: SocketAddr::from(([255, 255, 255, 255], settings.port)),
+            seal: held.iter().rev().map(sealing).collect(),
+            sign: held.iter().rev().map(signing).collect(),
+            local,
+            outbox,
+            sending: Sending::default(),
+            receiving: Receiving::new(limit(place, settings).0),
+            peers: BTreeSet::new(),
+            timing: HashMap::new(),
+            sent: std::cell::Cell::new(0),
+            resent: std::cell::Cell::new(0),
+            counted: Instant::now(),
+            addresses: HashMap::new(),
+            heard_at: HashMap::new(),
+            start: OsRng.next_u64(),
+            joining_until: Instant::now() + JOIN,
+            said_wazzup: None,
+            arrived_joining: Vec::new(),
+            since,
+            asking: Vec::new(),
+            last_ask: 0,
+            ask_on_joining: !past_sunset,
+            wazzups: Vec::new(),
+            answers: Vec::new(),
+            woken_by: HashMap::new(),
+            noted_ran: None,
+            place_address: place.address().to_owned(),
+            stashes: Stashes {
+                wants: past_sunset,
+                ..Stashes::default()
+            },
+            told_too_much: BTreeSet::new(),
+            removed,
+            removed_file,
+            clash: None,
+            named,
+            silent: HashMap::new(),
+            keys: HashMap::new(),
+            own: own_address(settings.port).into_iter().collect(),
+            heard: HashMap::new(),
+            waiting: Vec::new(),
+            echoes: VecDeque::new(),
+            window: Window::new(),
+            scanned: None,
+            scan_took: Duration::ZERO,
+            scan_full: false,
+            lost: 0,
+            announced: None,
+            ran,
+            resent_unsaid: 0,
+            said_resent: None,
+            unopened: 0,
+            said_unopened: None,
+            tidied: Instant::now(),
+        })
+    }
 }
 
 impl Node<'_> {
@@ -2338,10 +2350,22 @@ fn echo_wait() -> Duration {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::time::Duration;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    use super::{SAY_SILENCE, SILENCE, silence_due, silence_line, span, unicast};
+    use smugglr_core::change::{Change, Op};
+    use smugglr_core::envelope::{Envelope, VERSION};
+    use smugglr_core::plan::SyncMode;
+    use smugglr_core::shape::Stamp;
+    use smugglr_core::steering::Steering;
+    use smugglr_place::LocalFile;
+
+    use super::{
+        LARGEST, Node, SAY_SILENCE, SILENCE, sealing, silence_due, silence_line, span, unicast,
+    };
+    use crate::wire::{Message, open};
+    use crate::{K, Settings};
 
     #[test]
     fn a_peer_is_named_after_the_silence_and_then_only_at_a_slow_rate() {
@@ -2406,5 +2430,189 @@ mod tests {
         let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 31337);
         assert_eq!(unicast(Some(&loopback), &own, 31337), None);
         assert_eq!(unicast(None, &own, 31337), None);
+    }
+
+    type Tried<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const KEY: [u8; 32] = [7; 32];
+
+    /// A node's database and settings, in a folder of its own.
+    fn made(name: &str, backpressure: u64) -> Tried<(LocalFile, Settings, std::path::PathBuf)> {
+        let dir =
+            std::env::temp_dir().join(format!("smugglr-mesh-node-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("node.db");
+        rusqlite::Connection::open(&path)?
+            .execute_batch("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")?;
+        let settings = Settings {
+            store: Arc::new(smugglr_memory::Files::new(dir.join("kept"))),
+            keys: vec![KEY],
+            node: "here".to_owned(),
+            port: 0,
+            graveyard: 600,
+            sync_mode: SyncMode::Stop,
+            steering: Steering::default(),
+            two_jz_gte: false,
+            ignore: Vec::new(),
+            k: K,
+            backpressure,
+            mesh_wire: 8_000_000,
+            stash_max: 64_000_000,
+            peers: Vec::new(),
+            max_value: u64::MAX,
+        };
+        Ok((LocalFile::open(&path)?, settings, path))
+    }
+
+    fn change(n: u8) -> Envelope {
+        Envelope {
+            v: VERSION,
+            node: "here".to_owned(),
+            change: Change {
+                op: Op::Up,
+                table: "notes".to_owned(),
+                key: vec![n.to_string()],
+                from: None,
+                to: Some([n; 16]),
+                values: Vec::new(),
+            },
+            targets: Vec::new(),
+            sunset: u64::MAX,
+            txn: None,
+            key_id: "key".to_owned(),
+            stamp: Stamp([0; 16]),
+            signature: [n; 32],
+        }
+    }
+
+    /// Another node, as this one sees it: a name and a socket.
+    struct Peer(&'static str, UdpSocket);
+
+    impl Peer {
+        /// A peer `node` has heard.
+        fn heard(node: &mut Node, name: &'static str) -> Tried<Self> {
+            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            let from = socket.local_addr()?;
+            let sender = name.to_owned();
+            node.hear(Message::Announce { sender }, from, &mut Vec::new());
+            Ok(Self(name, socket))
+        }
+
+        fn acks(&self, node: &mut Node, changes: impl IntoIterator<Item = u8>) -> Tried {
+            let ack = Message::Ack {
+                sender: self.0.to_owned(),
+                maker: "here".to_owned(),
+                changes: changes.into_iter().map(|n| [n; 32]).collect(),
+            };
+            node.hear(ack, self.1.local_addr()?, &mut Vec::new());
+            Ok(())
+        }
+
+        /// The `count` changes sent to it, each with whether it came as a
+        /// resend, and that no more came.
+        fn got(&self, count: usize) -> Tried<Vec<(u8, bool)>> {
+            let mut buffer = [0; 2_048];
+            let mut got = Vec::new();
+            loop {
+                // Long for what must come; what more was sent is here by then.
+                let wait = if got.len() < count { 10_000 } else { 50 };
+                self.1.set_read_timeout(Some(Duration::from_millis(wait)))?;
+                let Ok(len) = self.1.recv(&mut buffer) else {
+                    return Ok(got);
+                };
+                if let Some((
+                    Message::Change {
+                        envelope, resend, ..
+                    },
+                    _,
+                )) = open(&buffer[..len], &[sealing(&KEY)])
+                {
+                    got.push((envelope.signature[0], resend));
+                }
+            }
+        }
+    }
+
+    /// FR-SMUGGLR-078 rev 20: broadcast finds peers, unicast talks to them.
+    #[test]
+    fn a_first_copy_goes_to_each_peer_once_at_its_own_address() -> Tried {
+        let (mut place, settings, _) = made("first-copies", 6_000_000)?;
+        let mut node = Node::new(&mut place, &settings, Arc::new(Mutex::new(Vec::new())))?;
+        let peers = [Peer::heard(&mut node, "a")?, Peer::heard(&mut node, "b")?];
+        node.outbox.add(&[change(1), change(2)], &node.peers)?;
+        node.send_due()?;
+        for peer in &peers {
+            assert_eq!(peer.got(2)?, [(1, false), (2, false)], "{}", peer.0);
+        }
+        Ok(())
+    }
+
+    /// The time given is that of the first sends, so no wait has passed: what
+    /// is resent is resent for being skipped, and for nothing else.
+    #[test]
+    fn a_copy_a_peer_skipped_is_resent_to_it_at_once() -> Tried {
+        let (mut place, settings, _) = made("skipped", 6_000_000)?;
+        let mut node = Node::new(&mut place, &settings, Arc::new(Mutex::new(Vec::new())))?;
+        let (skips, holds) = (Peer::heard(&mut node, "a")?, Peer::heard(&mut node, "b")?);
+        let changes: Vec<Envelope> = (1..=5).map(change).collect();
+        node.outbox.add(&changes, &node.peers)?;
+        let sent = Instant::now();
+        node.send_due()?;
+        for peer in [&skips, &holds] {
+            assert_eq!(peer.got(5)?.len(), 5);
+        }
+        assert_eq!(node.resend_due(sent, 10)?, Some((0, 0)));
+        skips.acks(&mut node, 2..=5)?;
+        holds.acks(&mut node, 1..=5)?;
+        assert_eq!(node.resend_due(sent, 10)?, Some((1, 1)));
+        assert_eq!(skips.got(1)?, [(1, true)]);
+        assert_eq!(holds.got(0)?, []);
+        Ok(())
+    }
+
+    #[test]
+    fn while_first_copies_go_resends_take_a_quarter_at_most() -> Tried {
+        let (mut place, settings, _) = made("quarter", 6_000_000)?;
+        let mut node = Node::new(&mut place, &settings, Arc::new(Mutex::new(Vec::new())))?;
+        let peer = Peer::heard(&mut node, "a")?;
+        let changes: Vec<Envelope> = (1..=100).map(change).collect();
+        node.outbox.add(&changes, &node.peers)?;
+        // Of the 32 the first window holds, the peer has only the last four.
+        node.send_due()?;
+        peer.acks(&mut node, 29..=32)?;
+        let unsent = node.outbox.unsent();
+        node.send_due()?;
+        assert!(node.outbox.unsent() < unsent, "first copies went");
+        let (sent, resent) = (node.sent.get(), node.resent.get());
+        assert!(resent > 0 && resent * 4 <= sent, "{resent} of {sent}");
+        Ok(())
+    }
+
+    /// So a burst's last changes still have changes sent after them, which
+    /// show a peer has skipped one.
+    #[test]
+    fn a_full_outbox_takes_more_in_before_first_copies_run_out() -> Tried {
+        let (mut place, settings, path) = made("refill", 2_000_000)?;
+        let mut node = Node::new(&mut place, &settings, Arc::new(Mutex::new(Vec::new())))?;
+        node.peers.insert("a".to_owned());
+        rusqlite::Connection::open(&path)?.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000) \
+             INSERT INTO notes SELECT i, 'row ' || i FROM n",
+        )?;
+        node.look(&mut place)?;
+        assert!(node.scan_full, "more rows than the outbox holds");
+        // All but 900 have gone, fewer than the window holds, and the peer
+        // has the first 1,000.
+        node.window.size = LARGEST;
+        let gone = node.outbox.first_sends(node.outbox.unsent() - 900)?;
+        for envelope in &gone[..1_000] {
+            node.outbox.ack(&envelope.signature, "a");
+        }
+        node.outbox.prune(0)?;
+        assert!(node.outbox.bytes() > settings.backpressure / 2);
+        node.look(&mut place)?;
+        assert!(node.outbox.unsent() > 900, "{}", node.outbox.unsent());
+        Ok(())
     }
 }

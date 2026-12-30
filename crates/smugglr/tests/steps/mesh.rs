@@ -991,21 +991,10 @@ fn applied_in_batches(front: &Front) -> Result<(), String> {
 /// What the relay saw of the two nodes' traffic.
 #[derive(Debug, Default)]
 struct Seen {
-    /// The changes whose first copy the first node sent the relay.
-    first_copies: HashSet<String>,
     /// Every change the first node sent the relay, first copy or resend.
     changes: HashSet<String>,
-    /// When the relay last dropped a datagram carrying each change.
-    lost: BTreeMap<String, Instant>,
-    /// When a resend of each change first passed the relay after its loss.
-    resent_at: BTreeMap<String, Instant>,
-    /// When the second node first acknowledged each change.
-    acked: BTreeMap<String, Instant>,
-    /// Datagrams the first node sent, and of them resends.
-    sent: u64,
+    /// The first node's resends.
     resent: u64,
-    /// The two counts as they stood at the last first copy.
-    at_last_first: (u64, u64),
     /// Every resend either node sent: its row's key, its change and when.
     resends: Vec<(String, String, Instant)>,
     /// Every change either node sent, by its row's key.
@@ -1045,11 +1034,6 @@ struct Relay {
     /// Watch the first node's wazzups, and lose the first copy of its part 1.
     watching_wazzups: AtomicBool,
     wazzups: Mutex<WazzupsSeen>,
-    /// Lose the first copy of the change to the last row written.
-    lose_last: AtomicBool,
-    /// The change to the last row a scenario writes, apart from what the
-    /// relay notes, so deciding a datagram's fate never waits on noting.
-    last_row: Mutex<Option<String>>,
     dropped: AtomicU64,
     /// Datagrams the relay has read, and of them those it has noted.
     read: AtomicU64,
@@ -1103,8 +1087,6 @@ impl Relay {
             closed: AtomicBool::new(false),
             watching_wazzups: AtomicBool::new(false),
             wazzups: Mutex::default(),
-            lose_last: AtomicBool::new(false),
-            last_row: Mutex::new(None),
             dropped: AtomicU64::new(0),
             read: AtomicU64::new(0),
             noted: AtomicU64::new(0),
@@ -1140,14 +1122,9 @@ impl Relay {
                 random ^= random << 13;
                 random ^= random >> 7;
                 random ^= random << 17;
-                // The forced loss is looked at on every datagram, before the
-                // random one, so it never goes unseen.
-                let forced = relay.lose_last.load(Ordering::Relaxed)
-                    && relay.last_first_copy(open_with(datagram, &seal).as_ref(), from_first);
                 let lost_part = relay.watching_wazzups.load(Ordering::Relaxed)
                     && relay.note_wazzup(open_with(datagram, &seal).as_ref(), from_first, len);
-                let drop = forced
-                    || lost_part
+                let drop = lost_part
                     || relay.closed.load(Ordering::Relaxed)
                     || (relay.lossy.load(Ordering::Relaxed) && random.is_multiple_of(10));
                 if drop {
@@ -1216,34 +1193,6 @@ impl Relay {
         }
     }
 
-    /// Whether `message` is the first copy the relay sees of the change to
-    /// the last row a scenario writes, which the relay then loses so its
-    /// repair shows. It is the first the relay sees, not the maker's first
-    /// send: the system may drop that before the relay reads it, and the
-    /// change then first reaches the relay as a resend.
-    fn last_first_copy(&self, message: Option<&Value>, from_first: bool) -> bool {
-        let Some(message) = message.filter(|_| from_first) else {
-            return false;
-        };
-        let envelope = message.get("envelope");
-        let key = envelope.and_then(|envelope| envelope.get("key")?.get(0)?.as_str());
-        let last = format!("'k{LAST_ROW}'");
-        if !self.lose_last.load(Ordering::Relaxed)
-            || message.get("t").and_then(Value::as_str) != Some("change")
-            || key != Some(last.as_str())
-        {
-            return false;
-        }
-        let mut last_row = self.last_row.lock().unwrap_or_else(PoisonError::into_inner);
-        if last_row.is_some() {
-            return false;
-        }
-        *last_row = envelope
-            .and_then(|envelope| envelope.get("signature")?.as_str())
-            .map(str::to_owned);
-        true
-    }
-
     /// Notes `message`, which reached the relay at `now`.
     fn note(&self, message: Option<Value>, from_first: bool, dropped: bool, now: Instant) {
         let Some(message) = message else {
@@ -1295,35 +1244,9 @@ impl Relay {
                     return;
                 };
                 let resend = message.get("resend").and_then(Value::as_bool) == Some(true);
-                seen.sent += 1;
-                seen.changes.insert(change.clone());
-                if resend {
-                    seen.resent += 1;
-                    if !dropped && seen.lost.contains_key(&change) {
-                        seen.resent_at.entry(change.clone()).or_insert(now);
-                    }
-                } else {
-                    seen.first_copies.insert(change.clone());
-                    seen.at_last_first = (seen.sent, seen.resent);
-                }
-                if dropped {
-                    // Measured from its latest loss: a resend lost too is a
-                    // loss of its own.
-                    seen.lost.insert(change, now);
-                }
+                seen.changes.insert(change);
+                seen.resent += u64::from(resend);
             }
-            Some("ack") if !from_first => {
-                for change in message
-                    .get("changes")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(text)
-                {
-                    seen.acked.entry(change).or_insert(now);
-                }
-            }
-            _ if from_first => seen.sent += 1,
             _ => {}
         }
     }
@@ -1333,7 +1256,6 @@ impl Relay {
 /// the second that the relay passed on.
 fn note_part(seen: &mut Seen, message: &Value, from_first: bool, dropped: bool, now: Instant) {
     if from_first {
-        seen.sent += 1;
         if let Some(n) = message.get("n").and_then(Value::as_u64) {
             seen.parts.push((n, now));
         }
@@ -1679,132 +1601,6 @@ fn its_record_names_rzr(front: &Front) -> Result<(), String> {
     }
 }
 
-#[given("two nodes running smugglr mesh that have heard each other")]
-fn two_that_heard_each_other(world: &World, front: &Front) -> Result<(), String> {
-    two_on_a_relay(world, front, false, "")
-}
-
-#[when(
-    "50,000 rows are written at once on the first node, and the relay drops one datagram in ten"
-)]
-fn fifty_thousand_through_loss(front: &Front) -> Result<(), String> {
-    front
-        .relay
-        .get()
-        .ok_or("no relay")?
-        .lossy
-        .store(true, Ordering::Relaxed);
-    write_rows(front, 0, 50_000)?;
-    holds_rows(front, 1, 50_002, Duration::from_secs(300))
-}
-
-#[then("the first node sends each change's first copy unicast to the second node")]
-fn first_copies_unicast(front: &Front) -> Result<(), String> {
-    // The relay sits on no broadcast: what reaches it was sent to it,
-    // unicast. A change whose first copy the system dropped before the relay
-    // read it reaches the relay as a resend, to the same address.
-    let relay = front.relay.get().ok_or("no relay")?;
-    let seen = relay.seen();
-    let (firsts, changes) = (seen.first_copies.len(), seen.changes.len());
-    if changes >= 50_000 && firsts * 100 >= changes * 99 {
-        Ok(())
-    } else {
-        Err(format!(
-            "the relay saw {changes} changes, {firsts} of them by their first copy"
-        ))
-    }
-}
-
-/// Whether a wall-clock bound is skipped here, saying so when it is: on
-/// Windows the 15.6 ms timer tick and slow shared runners make such bounds a
-/// measure of the machine, not of smugglr (#598). The step's other checks
-/// still run.
-fn wall_clock_skipped(bound: &str) -> bool {
-    if cfg!(windows) {
-        println!("skipped on Windows: the wall-clock bound \"{bound}\" (#598)");
-    }
-    cfg!(windows)
-}
-
-#[then("each lost copy is applied on the second node within one second of its loss")]
-fn lost_copies_within_a_second(front: &Front) -> Result<(), String> {
-    let relay = front.relay.get().ok_or("no relay")?;
-    let seen = relay.seen();
-    if seen.lost.is_empty() {
-        return Err("the relay lost no copy of a change".to_owned());
-    }
-    if wall_clock_skipped("each lost copy applied within one second of its loss") {
-        let unacked = seen
-            .lost
-            .keys()
-            .filter(|change| !seen.acked.contains_key(*change))
-            .count();
-        return if unacked == 0 {
-            Ok(())
-        } else {
-            Err(format!(
-                "{unacked} of {} lost copies were never acknowledged",
-                seen.lost.len()
-            ))
-        };
-    }
-    let late: Vec<Duration> = seen
-        .lost
-        .iter()
-        .filter_map(|(change, lost)| match seen.acked.get(change) {
-            Some(acked) => acked.checked_duration_since(*lost),
-            None => Some(Duration::MAX),
-        })
-        .filter(|took| *took > Duration::from_secs(1))
-        .collect();
-    if late.is_empty() {
-        Ok(())
-    } else {
-        let resent: Vec<Option<Duration>> = seen
-            .lost
-            .iter()
-            .filter(|(change, lost)| match seen.acked.get(*change) {
-                Some(acked) => acked
-                    .checked_duration_since(**lost)
-                    .is_some_and(|took| took > Duration::from_secs(1)),
-                None => true,
-            })
-            .take(12)
-            .map(|(change, lost)| {
-                seen.resent_at
-                    .get(change)
-                    .and_then(|at| at.checked_duration_since(*lost))
-            })
-            .collect();
-        Err(format!(
-            "{} of {} lost copies took longer than a second, the slowest {:?}; resent after {resent:?}; resends {} of {}",
-            late.len(),
-            seen.lost.len(),
-            late.iter().max(),
-            seen.resent,
-            seen.sent
-        ))
-    }
-}
-
-#[then(
-    "while first copies are still waiting to be sent, resends take no more than a quarter of what the first node sends"
-)]
-fn resends_a_quarter_at_most(front: &Front) -> Result<(), String> {
-    let relay = front.relay.get().ok_or("no relay")?;
-    let seen = relay.seen();
-    // Counted up to the last first copy: until then first copies were
-    // waiting to be sent.
-    let (sent, resent) = seen.at_last_first;
-    if resent * 4 <= sent {
-        Ok(())
-    } else {
-        Err(format!(
-            "{resent} of {sent} datagrams were resends while first copies were waiting"
-        ))
-    }
-}
-
 #[given("two nodes running smugglr mesh, and a relay that drops one datagram in ten")]
 fn two_through_a_lossy_relay(world: &World, front: &Front) -> Result<(), String> {
     two_on_a_relay(world, front, false, "")?;
@@ -1880,47 +1676,6 @@ fn repair_goes_on(front: &Front) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-#[given(
-    "two nodes running smugglr mesh with the backpressure setting at 1 MB, and a relay that drops one datagram in ten"
-)]
-fn two_with_a_small_line(world: &World, front: &Front) -> Result<(), String> {
-    two_on_a_relay(world, front, false, "backpressure = \"1 MB\"\n")?;
-    let relay = front.relay.get().ok_or("no relay")?;
-    relay.lose_last.store(true, Ordering::Relaxed);
-    relay.lossy.store(true, Ordering::Relaxed);
-    Ok(())
-}
-
-#[then("the second node holds the last row written within one second of its latest loss")]
-fn the_last_row_within_a_second(front: &Front) -> Result<(), String> {
-    holds_rows(front, 1, 50_002, Duration::from_secs(300))?;
-    let relay = front.relay.get().ok_or("no relay")?;
-    let last = relay
-        .last_row
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-        .ok_or("the relay saw no copy of the last row")?;
-    let seen = relay.seen();
-    let lost = seen
-        .lost
-        .get(&last)
-        .ok_or("the relay never lost the last row")?;
-    let acked = seen
-        .acked
-        .get(&last)
-        .ok_or("the second node never acknowledged the last row")?;
-    if wall_clock_skipped("the last row repaired within one second of its latest loss") {
-        return Ok(());
-    }
-    match acked.checked_duration_since(*lost) {
-        Some(took) if took > Duration::from_secs(1) => Err(format!(
-            "the last row was repaired {took:?} after its latest loss"
-        )),
-        _ => Ok(()),
-    }
 }
 
 #[given("a node whose last run ended longer ago than the sunset")]
