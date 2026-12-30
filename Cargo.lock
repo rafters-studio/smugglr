@@ -898,9 +898,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "migratr"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d394c734eebffdc6012d39e0203c7c984963b19a7dc2f38106211288ccb790c"
+checksum = "dea3ca0e77b87e9b467085979e7a6ccf60165b135ac041dd18296ed0e8b96a47"
 dependencies = [
  "migratr-format",
  "migratr-macros",
@@ -913,9 +913,9 @@ dependencies = [
 
 [[package]]
 name = "migratr-format"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3d045d3120d2c5e1897e49253f6ca2de5d59153c60bc3380048d03e1d9249ec"
+checksum = "8d02393b7720daacdca29fa856e853777b88f3abb82095a0384ebd33bfb53195"
 dependencies = [
  "serde",
  "serde_json",
@@ -926,9 +926,9 @@ dependencies = [
 
 [[package]]
 name = "migratr-macros"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3109e901fdce924f4c0df864d1ebe8ed92a3e5ee5676bc45ab84756ada9deeb"
+checksum = "b5af611eb06b8877bc346b71b2d68d7c663f7283d468c27627a6b1e142430620"
 dependencies = [
  "migratr-format",
 ]
