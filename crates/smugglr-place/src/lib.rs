@@ -21,6 +21,8 @@ pub mod libsql;
 pub mod local_file;
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
 mod queries;
+#[cfg(feature = "native")]
+pub mod rqlite;
 mod value;
 
 use smugglr_core::change::Change;
@@ -34,6 +36,8 @@ pub use libsql::Libsql;
 #[cfg(feature = "native")]
 pub use local_file::LocalFile;
 pub use queries::ident;
+#[cfg(feature = "native")]
+pub use rqlite::Rqlite;
 
 /// What a place says when it cannot do what was asked.
 #[derive(Debug, thiserror::Error)]
@@ -351,8 +355,9 @@ const OTHER_ENGINES: &[&str] = &[
 
 /// Opens the place an address names: a path or `file://` URL is a local
 /// file, an `http://` or `https://` URL a service that speaks HTTP-SQL,
-/// `d1://<database-name>` a Cloudflare D1 database and `libsql://<host>` a
-/// libSQL one, each the HTTP-SQL place through its adapter.
+/// `d1://<database-name>` a Cloudflare D1 database, `libsql://<host>` a
+/// libSQL one and `rqlite://<host>:<port>` an rqlite one, each the HTTP-SQL
+/// place through its adapter.
 ///
 /// # Errors
 /// [`Error::OtherEngine`] for a database that is not SQLite,
@@ -388,6 +393,8 @@ pub fn service(address: &str) -> Result<HttpSql, Error> {
         D1::open(name)
     } else if scheme.eq_ignore_ascii_case("libsql") {
         Libsql::open(address, libsql::AUTH_TOKEN)
+    } else if scheme.eq_ignore_ascii_case("rqlite") {
+        Rqlite::open(address, rqlite::AUTH)
     } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
         Ok(HttpSql::open(address))
     } else if OTHER_ENGINES.contains(&scheme.to_ascii_lowercase().as_str()) {

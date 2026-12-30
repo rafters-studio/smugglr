@@ -34,7 +34,7 @@ auth_var = "BUNNY_TOKEN"
 
 ## Test it
 
-`pnpm test` is one story of the shop, told in `test/run.mjs`, with the binary
+`pnpm test` is one story of the shop, told in `test/story.mjs`, with the binary
 built from this repository, which needs Rust's `cargo`:
 
 ```sh

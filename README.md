@@ -1,6 +1,6 @@
 # smugglr
 
-smugglr keeps SQLite databases in step. One Rust binary, four kinds of place: a local file, a service that speaks HTTP-SQL, Cloudflare D1, and a libSQL database at Turso, at Bunny or on a server of your own. On a local network where nobody is in charge, `smugglr mesh` keeps the nodes in step as changes happen. Each row is compared by a 16-byte BLAKE3 hash of its contents, so only rows that changed cross the wire. A row changed in both places stops and is named; nothing is overwritten unless you say so.
+smugglr keeps SQLite databases in step. One Rust binary, five kinds of place: a local file, a service that speaks HTTP-SQL, Cloudflare D1, a libSQL database at Turso, at Bunny or on a server of your own, and rqlite. On a local network where nobody is in charge, `smugglr mesh` keeps the nodes in step as changes happen. Each row is compared by a 16-byte BLAKE3 hash of its contents, so only rows that changed cross the wire. A row changed in both places stops and is named; nothing is overwritten unless you say so.
 
 smugglr is not a database. It moves rows between databases and keeps its own memory in files in its config directory.
 
@@ -130,10 +130,12 @@ smugglr sync: done
 | `d1://<database-name>` | a Cloudflare D1 database | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
 | `libsql://<host>` | a libSQL database: Turso, Bunny Database or a server of your own | `LIBSQL_AUTH_TOKEN` |
 | `libsql://<host>:<port>?tls=0` | a libSQL server without TLS | `LIBSQL_AUTH_TOKEN`, when it is set |
+| `rqlite://<host>:<port>` | an rqlite database, by one of its nodes, the same one every time | `RQLITE_AUTH`, as `name:password`, when it is set |
+| `rqlite://<host>:<port>?tls=0` | an rqlite node without TLS | the same |
 
 The D1 token needs D1 edit permission. A missing variable is refused by name, exit 2.
 
-A libSQL address takes nothing else after the host. One that does, such as `?authToken=`, is refused without being printed. To sync two libSQL services with each other, name the variable that holds each one's token in the config:
+A libSQL or rqlite address takes nothing else. One with more in it, such as `?authToken=` or a name and password before the host, is refused without being printed. To sync two such services with each other, name the variable that holds each one's token, or name and password, in the config:
 
 ```toml
 [places."libsql://shop-ada.turso.io"]
@@ -143,7 +145,9 @@ auth_var = "TURSO_TOKEN"
 auth_var = "BUNNY_TOKEN"
 ```
 
-`examples/libsql` is a shop kept in step with a libSQL database.
+smugglr remembers a database by its address. Another node of the same rqlite cluster is another address, so the next run there is a first sync, which sees no deletes and brings deleted rows back. A server with TLS needs a certificate from a public authority; one signed by your own is refused.
+
+`examples/libsql` is a shop kept in step with a libSQL database, and `examples/rqlite` the same shop with rqlite.
 
 smugglr keeps no secrets and has no environment of its own: it runs inside the environment of the project that calls it. Each project's `.env` holds the variables, or a secrets manager does. With 1Password Environments:
 
@@ -183,7 +187,7 @@ smugglr sync: too much
   Move it with: smugglr stash ./laptop/shop.db <dir> --key-file <path> --node <name> --whole, then smugglr retrieve ./server/shop.db <dir> --key-file <path> --node <name>
 ```
 
-A value over 2 MB is not carried: the record names its row as refused, and every other row moves. `max_value`, written as `max_wire` is, raises that, up to the smaller limit of the two places: 475 MB for a local file, 2.375 MB for libSQL and 950 kB for D1, where a larger value is refused whatever `max_value` says. Here `n2` holds 3 MB, and with `max_value = "4 MB"` the next run carries it:
+A value over 2 MB is not carried: the record names its row as refused, and every other row moves. `max_value`, written as `max_wire` is, raises that, up to the smaller limit of the two places: 475 MB for a local file or rqlite, 2.375 MB for libSQL and 950 kB for D1, where a larger value is refused whatever `max_value` says. Here `n2` holds 3 MB, and with `max_value = "4 MB"` the next run carries it:
 
 ```
 $ smugglr sync ./laptop/shop.db ./server/shop.db | sed "s#$PWD#.#g"
@@ -194,7 +198,7 @@ smugglr sync: done
   refused: notes n2: a value of 3000000 bytes in body is over the value limit of 2000000 bytes for ./server/shop.db
 ```
 
-`max_answer` sets the most one answer of a service may carry when smugglr reads rows from it, written as `max_wire` is: for every service at the top of the file, for one under its address as the command line names it. Without it, D1's is 50 MB and libSQL's 10 MB, and a service at an `https://` address is asked for a whole table until it refuses one. With it, the service adds up a read's bytes before it answers, so it reads those rows twice, and one that bills by rows read bills for both. A size that cannot be read is a usage error, exit 2.
+`max_answer` sets the most one answer of a service may carry when smugglr reads rows from it, written as `max_wire` is: for every service at the top of the file, for one under its address as the command line names it. Without it, D1's is 50 MB and libSQL's 10 MB, and rqlite or a service at an `https://` address is asked for a whole table until it refuses one. With it, the service adds up a read's bytes before it answers, so it reads those rows twice, and one that bills by rows read bills for both. A size that cannot be read is a usage error, exit 2.
 
 ```toml
 max_answer = "20 MB"

@@ -41,6 +41,10 @@ run said "done" and exited 0.
   `LIBSQL_AUTH_TOKEN`, or from the variable `auth_var` names under
   `[places."<address>"]` in the config. `examples/libsql` keeps a shop in step
   with one.
+- `rqlite://<host>:<port>` is a place in every command that takes one, with
+  `?tls=0` for a node without TLS (#752). The name and password come from
+  `RQLITE_AUTH`, as `name:password`, or from the variable `auth_var` names.
+  `examples/rqlite` keeps a shop in step with one.
 
 ### Changed
 
