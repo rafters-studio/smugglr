@@ -163,6 +163,36 @@ fn set_aside(snapshot: &Path) -> PathBuf {
     snapshot.with_file_name(name.replace(".smugglr.db", ".smugglr-before.db"))
 }
 
+/// Why nothing is taken from or brought to the database at `address`: its last
+/// migration changed rows it should not have, and the snapshot from before it
+/// is still set aside. `None` when it is not, or `address` is not a file, or
+/// without `safe`. It only looks whether the snapshot is there.
+#[must_use]
+pub fn held_back(address: &str, safe: bool) -> Option<String> {
+    let aside = set_aside(&snapshot_path(Path::new(file_path(address)?)));
+    (safe && aside.exists()).then(|| {
+        format!(
+            "The last migration changed rows of a table it does not name, and the snapshot from \
+             before it is not back yet, so nothing changed.\n{}",
+            put_back(address, &aside)
+        )
+    })
+}
+
+/// How to put `snapshot` back over the database at `address`. Journal files
+/// left beside it belong to what it held, and would be read into the snapshot.
+fn put_back(address: &str, snapshot: &Path) -> String {
+    let local = file_path(address).unwrap_or(address);
+    format!(
+        "The snapshot {} is the way back. With nothing else using {local}, remove {local}-wal and \
+         {local}-shm if they are there, then move the snapshot over {local}, and run again. That \
+         undoes the migration and every other change made to {local} since. If the migration was \
+         meant to do it, set safe to false under [migratr] instead, and delete the snapshot once \
+         the change is where it should be.",
+        snapshot.display()
+    )
+}
+
 /// The tables that differ between two databases of the same tables: each row,
 /// as its table and key, that one holds and the other does not hold the same,
 /// the ledger left out.
@@ -245,7 +275,7 @@ impl Run<'_> {
 
     fn go<E: Executor>(&mut self, place: &mut E) -> Result<Outcome, Error> {
         let aside = set_aside(&self.snapshot);
-        if self.request.safe && aside.exists() {
+        if let Some(held_back) = held_back(&self.request.source, self.request.safe) {
             let mut held = smugglr_place::open(&aside.display().to_string()).map_err(stop)?;
             let differ =
                 differing(held.as_mut(), self.source.as_mut(), &self.ignore).map_err(stop)?;
@@ -255,10 +285,7 @@ impl Run<'_> {
             }
             let tables: Vec<String> = tables.iter().map(|(t, n)| format!("{t} {n}")).collect();
             return Err(Error::Stop(format!(
-                "The last migration changed rows of a table it does not name, and the snapshot \
-                 from before it is not back yet, so nothing changed.\n{}\nRows that differ from \
-                 the snapshot now, by table: {}.",
-                self.put_back(&aside),
+                "{held_back}\nRows that differ from the snapshot now, by table: {}.",
                 if tables.is_empty() {
                     "none".to_owned()
                 } else {
@@ -487,20 +514,8 @@ impl Run<'_> {
              {}.\n{}",
             changed.join("; "),
             self.request.target,
-            self.put_back(&aside)
+            put_back(&self.request.source, &aside)
         )))
-    }
-
-    /// How to put `snapshot` back over the local database. Journal files left
-    /// beside it belong to what it held, and would be read into the snapshot.
-    fn put_back(&self, snapshot: &Path) -> String {
-        let local = file_path(&self.request.source).unwrap_or(&self.request.source);
-        format!(
-            "The snapshot {} is the way back. With nothing else using {local}, remove {local}-wal \
-             and {local}-shm if they are there, then move the snapshot over {local}, and run \
-             again. That undoes the migration and every other change made to {local} since.",
-            snapshot.display()
-        )
     }
 
     /// Each table of the local database that `named` leaves out, with its

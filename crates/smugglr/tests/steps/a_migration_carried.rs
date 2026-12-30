@@ -78,7 +78,7 @@ const BARCODE_ANEW: &str = r#"{"up": [
     {"op": "drop_column", "table": "album", "column": {"name": "barcode", "type": "INTEGER", "unique": true}},
     {"op": "add_column", "table": "album", "column": {"name": "barcode", "type": "INTEGER"}}]}"#;
 /// One that every other table references.
-pub(crate) const NO_CODE: &str = r#"{"up": [{"op": "drop_column", "table": "artist",
+const NO_CODE: &str = r#"{"up": [{"op": "drop_column", "table": "artist",
     "column": {"name": "code", "type": "TEXT", "unique": true}}]}"#;
 
 const TABLES: [&str; 4] = ["artist", "album", "credit", "sale"];

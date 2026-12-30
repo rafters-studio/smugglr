@@ -304,6 +304,14 @@ fn sync_run(command: &Sync) -> ExitCode {
         drop((source, target));
         return carry_command(&request, command.json);
     }
+    let safe = settings.safe != Some(false);
+    if let Some(why) = [&command.places[0], &command.places[1]]
+        .into_iter()
+        .find_map(|place| migratr::held_back(place, safe))
+    {
+        eprintln!("{why}");
+        return ExitCode::from(STOPPED);
+    }
     match sync(source.as_mut(), target.as_mut(), &options) {
         Ok(record) => {
             print_record(&record, command.json);

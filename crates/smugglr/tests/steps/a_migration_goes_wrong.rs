@@ -6,9 +6,9 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::a_migration_carried::{
-    ADD_TAG, BY_HAND, Carrying, FIRST, NO_CODE, TAG, VISITS, a_laptop, as_the_laptop, configure,
-    exec, exec_there, ledger, migrations, migratr, place_address, printed, record, said, said_json,
-    shop, snapshot_path, tables, write,
+    ADD_TAG, BY_HAND, Carrying, FIRST, TAG, VISITS, a_laptop, as_the_laptop, configure, exec,
+    exec_there, ledger, migrations, migratr, place_address, printed, record, said, said_json, shop,
+    snapshot_path, tables, write,
 };
 use crate::setup::{World, rows_of, sql_on};
 use crate::week_of_selling::waits;
@@ -311,13 +311,15 @@ fn it_names_the_version(world: &World, carrying: &Carrying) -> Result<(), String
 
 // A migration that empties a table it does not name.
 
-/// migratr 0.3.0 rebuilds a table with the tables that reference it, and
-/// empties those that reference them (migratr #108): a fault it reports
-/// nothing of. With it mended, this story needs another.
 const TRACKS: &str = r#"{"up": [{"op": "create_table", "table": "track", "columns": [
     {"name": "id", "type": "TEXT", "primary_key": 1},
     {"name": "album_id", "type": "TEXT",
      "references": {"table": "album", "column": "id", "on_delete": "CASCADE"}}]}]}"#;
+/// SQLite empties a table before it drops it, and the foreign key then empties
+/// the tracks, which nothing here names (migratr #110).
+const NO_ALBUMS: &str = r#"{"up": [{"op": "drop_table", "table": "album", "definition": {
+    "name": "album", "columns": [{"name": "id", "type": "TEXT", "primary_key": 1}],
+    "sql": "CREATE TABLE album (id TEXT PRIMARY KEY)"}}]}"#;
 const THREE_TRACKS: &str =
     "INSERT INTO track VALUES ('t1', 'post'), ('t2', 'post'), ('t3', 'pastel');";
 
@@ -350,7 +352,15 @@ fn a_shop_with_tracks(world: &World, carrying: &Carrying, place: String) -> Resu
 const PUT_BACK: &str = "The snapshot ./.migratr/snapshots/laptop.smugglr-before.db is the way back. With \
      nothing else using ./laptop.db, remove ./laptop.db-wal and ./laptop.db-shm if they are there, then \
      move the snapshot over ./laptop.db, and run again. That undoes the migration and every other change \
-     made to ./laptop.db since.\n";
+     made to ./laptop.db since. If the migration was meant to do it, set safe to false under [migratr] \
+     instead, and delete the snapshot once the change is where it should be.\n";
+const NOT_BACK: &str = "The last migration changed rows of a table it does not name, and the snapshot \
+     from before it is not back yet, so nothing changed.\n";
+
+#[when("she writes a migration that drops the albums, and the tracks go with them")]
+fn she_drops_the_albums(world: &World) -> Result<(), String> {
+    write(world, "20261202000000_no_albums.json", NO_ALBUMS)
+}
 
 #[then(
     "it stops and names the table that lost its rows, the place is as it was, and the snapshot is the way back"
@@ -371,37 +381,95 @@ fn aside(world: &World) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
-#[when("she edits an album")]
-fn she_edits_an_album(carrying: &Carrying) -> Result<(), String> {
-    price(&carrying.laptop()?, "27")
+#[when("she edits a credit")]
+fn she_edits_a_credit(carrying: &Carrying) -> Result<(), String> {
+    let sql = "UPDATE credit SET role = 'producer, mixing' WHERE id = 'c1'";
+    sql_on(&carrying.laptop()?, sql)
 }
 
 #[then(
     "it stops until the snapshot is put back, says how and what goes with it, and nothing has changed"
 )]
 fn it_waits_for_the_snapshot(world: &World, carrying: &Carrying) -> Result<(), String> {
-    // The three artists have lost a column.
-    said(
-        world,
-        3,
-        &format!(
-            "The last migration changed rows of a table it does not name, and the snapshot from \
-             before it is not back yet, so nothing changed.\n{PUT_BACK}Rows that differ from the \
-             snapshot now, by table: album 1, artist 3, track 3.\n"
-        ),
-    )?;
+    let differ = "Rows that differ from the snapshot now, by table: album 3, credit 1, track 3.\n";
+    said(world, 3, &format!("{NOT_BACK}{PUT_BACK}{differ}"))?;
     carrying.unchanged()
+}
+
+#[when("she syncs, either way round, asks what a sync would do, and stashes the laptop")]
+fn she_tries_the_rest(world: &World, carrying: &Carrying) -> Result<(), String> {
+    carrying.keep()?;
+    let (laptop, there) = (carrying.laptop()?, place_address(world)?);
+    let folder = world.folder()?;
+    let (key, blobs) = (folder.join("key"), folder.join("blobs"));
+    std::fs::write(&key, "ab".repeat(32)).map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(&blobs).map_err(|err| err.to_string())?;
+    let [key, blobs] = [key, blobs].map(|path| path.display().to_string());
+    let answers = [
+        vec!["sync", &laptop, &there],
+        vec!["sync", &there, &laptop],
+        vec!["sync", &laptop, &there, "--dryrun"],
+        vec![
+            "stash",
+            &laptop,
+            &blobs,
+            "--key-file",
+            &key,
+            "--node",
+            "laptop",
+        ],
+    ]
+    .iter()
+    .map(|args| world.smugglr(args))
+    .collect::<Result<_, _>>()?;
+    carrying.answers.set(answers);
+    Ok(())
+}
+
+#[then("each stops until the snapshot is put back and says how, and nothing has changed")]
+fn each_waits(world: &World, carrying: &Carrying) -> Result<(), String> {
+    for answer in carrying.answers.get().ok_or("smugglr was not run")? {
+        world.output.set(answer.clone());
+        let (code, said) = printed(world)?;
+        if code != Some(3)
+            || !answer.stdout.is_empty()
+            || !said.starts_with(&format!("{NOT_BACK}{PUT_BACK}"))
+        {
+            return Err(format!("smugglr exited {code:?}, printing {said}"));
+        }
+    }
+    let blobs = std::fs::read_dir(world.folder()?.join("blobs")).map_err(|err| err.to_string())?;
+    if blobs.count() != 0 {
+        return Err("a blob was made".to_owned());
+    }
+    carrying.unchanged()
+}
+
+#[when("she turns safe off, and syncs")]
+fn she_syncs_without_safe(world: &World, carrying: &Carrying) -> Result<(), String> {
+    configure(world, "", false)?;
+    carrying.run(world, &[])
+}
+
+#[then("it goes on, and stops on the two shapes")]
+fn it_stops_on_the_shapes(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let (code, said) = printed(world)?;
+    if code == Some(3) && said.contains("  shape: The table album is in ") {
+        carrying.unchanged()
+    } else {
+        Err(format!("smugglr exited {code:?}, printing {said}"))
+    }
 }
 
 /// The app's last edits are in the -wal alone when it is killed, and the
 /// -wal and -shm stay beside the database.
-#[when("her app is killed with an edit in its -wal, and she does what it says")]
+#[when("her app is killed with an edit in its -wal, and she does what it says, safe on")]
 fn she_does_what_it_says(world: &World, carrying: &Carrying) -> Result<(), String> {
     let words = |err: std::io::Error| err.to_string();
     let laptop = carrying.laptop()?;
     let files = ["", "-wal", "-shm"].map(|end| format!("{laptop}{end}"));
     let app = Connection::open(&laptop).map_err(|err| err.to_string())?;
-    app.execute_batch("UPDATE album SET title = title || ' again'; DELETE FROM credit;")
+    app.execute_batch("UPDATE sale SET paid = 0; DELETE FROM credit;")
         .map_err(|err| err.to_string())?;
     let left = files.clone().map(std::fs::read);
     drop(app);
@@ -409,6 +477,7 @@ fn she_does_what_it_says(world: &World, carrying: &Carrying) -> Result<(), Strin
         std::fs::write(file, bytes.map_err(words)?).map_err(words)?;
     }
 
+    configure(world, "", true)?;
     std::fs::remove_file(&files[1]).map_err(words)?;
     std::fs::remove_file(&files[2]).map_err(words)?;
     std::fs::rename(aside(world)?, &laptop).map_err(words)?;
@@ -428,7 +497,7 @@ fn she_does_what_it_says(world: &World, carrying: &Carrying) -> Result<(), Strin
 fn she_writes_another(world: &World) -> Result<(), String> {
     let dir = migrations(world)?;
     std::fs::rename(
-        dir.join("20261202000000_no_code.json"),
+        dir.join("20261202000000_no_albums.json"),
         dir.with_file_name("later.json"),
     )
     .map_err(|err| err.to_string())?;
@@ -471,7 +540,7 @@ fn both_hold_every_track(world: &World, carrying: &Carrying) -> Result<(), Strin
 
 #[when("she turns safe off, and writes the migration again")]
 fn she_writes_it_again(world: &World) -> Result<(), String> {
-    write(world, "20261202000000_no_code.json", NO_CODE)?;
+    write(world, "20261202000000_no_albums.json", NO_ALBUMS)?;
     configure(world, "", false)
 }
 
@@ -488,6 +557,22 @@ fn nothing_is_checked(world: &World, carrying: &Carrying) -> Result<(), String> 
         carrying.place_unchanged()
     } else {
         Err(format!("the laptop's ledger holds {held}"))
+    }
+}
+
+#[then("the albums and the tracks are gone from both, as she meant")]
+fn they_are_gone(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let (code, said) = printed(world)?;
+    let left = [carrying.laptop()?, carrying.there()?].map(|path| {
+        let albums = rows_of(&path, "SELECT 1 FROM sqlite_schema WHERE name = 'album'");
+        Ok::<_, String>((albums?.len(), tracks(&path)?))
+    });
+    if code == Some(0) && left == [Ok((0, 0)), Ok((0, 0))] {
+        Ok(())
+    } else {
+        Err(format!(
+            "smugglr exited {code:?}, leaving {left:?}, printing {said}"
+        ))
     }
 }
 

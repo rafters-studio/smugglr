@@ -73,15 +73,19 @@ Feature: that migration goes wrong, and no row is lost
   @module-smugglr
   Scenario Outline: a migration that empties a table it does not name is stopped before it is carried
     Given a shop whose albums have tracks, on a laptop and in <place>, in step
-    When she writes a migration that takes a column from a table others reference
+    When she writes a migration that drops the albums, and the tracks go with them
     And she carries
     Then it stops and names the table that lost its rows, the place is as it was, and the snapshot is the way back
-    When she edits an album
+    When she edits a credit
     And she carries
     Then it stops until the snapshot is put back, says how and what goes with it, and nothing has changed
     When she asks what it would do
     Then it stops until the snapshot is put back, says how and what goes with it, and nothing has changed
-    When her app is killed with an edit in its -wal, and she does what it says
+    When she syncs, either way round, asks what a sync would do, and stashes the laptop
+    Then each stops until the snapshot is put back and says how, and nothing has changed
+    When she turns safe off, and syncs
+    Then it goes on, and stops on the two shapes
+    When her app is killed with an edit in its -wal, and she does what it says, safe on
     And she writes a migration with raw SQL in place of that one
     And she carries
     Then it says that one could not be checked, and the laptop has run it with every track
@@ -90,6 +94,8 @@ Feature: that migration goes wrong, and no row is lost
     When she turns safe off, and writes the migration again
     And she carries
     Then nothing is checked, and the laptop has run it
+    When she carries
+    Then the albums and the tracks are gone from both, as she meant
 
     Examples:
       | place         |

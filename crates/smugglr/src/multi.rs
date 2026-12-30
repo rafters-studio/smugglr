@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use smugglr::Config;
 use smugglr::config::Services;
+use smugglr::migratr::held_back;
 use smugglr_core::envelope::GRAVEYARD;
 use smugglr_core::hex::{hex, unhex};
 use smugglr_core::plan::SyncMode;
@@ -69,7 +70,7 @@ pub(crate) fn run(stash: bool, args: &[String]) -> ExitCode {
         Ok(command) => command,
         Err(err) => return usage(&err),
     };
-    let (settings, services) = match settings(&command) {
+    let (settings, services, safe) = match settings(&command) {
         Ok(settings) => settings,
         Err(err) => return usage(&err),
     };
@@ -96,6 +97,11 @@ pub(crate) fn run(stash: bool, args: &[String]) -> ExitCode {
     let [place, path] = command.places.as_slice() else {
         return usage("give a place and a blob or directory");
     };
+    // A stash would sign the rows a migration lost as deletes.
+    if stash && let Some(why) = held_back(place, safe) {
+        eprintln!("{why}");
+        return ExitCode::from(STOPPED);
+    }
     let mut place = match services.open(place) {
         Ok(place) => place,
         Err(err) => return usage(&err.to_string()),
@@ -180,9 +186,9 @@ fn parse(stash: bool, args: &[String]) -> Result<Multi, String> {
     Ok(command)
 }
 
-/// The settings a command line gives, with the config's, and the most one
-/// answer of a service may carry.
-fn settings(command: &Multi) -> Result<(Settings, Services), String> {
+/// The settings a command line gives, with the config's, the most one answer
+/// of a service may carry, and whether `[migratr]` is safe.
+fn settings(command: &Multi) -> Result<(Settings, Services, bool), String> {
     let config_dir = smugglr_memory::config_dir()
         .ok_or("smugglr has no config directory: set XDG_CONFIG_HOME or HOME")?;
     let config = Config::load(&config_dir).map_err(|err| err.to_string())?;
@@ -202,7 +208,8 @@ fn settings(command: &Multi) -> Result<(Settings, Services), String> {
         steering: config.steering,
         ignore: config.ignore,
     };
-    Ok((settings, config.services))
+    let safe = config.migratr.safe != Some(false);
+    Ok((settings, config.services, safe))
 }
 
 /// The shared key a key file holds: 64 hex digits, or 32 bytes.
