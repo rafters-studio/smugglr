@@ -96,6 +96,11 @@ pub const CHANGED_HERE_AND_IN_BLOB: &str = "These rows changed here and in the b
 pub const WAITING: &str = "These rows wait for an earlier change to them that this place has \
      not seen. Retrieve the blob that holds it, then this blob again.";
 
+/// Why a table is not done when a row moved here between smugglr's read of it
+/// and its write (FR-SMUGGLR-077): nothing is missing, and nothing was lost.
+pub const MOVED_HERE: &str = "These rows changed here while smugglr was writing them, so it kept \
+     what is here. Retrieve this blob again.";
+
 /// Why a table is not done when a blob's header or changes do not match
 /// their signature under the key, or their values do not hash to their `to`.
 pub const REFUSED: &str = "This blob's header or changes do not match their signature under \

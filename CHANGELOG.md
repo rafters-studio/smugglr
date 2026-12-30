@@ -30,6 +30,12 @@ run said "done" and exited 0.
   node on a service took a second change as written when it was not, and then
   offered the old row to its peers as its own edit, over the newer one.
   `smugglr sync` writes each row once, so it does not do this.
+- `smugglr retrieve --sync-mode last` takes a later copy from any blob (#619).
+  From 0.6.0 to 0.6.7 it never did from a blob of changes, only, since 0.6.2,
+  from a whole one: it kept the older row here and said that the row waits for
+  an earlier change, when none was missing. The row it replaces is now counted
+  and named as overwritten. When a row changes here while smugglr writes it, the record
+  says that, and not that something is missing.
 - A `smugglr mesh` node no longer reads its whole database when nothing has
   changed in it (#758). Since the first mesh release, 0.6.1, a node read and
   hashed every row again and again, waiting only twice as long as the last
