@@ -8,6 +8,7 @@ is silent. Also counts false stops and rows that came back.
 
 Usage: sweep.py <binary> <layout> <seed> <base-port> <out-dir>
 Layouts: one, two, later, three (sleepers past the sunset), toomuch, inside.
+ENGINE in the environment names the engine, s50 when not set.
 Prints one JSON line."""
 import json
 import os
@@ -26,6 +27,7 @@ rng = random.Random(seed)
 NODES = 5
 SUNSET = int(os.environ.get("SUNSET", "12"))
 LOSS = 0.10
+ENGINE = os.environ.get("ENGINE", "s50")
 root = os.path.join(out, f"{layout}-{seed}")
 shutil.rmtree(root, ignore_errors=True)
 os.makedirs(root)
@@ -85,7 +87,7 @@ class Node:
         extra = "mesh_wire = 1500\n" if layout == "toomuch" else ""
         open(os.path.join(self.dir, "config", "smugglr", "config.toml"), "w").write(
             f"port = {port_of[i]}\npeers = {json.dumps(peers)}\ngraveyard = {SUNSET}\n"
-            f'steering = "updated_at"\n{extra}'
+            f'steering = "updated_at"\nengine = "{ENGINE}"\n{extra}'
         )
         self.db = os.path.join(self.dir, "n.db")
         c = sqlite3.connect(self.db)
@@ -140,7 +142,8 @@ deleted, inserted = set(), 0
 
 def stamp():
     clock["n"] += 1
-    return f"2026-02-01T00:00:00.{clock['n']:06}"
+    # A minute a change, so 2jz-gte, which asks from ten minutes back, leaves rows behind.
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1769904000 + 60 * clock["n"]))
 
 
 def work(awake, count):

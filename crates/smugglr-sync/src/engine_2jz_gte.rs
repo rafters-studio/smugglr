@@ -43,8 +43,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use smugglr_core::change::op;
 use smugglr_core::plan::{Hashes, Plan, Side, SyncMode, Write, not_read_back};
-use smugglr_core::record::{self, NO_STEERING_VALUE, Record, Refused, unread};
-use smugglr_core::steering::{Format, Furthest, Moment, further_on, furthest, is_uuid7};
+use smugglr_core::record::{self, Record, Refused};
+use smugglr_core::steering::{Columns, Furthest, Moment, Seen, further_on, furthest};
 use smugglr_core::weight::DEFAULT_MAX_VALUE;
 use smugglr_place::{Place, Table};
 
@@ -85,16 +85,8 @@ pub(crate) fn sync(
         if !theirs_every.iter().any(|other| other.name == table.name) {
             continue;
         }
-        let columns: Vec<String> = options
-            .steering
-            .column(&table.name)
-            .into_iter()
-            .flat_map(|named| named.split(','))
-            .map(str::trim)
-            .filter(|column| table.columns.iter().any(|c| c == column))
-            .map(str::to_owned)
-            .collect();
-        let steering = Column {
+        let columns = options.steering.columns(&table.name, &table.columns);
+        let steering = Columns {
             names: &columns,
             format: options.steering.format(&table.name),
         };
@@ -212,13 +204,6 @@ pub(crate) fn sync(
     Ok(record)
 }
 
-/// A table's steering columns, and how their text writes a date.
-#[derive(Debug, Clone, Copy)]
-struct Column<'a> {
-    names: &'a [String],
-    format: Option<&'a Format>,
-}
-
 /// What a run read of one table.
 struct Read {
     /// The source's hashes.
@@ -226,46 +211,6 @@ struct Read {
     /// The target's.
     there: Hashes,
     seen: Seen,
-}
-
-/// What the steering values of the rows read say of the table's cursor.
-#[derive(Debug, Default)]
-struct Seen {
-    /// The furthest moment.
-    top: Option<Moment>,
-    /// A row has no moment a cursor can stand at, so the table keeps none.
-    cursorless: bool,
-    /// Why, when the row has no steering value or one that cannot be read.
-    why: Option<String>,
-}
-
-impl Seen {
-    /// Takes one row's steering `values`, and returns its moment.
-    fn take(&mut self, table: &Table, steering: Column, values: &[String]) -> Option<Moment> {
-        let at = match furthest(values.iter().map(String::as_str), steering.format) {
-            Furthest::At(value) => Moment::read(value, steering.format),
-            Furthest::Nowhere => {
-                self.why.get_or_insert_with(|| NO_STEERING_VALUE.to_owned());
-                None
-            }
-            Furthest::Unreadable(i) => {
-                // Said over a missing value: it is the one a person can set
-                // right in the config.
-                let column = steering.names.get(i).map_or("", String::as_str);
-                self.why = Some(unread(column, steering.format));
-                None
-            }
-        };
-        // A UUIDv7 in the key is as it was when its row was made.
-        let keyed = steering
-            .names
-            .iter()
-            .zip(values)
-            .any(|(name, value)| table.key.contains(name) && is_uuid7(value));
-        self.cursorless |= keyed || at.is_none();
-        self.top = self.top.max(at);
-        at
-    }
 }
 
 /// Each place's hashes for the table, and what its steering values say of the
@@ -279,7 +224,7 @@ impl Seen {
 /// written during the run is at or past the cursor the run leaves.
 fn read(
     table: &Table,
-    steering: Column,
+    steering: Columns,
     cursor: Option<Moment>,
     source: &mut dyn Place,
     target: &mut dyn Place,
@@ -293,7 +238,7 @@ fn read(
         let past = |place: &mut dyn Place, seen: &mut Seen| -> Result<Hashes, Error> {
             let mut hashes = Hashes::new();
             for (key, hash, values) in place.hashes_from(table, columns, cursor)? {
-                if seen.take(table, steering, &values) >= Some(cursor) {
+                if seen.take(&table.key, steering, &values) >= Some(cursor) {
                     hashes.insert(key, hash);
                 }
             }
@@ -323,10 +268,10 @@ fn read(
     let mut seen = Seen::default();
     if !columns.is_empty() {
         for values in source.values(table, columns)? {
-            seen.take(table, steering, &values);
+            seen.take(&table.key, steering, &values);
         }
         for values in target.values(table, columns)? {
-            seen.take(table, steering, &values);
+            seen.take(&table.key, steering, &values);
         }
     }
     Ok(Read {
@@ -339,7 +284,7 @@ fn read(
 /// What the run does to the table: the engine's groups, as writes.
 fn classify(
     table: &Table,
-    steering: Column,
+    steering: Columns,
     here: &Hashes,
     there: &Hashes,
     mode: SyncMode,
@@ -414,7 +359,7 @@ fn stamps(
     table: &Table,
     place: &mut dyn Place,
     keys: &[Key],
-    steering: Column,
+    steering: Columns,
 ) -> Result<BTreeMap<Key, String>, Error> {
     let at: Vec<usize> = steering
         .names

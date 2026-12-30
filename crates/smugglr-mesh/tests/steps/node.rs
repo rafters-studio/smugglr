@@ -354,6 +354,7 @@ impl Net {
             graveyard,
             sync_mode: SyncMode::Stop,
             steering: Steering::default(),
+            two_jz_gte: false,
             ignore: Vec::new(),
             k: K,
             backpressure,

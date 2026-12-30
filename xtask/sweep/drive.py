@@ -3,7 +3,7 @@
 
 Usage: drive.py <binary> <results.jsonl> <seeds> <layouts>
 Layouts: one,two,later,three,toomuch,inside. SUNSET in the environment sets the
-sunset in seconds, 12 when not set. A run with a silent row writes its records and
+sunset in seconds, 12 when not set, and ENGINE the engine, s50 when not set. A run with a silent row writes its records and
 each silent key's history to <results.jsonl>.records."""
 import json, os, subprocess, sys, tempfile, threading, queue
 HERE = os.path.dirname(os.path.abspath(__file__))

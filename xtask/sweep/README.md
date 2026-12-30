@@ -7,6 +7,8 @@ A row is **silent** when it differs at the end and no node's record names it. A 
     cargo build --release -p smugglr
     SUNSET=30 python3 xtask/sweep/drive.py target/release/smugglr results.jsonl 20 one,two,later,three,toomuch,inside
 
+`ENGINE=2jz-gte` before it runs the nodes on that engine.
+
 That is about 25 minutes. Run it when a change touches how a node decides, settles, resends or catches up, and put the table it prints in the PR. A silent row's history, from every node's journal and outbox, is in `results.jsonl.records`.
 
 | Layout | What it does |

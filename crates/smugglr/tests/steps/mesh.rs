@@ -29,7 +29,7 @@ use smugglr_core::shape::{Column, Stamp};
 use crate::setup::World;
 
 /// The table every node's database holds.
-const NOTES: &str = "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT)";
+const NOTES: &str = "CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, body TEXT)";
 
 /// The table of large rows every node's database holds beside it.
 const FILES: &str = "CREATE TABLE files (id TEXT PRIMARY KEY, body TEXT, data BLOB)";
@@ -628,6 +628,70 @@ fn two_nodes_one_key(world: &World, front: &Front) -> Result<(), String> {
         "",
     )?;
     front.key.set(key);
+    Ok(())
+}
+
+/// Writes note `id` on node `index`, stamped `away` from now.
+fn stamped(front: &Front, index: usize, id: &str, away: &str) -> Result<(), String> {
+    front.sql(
+        index,
+        &format!(
+            "INSERT OR REPLACE INTO notes VALUES \
+             ('{id}', 'written', strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '{away}'))"
+        ),
+    )
+}
+
+#[given(
+    "two nodes whose config names the engine 2jz-gte, and the second's rows are stamped by a clock two minutes ahead"
+)]
+fn two_nodes_on_2jz_gte(world: &World, front: &Front) -> Result<(), String> {
+    for name in ["left", "right"] {
+        let folder = world.folder()?.join(name);
+        std::fs::create_dir_all(&folder).map_err(|err| err.to_string())?;
+        Connection::open(folder.join("node.db"))
+            .and_then(|db| {
+                db.execute_batch(
+                    "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT, updated_at TEXT); \
+                     INSERT INTO notes VALUES ('edited', 'before', '2026-01-01T00:00:00Z')",
+                )
+            })
+            .map_err(|err| err.to_string())?;
+    }
+    let key = key_file(world, front, "mesh.key")?;
+    start_named(
+        world,
+        front,
+        &[
+            ("left", &key, FrontEnd::Mesh),
+            ("right", &key, FrontEnd::Mesh),
+        ],
+        "engine = \"2jz-gte\"\nsteering = \"updated_at\"\n",
+    )
+}
+
+#[when(
+    "the second sends a row, and a program on the first adds a row, edits another, and commits one it stamped five minutes ago"
+)]
+fn rows_from_both(front: &Front) -> Result<(), String> {
+    stamped(front, 1, "ahead", "+2 minutes")?;
+    front.holds(0, "ahead", "written")?;
+    // Two seconds old, so not later than the node's now, which is in whole
+    // seconds: the look that finds them moves what is read from.
+    stamped(front, 0, "added", "-2 seconds")?;
+    stamped(front, 0, "edited", "-2 seconds")?;
+    front.holds(1, "added", "written")?;
+    front.holds(1, "edited", "written")?;
+    stamped(front, 0, "late", "-5 minutes")
+}
+
+#[then("both nodes hold all four")]
+fn both_hold_all_four(front: &Front) -> Result<(), String> {
+    for index in [0, 1] {
+        for id in ["ahead", "added", "edited", "late"] {
+            front.holds(index, id, "written")?;
+        }
+    }
     Ok(())
 }
 

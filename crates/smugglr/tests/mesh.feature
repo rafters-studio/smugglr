@@ -152,3 +152,9 @@ Feature: smugglr mesh as a command: its front ends, its node's name and port, it
     Given three nodes running smugglr mesh, one waking with more unacknowledged changes than fit one datagram
     When it says wazzup and one part of its batch is lost
     Then every part is answered, each datagram is at most about 1,200 bytes, and the lost part was sent again
+
+  @criterion-01a2c4cc-fa5d-7702-8fe3-f4294df88239 @module-mesh
+  Scenario: a mesh on 2jz-gte
+    Given two nodes whose config names the engine 2jz-gte, and the second's rows are stamped by a clock two minutes ahead
+    When the second sends a row, and a program on the first adds a row, edits another, and commits one it stamped five minutes ago
+    Then both nodes hold all four

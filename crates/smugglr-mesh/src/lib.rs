@@ -8,7 +8,8 @@
 //! member list.
 //!
 //! It finds its own changes by comparing each row's hash with its last hash
-//! per key, and sends each change as it happens: one envelope
+//! per key, every row's or, on the 2jz-gte engine, only those that may be
+//! new, and sends each change as it happens: one envelope
 //! (FR-SMUGGLR-075), signed and sealed under the shared key, unicast over
 //! UDP to every peer it knows; a change too large for one datagram goes in
 //! numbered parts (FR-SMUGGLR-078 rev 31). A value over the value limit is
@@ -124,8 +125,13 @@ pub struct Settings {
     pub graveyard: u64,
     /// What happens to a row changed here and in a change: stop or last.
     pub sync_mode: SyncMode,
-    /// The steering columns `last` reads.
+    /// The steering columns `last` and the 2jz-gte engine read.
     pub steering: Steering,
+    /// The config names the 2jz-gte engine: once it has started, the node
+    /// reads only the rows whose steering value is near the furthest it has
+    /// read or past it, a table whose count of rows is not what it knows, and
+    /// every row again after ten minutes. If not, it reads every row.
+    pub two_jz_gte: bool,
     /// The tables to ignore, beside those smugglr always ignores.
     pub ignore: Vec<String>,
     /// How many more copies heard in the echo wait suppress the echo.
