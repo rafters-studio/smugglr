@@ -35,14 +35,24 @@ run said "done" and exited 0.
   written as `max_wire` is, for every service or for one under
   `[places."<address>"]`, in place of the limit smugglr knows for it (#750).
 
+- `libsql://<host>` is a place in every command that takes one: Turso, Bunny
+  Database, or a libSQL server of your own, which is
+  `libsql://<host>:<port>?tls=0` when it has no TLS (#751). The token comes from
+  `LIBSQL_AUTH_TOKEN`, or from the variable `auth_token_var` names under
+  `[places."<address>"]` in the config. `examples/libsql` keeps a shop in step
+  with one.
+
 ### Changed
 
+- `smugglr exec` reads the config when it is given a service, so a config
+  smugglr cannot read stops it, exit 2 (#751).
 - `--discover` no longer calls a D1 table over 50 MB blocking, and its JSON no
   longer has `table_limit` (#750).
 - For programs that use the crates: `Transport::table_limit` is now
   `answer_limit`, `Place::table_limit` is gone, `Place` gains `read_in_pages`,
-  with a default, and `migratr::Request` and `Config` have a `max_answer`
-  (#750).
+  with a default (#750), `migratr::Request` and `Config` have a `services`
+  (#750, #751), and the `var` of `smugglr_place::Error::Missing` is a `String`
+  (#751).
 
 ## [0.6.7] - 2026-12-29
 

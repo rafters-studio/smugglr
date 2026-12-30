@@ -35,7 +35,7 @@ use smugglr_memory::Memory;
 use smugglr_place::{HttpSql, Key, Place, Table, file_path, ident};
 use smugglr_sync::{Options, sync};
 
-use crate::config::MaxAnswer;
+use crate::config::Services;
 
 /// migratr's ledger, which no sync touches: it is written here, as part of a
 /// migration.
@@ -55,8 +55,8 @@ pub struct Request {
     pub safe: bool,
     /// How its syncs run.
     pub options: Options,
-    /// The most one answer of a service may carry.
-    pub max_answer: MaxAnswer,
+    /// How a service is opened.
+    pub services: Services,
 }
 
 /// Where a run ended.
@@ -120,8 +120,8 @@ pub fn carry(request: &Request, take: &Snapshot) -> Result<Outcome, Error> {
         snapshot: snapshot_path(path),
         migrations: load_dir(&request.dir).map_err(stop)?,
         local: RusqliteExecutor::new(open_file(path)?),
-        source: request.max_answer.open(&request.source).map_err(stop)?,
-        target: request.max_answer.open(&request.target).map_err(stop)?,
+        source: request.services.open(&request.source).map_err(stop)?,
+        target: request.services.open(&request.target).map_err(stop)?,
         said: Vec::new(),
         local_wins: false,
         ignore: Ignore::new(request.options.ignore.clone()),
@@ -129,7 +129,7 @@ pub fn carry(request: &Request, take: &Snapshot) -> Result<Outcome, Error> {
     match file_path(&request.target) {
         Some(target) => run.go(&mut RusqliteExecutor::new(open_file(Path::new(target))?)),
         None => run.go(&mut Hosted(
-            smugglr_place::service(&request.target).map_err(stop)?,
+            request.services.service(&request.target).map_err(stop)?,
         )),
     }
 }

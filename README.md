@@ -1,6 +1,6 @@
 # smugglr
 
-smugglr keeps SQLite databases in step. One Rust binary, three kinds of place: a local file, a service that speaks HTTP-SQL, and Cloudflare D1. On a local network where nobody is in charge, `smugglr mesh` keeps the nodes in step as changes happen. Each row is compared by a 16-byte BLAKE3 hash of its contents, so only rows that changed cross the wire. A row changed in both places stops and is named; nothing is overwritten unless you say so.
+smugglr keeps SQLite databases in step. One Rust binary, four kinds of place: a local file, a service that speaks HTTP-SQL, Cloudflare D1, and a libSQL database at Turso, at Bunny or on a server of your own. On a local network where nobody is in charge, `smugglr mesh` keeps the nodes in step as changes happen. Each row is compared by a 16-byte BLAKE3 hash of its contents, so only rows that changed cross the wire. A row changed in both places stops and is named; nothing is overwritten unless you say so.
 
 smugglr is not a database. It moves rows between databases and keeps its own memory in files in its config directory.
 
@@ -128,10 +128,24 @@ smugglr sync: done
 | `./shop.db` | a local SQLite file | none |
 | `https://...` | a service that speaks HTTP-SQL | none sent |
 | `d1://<database-name>` | a Cloudflare D1 database | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
+| `libsql://<host>` | a libSQL database: Turso, Bunny Database or a server of your own | `LIBSQL_AUTH_TOKEN` |
+| `libsql://<host>:<port>?tls=0` | a libSQL server without TLS | `LIBSQL_AUTH_TOKEN`, when it is set |
 
 The D1 token needs D1 edit permission. A missing variable is refused by name, exit 2.
 
-smugglr keeps no secrets and has no environment of its own: it runs inside the environment of the project that calls it. Each project's `.env` holds the two variables, or a secrets manager does. With 1Password Environments:
+A libSQL address takes nothing else after the host. One that does, such as `?authToken=`, is refused without being printed. To sync two libSQL services with each other, name the variable that holds each one's token in the config:
+
+```toml
+[places."libsql://shop-ada.turso.io"]
+auth_token_var = "TURSO_TOKEN"
+
+[places."libsql://shop-ada.lite.bunnydb.net"]
+auth_token_var = "BUNNY_TOKEN"
+```
+
+`examples/libsql` is a shop kept in step with a libSQL database.
+
+smugglr keeps no secrets and has no environment of its own: it runs inside the environment of the project that calls it. Each project's `.env` holds the variables, or a secrets manager does. With 1Password Environments:
 
 ```
 op run --environment=<id> -- smugglr sync ./shop.db d1://shop
@@ -139,7 +153,7 @@ op run --environment=<id> -- smugglr sync ./shop.db d1://shop
 
 Before it reads a row, smugglr checks that both places hold the same tables with the same columns. A difference stops the run and writes nothing. Tables a sync should not touch in a shared database go in the config's `ignore` list, and the check skips them. `sqlite_*` and D1's `_cf_*` tables are ignored without being listed. `--table` limits which tables move, not which are checked.
 
-A service gives only so much in one answer: 50 MB from D1. A table that fits is read in one request; one that does not is read in pages by its primary key, so no table is too big to sync for its size. `max_answer` in the config sets another limit. Two things stop such a run, with exit 3 when nothing was written yet, naming the table: a row that does not fit one answer by itself, and rows added or deleted in the table during each of three reads of it. Run again after the second, at a quieter time if it goes on. A table where two rows share a key that holds `NULL` may stop the same way. A row too large for the service it is going to stops the run when its table is written, with exit 4: the tables before it are done, and later runs stop at the same row until it is smaller or `max_answer` is higher.
+A service gives only so much in one answer: 50 MB from D1, 10 MB from a libSQL server. A table that fits is read in one request; one that does not is read in pages by its primary key, so no table is too big to sync for its size. `max_answer` in the config sets another limit. Two things stop such a run, with exit 3 when nothing was written yet, naming the table: a row that does not fit one answer by itself, and rows added or deleted in the table during each of three reads of it. Run again after the second, at a quieter time if it goes on. A table where two rows share a key that holds `NULL` may stop the same way. A row too large for the service it is going to stops the run when its table is written, with exit 4: the tables before it are done, and later runs stop at the same row until it is smaller or `max_answer` is higher.
 
 A sync writes rows parents before children, then deletes them children before parents. A parent's deletes wait while a table that references it is not synced in full by the run: left out by `--table`, stopped, or holding a row refused or read back different. Its rows may not have moved yet, and a cascade in the other place would take them. The record names the held rows and the tables they wait for, the run is not done, and the first run that syncs those tables makes the deletes. A row the run would write into a place that enforces foreign keys, referencing a row that place does not hold and the run does not write there, stops by name instead of being refused: most often its parent was deleted there while the other place pointed the row at it. Put the parent back where it was deleted, or delete the row or point it at a row both places hold, and the next run is done. One change needs the other order: a row in a table that foreign keys reference is deleted and its `UNIQUE` value given to another row, new or old, both since the last sync. The other place still holds the deleted row, refuses the value with `UNIQUE constraint failed`, exit 4, and so does every run after it. In the place that changed, give the row that now holds the value a temporary one and sync; then set the value back and sync again. Syncing between the delete and the reuse avoids it.
 
@@ -169,7 +183,7 @@ smugglr sync: too much
   Move it with: smugglr stash ./laptop/shop.db <dir> --key-file <path> --node <name> --whole, then smugglr retrieve ./server/shop.db <dir> --key-file <path> --node <name>
 ```
 
-A value over 2 MB is not carried: the record names its row as refused, and every other row moves. `max_value`, written as `max_wire` is, raises that, up to the smaller limit of the two places: 475 MB for a local file, 950 kB for D1, where a value over 950 kB is refused whatever `max_value` says. Here `n2` holds 3 MB, and with `max_value = "4 MB"` the next run carries it:
+A value over 2 MB is not carried: the record names its row as refused, and every other row moves. `max_value`, written as `max_wire` is, raises that, up to the smaller limit of the two places: 475 MB for a local file, 4.75 MB for libSQL and 950 kB for D1, where a larger value is refused whatever `max_value` says. Here `n2` holds 3 MB, and with `max_value = "4 MB"` the next run carries it:
 
 ```
 $ smugglr sync ./laptop/shop.db ./server/shop.db | sed "s#$PWD#.#g"
@@ -180,7 +194,7 @@ smugglr sync: done
   refused: notes n2: a value of 3000000 bytes in body is over the value limit of 2000000 bytes for ./server/shop.db
 ```
 
-`max_answer` sets the most one answer of a service may carry when smugglr reads rows from it, written as `max_wire` is: for every service at the top of the file, for one under its address as the command line names it. Without it, D1's is 50 MB, and a service at an `https://` address is asked for a whole table until it refuses one. With it, the service adds up a read's bytes before it answers, so it reads those rows twice, and one that bills by rows read bills for both. A size that cannot be read is a usage error, exit 2.
+`max_answer` sets the most one answer of a service may carry when smugglr reads rows from it, written as `max_wire` is: for every service at the top of the file, for one under its address as the command line names it. Without it, D1's is 50 MB and libSQL's 10 MB, and a service at an `https://` address is asked for a whole table until it refuses one. With it, the service adds up a read's bytes before it answers, so it reads those rows twice, and one that bills by rows read bills for both. A size that cannot be read is a usage error, exit 2.
 
 ```toml
 max_answer = "20 MB"
@@ -388,7 +402,7 @@ Every change smugglr carries between devices has a sunset, the graveyard setting
 | code | meaning |
 | --- | --- |
 | 0 | Done, or a preview. |
-| 2 | Usage error: a bad flag or place, a missing D1 variable, a config smugglr cannot read. |
+| 2 | Usage error: a bad flag or place, a missing variable of a service's, a config smugglr cannot read. |
 | 3 | Stopped before writing anything. |
 | 4 | Wrote something and is not done. Run it again. |
 | 5 | Too much for the wire. Nothing was sent. |

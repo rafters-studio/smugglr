@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use migratr::Executor;
 use rusqlite::Connection;
-use smugglr::config::MaxAnswer;
+use smugglr::config::Services;
 use smugglr::migratr::{Error, Finish, Outcome, Request, carry};
 use smugglr::{Options, sync};
 use smugglr_place::LocalFile;
@@ -97,7 +97,7 @@ impl Pair {
             dir: self.folder.join("migrations"),
             safe: true,
             options: self.options(),
-            max_answer: MaxAnswer::default(),
+            services: Services::default(),
         };
         carry(&request, &|local, name| local.snapshot(name))
     }

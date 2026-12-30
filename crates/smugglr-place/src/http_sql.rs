@@ -18,7 +18,7 @@ use smugglr_core::row_hash::row_hash;
 use smugglr_core::steering::Moment;
 
 use crate::queries;
-use crate::value::param;
+use crate::value::{Value, param, unquote};
 use crate::{Error, ForeignKey, Key, Place, Table};
 
 /// A service that speaks HTTP-SQL: at an `http://` or `https://` address,
@@ -36,7 +36,13 @@ pub struct HttpSql {
     max_answer: Option<u64>,
     /// Whether the last [`Place::hashes_from`] took several answers.
     in_pages: bool,
+    /// How a REAL the service gives as the number is written as `quote()`
+    /// text ([`HttpSql::typed_reals`]); `None` when the service writes it.
+    reals: Option<RealText>,
 }
+
+/// A REAL's `quote()` text.
+type RealText = fn(f64) -> Result<String, String>;
 
 /// HTTP-SQL's error code for a request or an answer over a service's limit.
 pub(crate) const TOO_LARGE: &str = "payload_too_large";
@@ -171,6 +177,26 @@ impl HttpSql {
             enforced: None,
             max_answer: None,
             in_pages: false,
+            reals: None,
+        }
+    }
+
+    /// The same service, asked for each REAL as the number and never as its
+    /// own `quote()` text, which `text` gives instead: for a service whose
+    /// SQLite writes a REAL's text otherwise than a local file's does.
+    #[cfg(feature = "native")]
+    pub(crate) fn typed_reals(mut self, text: RealText) -> Self {
+        self.reals = Some(text);
+        self
+    }
+
+    /// `sql`, which selects or compares `quote()` text of `table`'s columns,
+    /// as this service is asked it.
+    fn asked(&self, table: &Table, sql: String) -> String {
+        if self.reals.is_some() {
+            queries::typed_reals(table, &sql)
+        } else {
+            sql
         }
     }
 
@@ -262,11 +288,12 @@ impl HttpSql {
     /// Each value as the `quote()` text it was selected as.
     fn texts(&self, row: &[Json]) -> Result<Vec<String>, Error> {
         row.iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| self.failed(format_args!("{value} is not quote() text")))
+            .map(|value| match (value, self.reals) {
+                (Json::String(text), _) => Ok(text.clone()),
+                (Json::Number(n), Some(text)) if n.is_f64() => {
+                    text(n.as_f64().unwrap_or_default()).map_err(|err| self.failed(err))
+                }
+                _ => Err(self.failed(format_args!("{value} is not quote() text"))),
             })
             .collect()
     }
@@ -304,7 +331,7 @@ impl HttpSql {
     ) -> Result<Option<Vec<Option<Vec<String>>>>, Error> {
         // A value over the place's limit is never quoted, so the service
         // never fails the read; the engine refuses and names it.
-        let sql = queries::row_within(table, self.value_limit());
+        let sql = self.asked(table, queries::row_within(table, self.value_limit()));
         let width = table.columns.len();
         let share = self
             .max_answer
@@ -359,14 +386,16 @@ impl HttpSql {
     /// text, or `None` when they do not fit one answer.
     fn ask(
         &self,
-        sql: &str,
+        table: &Table,
+        sql: String,
         params: &[Json],
         width: usize,
     ) -> Result<Option<Vec<Vec<String>>>, Error> {
         let room = self
             .max_answer
             .map(|limit| limit.saturating_sub(around(width)));
-        let sql = room.map_or_else(|| sql.to_owned(), |room| queries::within(sql, width, room));
+        let sql = self.asked(table, sql);
+        let sql = room.map_or_else(|| sql.clone(), |room| queries::within(&sql, width, room));
         let Some(result) = self.post_within(&json!({"sql": sql, "params": params}))? else {
             return Ok(None);
         };
@@ -454,10 +483,10 @@ impl HttpSql {
         loop {
             let page = |cells: &str| queries::page(table, cells, filter, after.as_ref(), count);
             let params = after.as_ref().map_or(Ok(Vec::new()), |key| params(key))?;
-            let Some(rows) = self.ask(&page(cells), &params, width)? else {
+            let Some(rows) = self.ask(table, page(cells), &params, width)? else {
                 if count == 1 {
                     let key = page(&queries::keyed(table, &[]));
-                    let key = self.ask(&key, &params, table.key.len())?;
+                    let key = self.ask(table, key, &params, table.key.len())?;
                     let key = key.and_then(|mut keys| keys.pop()).unwrap_or_default();
                     return Err(self.too_large(table, &key));
                 }
@@ -508,7 +537,7 @@ impl HttpSql {
         let sql = queries::quoted_rows(table, limit);
         let sql = filter.map_or_else(|| sql.clone(), |filter| format!("{sql} WHERE {filter}"));
         let width = table.key.len() + table.columns.len();
-        if let Some(rows) = self.ask(&sql, &[], width)? {
+        if let Some(rows) = self.ask(table, sql, &[], width)? {
             return Ok((rows.into_iter().map(each).collect(), false));
         }
         let cells = queries::keyed_rows(table, limit);
@@ -537,29 +566,38 @@ fn params(texts: &[String]) -> Result<Vec<Json>, Error> {
 
 /// The statement that writes `change` where its row is still `here` (each
 /// column's `quote()` text as read; `None` for no row); `None` when the row
-/// is not at the change's `from`, so nothing is to be written.
+/// is not at the change's `from`, so nothing is to be written. With
+/// `typed_reals`, a REAL is compared as the number.
 fn statement(
     table: &Table,
     change: &Change,
     here: Option<&Vec<String>>,
+    typed_reals: bool,
 ) -> Result<Option<Statement>, Error> {
     let at_from = |row: &Vec<String>| {
         let columns: Vec<&str> = row.iter().map(String::as_str).collect();
         change.from == Some(row_hash(&columns))
     };
-    let quoted = |row: &[String]| row.iter().cloned().map(Json::String).collect::<Vec<_>>();
+    let quoted = |row: &[String]| -> Result<Vec<Json>, Error> {
+        row.iter()
+            .map(|text| match unquote(text)? {
+                Value::Real(_) if typed_reals => param(text),
+                _ => Ok(Json::String(text.clone())),
+            })
+            .collect()
+    };
     Ok(match (change.op, change.from, here) {
         (Op::Up, ..) | (Op::Upsert, None, _) => {
             Some((queries::insert(table), params(&change.values)?))
         }
         (Op::Upsert, Some(_), Some(row)) if at_from(row) => {
             let mut values = params(&change.values)?;
-            values.extend(quoted(row));
+            values.extend(quoted(row)?);
             Some((queries::update_at_quoted(table), values))
         }
         (Op::Down, Some(_), Some(row)) if at_from(row) => {
             let mut values = params(&change.key)?;
-            values.extend(quoted(row));
+            values.extend(quoted(row)?);
             Some((queries::delete_at_quoted(table), values))
         }
         _ => None,
@@ -735,7 +773,7 @@ impl Place for HttpSql {
     }
 
     fn values(&mut self, table: &Table, columns: &[String]) -> Result<Vec<Vec<String>>, Error> {
-        if let Some(rows) = self.ask(&queries::values(table, columns), &[], columns.len())? {
+        if let Some(rows) = self.ask(table, queries::values(table, columns), &[], columns.len())? {
             return Ok(rows);
         }
         let key = table.key.len();
@@ -786,8 +824,9 @@ impl Place for HttpSql {
             } else {
                 None
             };
-            if let Some(statement) = statement(table, change, here.as_ref())? {
-                statements.push(statement);
+            let statement = statement(table, change, here.as_ref(), self.reals.is_some())?;
+            if let Some((sql, params)) = statement {
+                statements.push((self.asked(table, sql), params));
                 keys.push(change.key.clone());
             }
         }
@@ -1276,7 +1315,7 @@ mod tests {
     fn an_edit_is_conditional_on_the_row_as_read() -> Result<(), Error> {
         let here = vec!["'a'".to_owned(), "1".to_owned()];
         let change = edit(row_hash(&["'a'", "1"]));
-        let Some((_, params)) = statement(&notes(), &change, Some(&here))? else {
+        let Some((_, params)) = statement(&notes(), &change, Some(&here), false)? else {
             return Err(Error::Adapter("no statement".to_owned()));
         };
         assert_eq!(
@@ -1295,8 +1334,8 @@ mod tests {
     fn a_row_no_longer_at_from_gets_no_statement() -> Result<(), Error> {
         let here = vec!["'a'".to_owned(), "2".to_owned()];
         let change = edit(row_hash(&["'a'", "1"]));
-        assert!(statement(&notes(), &change, Some(&here))?.is_none());
-        assert!(statement(&notes(), &change, None)?.is_none());
+        assert!(statement(&notes(), &change, Some(&here), false)?.is_none());
+        assert!(statement(&notes(), &change, None, false)?.is_none());
         Ok(())
     }
 }

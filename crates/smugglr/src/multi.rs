@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use smugglr::Config;
-use smugglr::config::MaxAnswer;
+use smugglr::config::Services;
 use smugglr_core::envelope::GRAVEYARD;
 use smugglr_core::hex::{hex, unhex};
 use smugglr_core::plan::SyncMode;
@@ -69,12 +69,12 @@ pub(crate) fn run(stash: bool, args: &[String]) -> ExitCode {
         Ok(command) => command,
         Err(err) => return usage(&err),
     };
-    let (settings, max_answer) = match settings(&command) {
+    let (settings, services) = match settings(&command) {
         Ok(settings) => settings,
         Err(err) => return usage(&err),
     };
     if let (Some(change), [place]) = (&command.replay, command.places.as_slice()) {
-        let mut place = match max_answer.open(place) {
+        let mut place = match services.open(place) {
             Ok(place) => place,
             Err(err) => return usage(&err.to_string()),
         };
@@ -96,7 +96,7 @@ pub(crate) fn run(stash: bool, args: &[String]) -> ExitCode {
     let [place, path] = command.places.as_slice() else {
         return usage("give a place and a blob or directory");
     };
-    let mut place = match max_answer.open(place) {
+    let mut place = match services.open(place) {
         Ok(place) => place,
         Err(err) => return usage(&err.to_string()),
     };
@@ -182,7 +182,7 @@ fn parse(stash: bool, args: &[String]) -> Result<Multi, String> {
 
 /// The settings a command line gives, with the config's, and the most one
 /// answer of a service may carry.
-fn settings(command: &Multi) -> Result<(Settings, MaxAnswer), String> {
+fn settings(command: &Multi) -> Result<(Settings, Services), String> {
     let config_dir = smugglr_memory::config_dir()
         .ok_or("smugglr has no config directory: set XDG_CONFIG_HOME or HOME")?;
     let config = Config::load(&config_dir).map_err(|err| err.to_string())?;
@@ -202,7 +202,7 @@ fn settings(command: &Multi) -> Result<(Settings, MaxAnswer), String> {
         steering: config.steering,
         ignore: config.ignore,
     };
-    Ok((settings, config.max_answer))
+    Ok((settings, config.services))
 }
 
 /// The shared key a key file holds: 64 hex digits, or 32 bytes.

@@ -95,6 +95,17 @@ fn quoted(columns: &[String]) -> String {
         .join(", ")
 }
 
+/// `sql` with each `quote()` of a column of `table` giving a REAL as the
+/// number it is, and any other value as its text still.
+pub(crate) fn typed_reals(table: &Table, sql: &str) -> String {
+    table.columns.iter().fold(sql.to_owned(), |sql, column| {
+        let column = ident(column);
+        let quote = format!("quote({column})");
+        let typed = format!("CASE typeof({column}) WHEN 'real' THEN {column} ELSE {quote} END");
+        sql.replace(&quote, &typed)
+    })
+}
+
 /// `k1 IS ?1 AND k2 IS ?2 ...`, numbering from `first`.
 fn by_key(key: &[String], first: usize) -> String {
     key.iter()

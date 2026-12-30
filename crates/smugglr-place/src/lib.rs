@@ -16,6 +16,8 @@
 pub mod d1;
 pub mod http_sql;
 #[cfg(feature = "native")]
+pub mod libsql;
+#[cfg(feature = "native")]
 pub mod local_file;
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
 mod queries;
@@ -27,6 +29,8 @@ use smugglr_core::steering::Moment;
 #[cfg(feature = "native")]
 pub use d1::D1;
 pub use http_sql::{HttpSql, Transport};
+#[cfg(feature = "native")]
+pub use libsql::Libsql;
 #[cfg(feature = "native")]
 pub use local_file::LocalFile;
 pub use queries::ident;
@@ -46,7 +50,7 @@ pub enum Error {
         /// The place's address.
         address: String,
         /// The variable.
-        var: &'static str,
+        var: String,
     },
     /// A value is not SQLite `quote()` text.
     #[error("{0:?} is not SQLite quote() text")]
@@ -346,14 +350,14 @@ const OTHER_ENGINES: &[&str] = &[
 ];
 
 /// Opens the place an address names: a path or `file://` URL is a local
-/// file, an `http://` or `https://` URL a service that speaks HTTP-SQL, and
-/// `d1://<database-name>` a Cloudflare D1 database, the HTTP-SQL place
-/// through D1's adapter.
+/// file, an `http://` or `https://` URL a service that speaks HTTP-SQL,
+/// `d1://<database-name>` a Cloudflare D1 database and `libsql://<host>` a
+/// libSQL one, each the HTTP-SQL place through its adapter.
 ///
 /// # Errors
 /// [`Error::OtherEngine`] for a database that is not SQLite,
 /// [`Error::Unreachable`] for a kind of place smugglr cannot reach,
-/// [`Error::Missing`] for a D1 database without its account id or token,
+/// [`Error::Missing`] for a hosted database without its token or account id,
 /// and the place's own error when it cannot be opened.
 #[cfg(feature = "native")]
 pub fn open(address: &str) -> Result<Box<dyn Place>, Error> {
@@ -382,6 +386,8 @@ pub fn service(address: &str) -> Result<HttpSql, Error> {
     let (scheme, name) = address.split_once("://").unwrap_or(("", address));
     if scheme.eq_ignore_ascii_case("d1") {
         D1::open(name)
+    } else if scheme.eq_ignore_ascii_case("libsql") {
+        Libsql::open(address, libsql::AUTH_TOKEN)
     } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
         Ok(HttpSql::open(address))
     } else if OTHER_ENGINES.contains(&scheme.to_ascii_lowercase().as_str()) {
