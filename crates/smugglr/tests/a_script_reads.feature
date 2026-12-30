@@ -28,15 +28,17 @@ Feature: a script keeps two shops in step, and reads what smugglr says
   @criterion-01a1ad0f-dce5-76f6-ae88-71a8d81cf1ba
   @module-front-ends @module-smugglr-core
   Scenario: a script runs smugglr and reads the record
-    Given a script with a shop and an empty one, and a program with the same two
+    Given a script with a shop and one that has only visits, and a program with the same two
     When the script asks what a sync would do
     Then it reads a preview of each table, and nothing has moved
     When it syncs
-    Then it reads what moved, and that visits hands out its own keys
-    When it syncs only the albums and the artists, and an order waits too
-    Then it reads of those two and no other, and the order has not moved
+    Then it reads what moved, and that visits stopped on a number both gave out, each keeping its own
+    When the second shop gives its visitor another number, and it syncs
+    Then it reads that the visits moved both ways
+    When it syncs only the albums and the artists, and each shop has an order too
+    Then it reads of those two and no other, and neither order has moved
     When both shops change one price and give one visit number to two people, and it syncs
-    Then it reads that the order moved, and which rows of the other two stopped it, and why
+    Then it reads that the orders moved, and which rows of the other two stopped it, and why
     When it syncs again
     Then it reads that it stopped, and nothing moved
     When an order is deleted, and it syncs and says the second shop's copies stay
@@ -47,5 +49,5 @@ Feature: a script keeps two shops in step, and reads what smugglr says
     Then each exits 2 and says why, with no record
     When the second shop cannot be reached
     Then smugglr exits 3 and says so, with no record, and the program gets an error
-    When it leaves smugglr to watch every second, and an album comes in meanwhile
-    Then it reads one record a run, and the album in one of them
+    When it leaves smugglr to watch every second, an album comes in, and for a while a table is in one shop only
+    Then it reads one record a run, the album in one, and that it went on after the runs that stopped

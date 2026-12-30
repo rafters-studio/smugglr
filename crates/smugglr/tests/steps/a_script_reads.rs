@@ -188,7 +188,7 @@ fn rows(status: &str, to_target: usize, to_source: usize) -> Value {
     })
 }
 
-#[given("a script with a shop and an empty one, and a program with the same two")]
+#[given("a script with a shop and one that has only visits, and a program with the same two")]
 fn a_script(world: &World) -> Result<(), String> {
     let visit = "INSERT INTO visits VALUES (1, 'ada');";
     on(
@@ -196,17 +196,19 @@ fn a_script(world: &World) -> Result<(), String> {
         "one.db",
         &format!("{SCHEMA} {VISITS} {SHOP} {visit}"),
     )?;
-    on(world, "two.db", &format!("{SCHEMA} {VISITS}"))
+    // The same number for another person, and a number of its own.
+    let theirs = "INSERT INTO visits VALUES (1, 'linus'), (2, 'grete');";
+    on(world, "two.db", &format!("{SCHEMA} {VISITS} {theirs}"))
 }
 
 /// The record of the first sync, whose tables each `status`.
 fn first(run: &str, status: &str) -> Value {
     json!({
         "status": run, "first_sync": true, "deletes_seen": false,
-        "weight": {"rows": 10, "bytes": 375, "tables": 4},
+        "weight": {"rows": 9, "bytes": 369, "tables": 3},
         "tables": {
             "album": rows(status, 4, 0), "artist": rows(status, 3, 0),
-            "orders": rows(status, 2, 0), "visits": rows(status, 1, 0),
+            "orders": rows(status, 2, 0), "visits": two_people("1"),
         },
         "ignored": [], "self_keyed": ["visits"],
     })
@@ -233,9 +235,56 @@ fn it_syncs(world: &World, script: &Script) -> Result<(), String> {
 }
 
 // Still a first sync: the preview before it left nothing in memory.
-#[then("it reads what moved, and that visits hands out its own keys")]
-fn it_reads_what_moved(script: &Script) -> Result<(), String> {
-    reads(script, 0, &first("done", "moved"))
+#[then(
+    "it reads what moved, and that visits stopped on a number both gave out, each keeping its own"
+)]
+fn it_reads_what_moved(world: &World, script: &Script) -> Result<(), String> {
+    reads(script, 4, &first("stopped in part", "moved"))?;
+    // Nor does the row only the second shop has come here.
+    let held = visits(world)?;
+    if held == [vec!["1 ada"], vec!["1 linus", "2 grete"]] {
+        Ok(())
+    } else {
+        Err(format!("the visits are {held:?}"))
+    }
+}
+
+/// The visits of the script's first shop and of its second.
+fn visits(world: &World) -> Result<[Vec<String>; 2], String> {
+    let of = |name| -> Result<Vec<String>, String> {
+        let all = "SELECT id || ' ' || name FROM visits ORDER BY id";
+        let rows = rows_of(&shop(world, "script", name)?, all)?.concat();
+        let bare = |row: &String| {
+            let row = row.trim_start_matches("Text(\"");
+            row.trim_end_matches("\")").to_owned()
+        };
+        Ok(rows.iter().map(bare).collect())
+    };
+    Ok([of("one.db")?, of("two.db")?])
+}
+
+#[when("the second shop gives its visitor another number, and it syncs")]
+fn another_number(world: &World, script: &Script) -> Result<(), String> {
+    on(world, "two.db", "UPDATE visits SET id = 3 WHERE id = 1")?;
+    both_sync(world, script, &[], &options(world)?)
+}
+
+#[then("it reads that the visits moved both ways")]
+fn the_visits_move(world: &World, script: &Script) -> Result<(), String> {
+    let in_step = json!({"status": "in step"});
+    let tables = json!({
+        "album": in_step, "artist": in_step, "orders": in_step, "visits": rows("moved", 1, 2),
+    });
+    // The visits were never in step, so none could be seen deleted.
+    let mut want = later("done", &tables, true);
+    want["deletes_seen"] = json!(false);
+    reads(script, 0, &want)?;
+    let [here, there] = visits(world)?;
+    if here == ["1 ada", "2 grete", "3 linus"] && here == there {
+        Ok(())
+    } else {
+        Err(format!("the visits are {here:?} and {there:?}"))
+    }
 }
 
 /// The record of a later sync, with `tables`.
@@ -249,7 +298,7 @@ fn later(run: &str, tables: &Value, self_keyed: bool) -> Value {
     record
 }
 
-#[when("it syncs only the albums and the artists, and an order waits too")]
+#[when("it syncs only the albums and the artists, and each shop has an order too")]
 fn it_syncs_two_tables(world: &World, script: &Script) -> Result<(), String> {
     on(
         world,
@@ -257,8 +306,12 @@ fn it_syncs_two_tables(world: &World, script: &Script) -> Result<(), String> {
         "INSERT INTO artist VALUES ('miles', 'Miles Davis');
          INSERT INTO orders VALUES ('o3', 'alan', 12.0, NULL, NULL);",
     )?;
-    let album = "INSERT INTO album VALUES ('deluxe', 'sade', 'Love Deluxe', 13.5, NULL, 1, NULL)";
-    on(world, "two.db", album)?;
+    on(
+        world,
+        "two.db",
+        "INSERT INTO album VALUES ('deluxe', 'sade', 'Love Deluxe', 13.5, NULL, 1, NULL);
+         INSERT INTO orders VALUES ('o9', 'katherine', 9.0, NULL, NULL);",
+    )?;
     let options = Options {
         tables: vec!["album".to_owned(), "artist".to_owned()],
         ..options(world)?
@@ -267,39 +320,50 @@ fn it_syncs_two_tables(world: &World, script: &Script) -> Result<(), String> {
     both_sync(world, script, &flags, &options)
 }
 
-/// The ids in `table` of the script's second shop.
-fn ids(world: &World, table: &str) -> Result<Vec<String>, String> {
+/// The ids in `table` of the script's shop `name`.
+fn ids(world: &World, name: &str, table: &str) -> Result<Vec<String>, String> {
     let rows = rows_of(
-        &shop(world, "script", "two.db")?,
+        &shop(world, "script", name)?,
         &format!("SELECT id FROM {table} ORDER BY id"),
     )?;
     Ok(rows.concat())
 }
 
-#[then("it reads of those two and no other, and the order has not moved")]
+#[then("it reads of those two and no other, and neither order has moved")]
 fn it_reads_of_two(world: &World, script: &Script) -> Result<(), String> {
     let tables = json!({"album": rows("moved", 0, 1), "artist": rows("moved", 1, 0)});
     reads(script, 0, &later("done", &tables, false))?;
-    let orders = ids(world, "orders")?;
-    if orders == ["Text(\"o1\")", "Text(\"o2\")"] {
+    let orders = [
+        ids(world, "one.db", "orders")?,
+        ids(world, "two.db", "orders")?,
+    ];
+    let text = |id: &str| format!("Text({id:?})");
+    if orders == [["o1", "o2", "o3"].map(text), ["o1", "o2", "o9"].map(text)] {
         Ok(())
     } else {
-        Err(format!("the second shop has the orders {orders:?}"))
+        Err(format!("the shops have the orders {orders:?}"))
     }
 }
 
 /// Two tables that stopped on rows both shops changed.
 fn stopped() -> [Value; 2] {
+    [price_changed(), two_people("4")]
+}
+
+/// The albums, stopped on the price both shops changed.
+fn price_changed() -> Value {
     let price = "These rows changed in both places since the last sync. smugglr stops rather than \
          choose. Rerun with --sync-mode source or target to keep one place's copy, or name a \
          steering column and use --sync-mode last.";
-    let visit = "Both places handed out these keys to different rows: the table's database hands \
+    json!({"status": "stopped", "rows": ["post"], "why": price})
+}
+
+/// The visits, stopped on the number both shops gave out.
+fn two_people(number: &str) -> Value {
+    let why = "Both places handed out these keys to different rows: the table's database hands \
          out its own keys (INTEGER PRIMARY KEY). smugglr stops rather than choose, and does no \
          re-sequencing. A random, unique key, such as UUIDv7, lets two writers sync.";
-    [
-        json!({"status": "stopped", "rows": ["post"], "why": price}),
-        json!({"status": "stopped", "rows": ["2"], "why": visit}),
-    ]
+    json!({"status": "stopped", "rows": [number], "why": why})
 }
 
 #[when("both shops change one price and give one visit number to two people, and it syncs")]
@@ -315,18 +379,19 @@ fn both_change(world: &World, script: &Script) -> Result<(), String> {
     both_sync(world, script, &["--sync-type", "direct"], &options(world)?)
 }
 
-#[then("it reads that the order moved, and which rows of the other two stopped it, and why")]
+#[then("it reads that the orders moved, and which rows of the other two stopped it, and why")]
 fn it_reads_what_stopped(world: &World, script: &Script) -> Result<(), String> {
     let [album, visits] = stopped();
     let tables = json!({
         "album": album, "artist": {"status": "in step"},
-        "orders": rows("moved", 1, 0), "visits": visits,
+        "orders": rows("moved", 1, 1), "visits": visits,
     });
     reads(script, 4, &later("stopped in part", &tables, true))?;
-    if ids(world, "orders")?.len() == 3 {
+    let orders = ids(world, "two.db", "orders")?;
+    if orders.len() == 4 && orders == ids(world, "one.db", "orders")? {
         Ok(())
     } else {
-        Err("the order did not move".to_owned())
+        Err(format!("the second shop has the orders {orders:?}"))
     }
 }
 
@@ -365,7 +430,7 @@ fn it_reads_the_keys(script: &Script) -> Result<(), String> {
     );
     album["overwritten_in_source"] = json!(["post"]);
     orders["deleted_in_target"] = json!(["o3"]);
-    visits["overwritten_in_source"] = json!(["2"]);
+    visits["overwritten_in_source"] = json!(["4"]);
     let tables = json!({
         "album": album, "artist": {"status": "in step"}, "orders": orders, "visits": visits,
     });
@@ -375,7 +440,7 @@ fn it_reads_the_keys(script: &Script) -> Result<(), String> {
 /// Memory of its own makes the next sync a first one.
 #[when("a first sync is more than its config lets cross")]
 fn too_much(world: &World, script: &Script) -> Result<(), String> {
-    on(world, "one.db", "INSERT INTO visits VALUES (3, 'alan')")?;
+    on(world, "one.db", "INSERT INTO visits VALUES (9, 'alan')")?;
     let config = world.config()?;
     let kept = world.folder()?.join("kept");
     std::fs::rename(&config, &kept).map_err(|err| err.to_string())?;
@@ -512,7 +577,9 @@ fn it_says_so(world: &World, script: &Script) -> Result<(), String> {
 /// How long the script lets a watch go on for what it waits for.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-#[when("it leaves smugglr to watch every second, and an album comes in meanwhile")]
+#[when(
+    "it leaves smugglr to watch every second, an album comes in, and for a while a table is in one shop only"
+)]
 fn it_watches(world: &World, script: &Script) -> Result<(), String> {
     let (one, two) = (
         shop(world, "script", "one.db")?,
@@ -536,10 +603,12 @@ fn it_watches(world: &World, script: &Script) -> Result<(), String> {
             held.drain(..end);
         }
     });
-    let mut watched = Vec::new();
+    let mut watched: Vec<(f64, Value)> = Vec::new();
     let mut failed = None;
-    // Two runs in step, then the album comes in, and three runs more.
-    while watched.len() < 5 {
+    let mut stops = false;
+    // Two runs in step, then the album comes in. After two more a run stops
+    // on the table; then it goes, and the next run is done.
+    loop {
         match records.recv_timeout(PATIENCE.saturating_sub(started.elapsed())) {
             Ok(record) => watched.push(record),
             Err(err) => {
@@ -547,11 +616,21 @@ fn it_watches(world: &World, script: &Script) -> Result<(), String> {
                 break;
             }
         }
-        if watched.len() == 2 {
-            sql_on(
+        let stopped = watched
+            .last()
+            .is_some_and(|(_, record)| record["status"] == "stopped");
+        match watched.len() {
+            2 => sql_on(
                 &one,
                 "INSERT INTO album VALUES ('stronger', 'sade', 'Stronger', 15.0, NULL, NULL, NULL)",
-            )?;
+            )?,
+            4 => sql_on(&one, "CREATE TABLE till (id TEXT PRIMARY KEY)")?,
+            _ if stopped && !stops => {
+                stops = true;
+                sql_on(&one, "DROP TABLE till")?;
+            }
+            _ if stops && !stopped => break,
+            _ => {}
         }
     }
     child.kill().map_err(|err| err.to_string())?;
@@ -560,19 +639,25 @@ fn it_watches(world: &World, script: &Script) -> Result<(), String> {
     failed.map_or(Ok(()), Err)
 }
 
-#[then("it reads one record a run, and the album in one of them")]
+#[then(
+    "it reads one record a run, the album in one, and that it went on after the runs that stopped"
+)]
 fn it_reads_each_run(world: &World, script: &Script) -> Result<(), String> {
     let watched = script.watched.get().ok_or("nothing was watched")?;
     // A run that has nothing to do takes no time, so each comes a second
     // after the one before; two of one run would come together.
     let apart = watched.windows(2).all(|two| two[1].0 - two[0].0 > 0.5);
-    let done = watched.iter().all(|(_, record)| record["status"] == "done");
+    let mut runs: Vec<&Value> = watched
+        .iter()
+        .map(|(_, record)| &record["status"])
+        .collect();
+    runs.dedup();
     let carried = watched
         .iter()
         .filter(|(_, record)| record["tables"]["album"] == rows("moved", 1, 0))
         .count();
-    let there = ids(world, "album")?.contains(&"Text(\"stronger\")".to_owned());
-    if apart && done && carried == 1 && there {
+    let there = ids(world, "two.db", "album")?.contains(&"Text(\"stronger\")".to_owned());
+    if apart && runs == ["done", "stopped", "done"] && carried == 1 && there {
         Ok(())
     } else {
         Err(format!("the script read {watched:#?}"))
