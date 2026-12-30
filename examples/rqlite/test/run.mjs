@@ -10,11 +10,13 @@ import path from 'node:path';
 import { float, freePort, tell, until } from '../../libsql/test/story.mjs';
 import { rqlited } from './vendor.mjs';
 
+// rqlite names no type for a column that has none: there the value says.
 const shown = (type, value) => {
   if (value === null) return 'null';
-  if (type === 'real') return float(Number(value));
+  const { number } = value;
+  if (number !== undefined) return type === 'real' || (type === '' && /[.e]/i.test(number)) ? float(Number(number)) : `integer ${number}`;
   if (type === 'blob') return `blob ${Buffer.from(value, 'base64').toString('hex')}`;
-  return `${type} ${value}`;
+  return `text ${value}`;
 };
 
 await tell('rqlite', async (work) => {
@@ -39,7 +41,7 @@ await tell('rqlite', async (work) => {
     });
     assert.equal(response.status, 200, 'the rqlite database refused the story itself');
     // A number as it is written, since JavaScript's own loses a large integer.
-    const { results } = JSON.parse(await response.text(), (_, value, { source }) => (typeof value === 'number' ? source : value));
+    const { results } = JSON.parse(await response.text(), (_, value, { source }) => (typeof value === 'number' ? { number: source } : value));
     return results.map(({ error, types, values = [] }) => {
       assert.equal(error, undefined);
       return values.map((row) => row.map((value, i) => shown(types[i], value)));

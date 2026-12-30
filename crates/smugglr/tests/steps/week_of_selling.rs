@@ -15,8 +15,8 @@ use crate::d1::d1;
 use crate::http_sql::service;
 use crate::setup::{World, rows_of, sql_on};
 
-const SCHEMA: &str = include_str!("../../../../examples/libsql/schema.sql");
-const SHOP: &str = include_str!("../../../../examples/libsql/shop.sql");
+pub(crate) const SCHEMA: &str = include_str!("../../../../examples/libsql/schema.sql");
+pub(crate) const SHOP: &str = include_str!("../../../../examples/libsql/shop.sql");
 
 /// Marks a person's own program may keep in a database.
 const MARKS: &str = "PRAGMA user_version = 7; PRAGMA application_id = 42;";
@@ -30,8 +30,9 @@ pub(crate) struct Shops {
     ignored: Slot<String>,
     /// Both databases' schemas and marks before the first sync.
     marks: Slot<String>,
-    /// Both shops before an artist is deleted.
-    before: Slot<Shop>,
+    /// The laptop's shop and the other before a sync that stops, or before
+    /// an artist is deleted.
+    before: Slot<[Shop; 2]>,
 }
 
 #[fixture]
@@ -71,9 +72,23 @@ impl Shops {
         self.there.get().ok_or_else(|| "no other shop".to_owned())
     }
 
+    /// Runs `here` on the laptop and `there` on the other shop, and keeps
+    /// what each then holds.
+    fn change(&self, here: &str, there: &str) -> Result<(), String> {
+        sql_on(&self.laptop()?, here)?;
+        sql_on(&self.there()?, there)?;
+        self.before.set(self.each()?);
+        Ok(())
+    }
+
+    /// The laptop's shop and the other.
+    fn each(&self) -> Result<[Shop; 2], String> {
+        Ok([Shop::at(&self.laptop()?)?, Shop::at(&self.there()?)?])
+    }
+
     /// The shop, held value for value by both sides.
     fn both(&self) -> Result<Shop, String> {
-        let (here, there) = (Shop::at(&self.laptop()?)?, Shop::at(&self.there()?)?);
+        let [here, there] = self.each()?;
         if here == there {
             Ok(here)
         } else {
@@ -103,16 +118,6 @@ impl Shops {
                 String::from_utf8_lossy(&output.stderr)
             ))
         }
-    }
-
-    fn price(path: &str, album: &str) -> Result<String, String> {
-        rows_of(
-            path,
-            &format!("SELECT price FROM album WHERE id = '{album}'"),
-        )?
-        .concat()
-        .pop()
-        .ok_or_else(|| format!("{path} has no {album}"))
     }
 }
 
@@ -190,7 +195,7 @@ fn she_keeps_the_other(world: &World) -> Result<(), String> {
 fn both_have_the_shop(world: &World, shops: &Shops) -> Result<(), String> {
     let lines = [
         "  first sync: a row on one side only is copied as new; deletes are not seen\n",
-        "  weight: 9 rows, 328 B in 3 tables\n---\n",
+        "  weight: 9 rows, 369 B in 3 tables\n---\n",
         &moved("album", [4, 0, 0, 0, 0, 0]),
         &moved("artist", [3, 0, 0, 0, 0, 0]),
         &moved("orders", [2, 0, 0, 0, 0, 0]),
@@ -205,37 +210,42 @@ fn both_have_the_shop(world: &World, shops: &Shops) -> Result<(), String> {
     }
 }
 
-#[when("she adds an album on the laptop, and there an album is added and an order edited")]
+/// The value `column` holds in the row `id` of `rows`; none without the row.
+fn value(rows: &[Vec<String>], id: &str, column: usize) -> Option<String> {
+    let row = rows.iter().find(|row| row[0] == text(id))?;
+    row.get(column).cloned()
+}
+
+#[when(
+    "on the laptop she adds an album and edits an artist, and there one album is added, one deleted and an order edited"
+)]
 fn a_day_of_changes(shops: &Shops) -> Result<(), String> {
-    sql_on(
-        &shops.laptop()?,
-        "INSERT INTO album VALUES ('vespertine', 'bjork', 'Vespertine', 21.99, NULL, NULL)",
-    )?;
     // A barcode no JSON number holds.
-    sql_on(
-        &shops.there()?,
-        "INSERT INTO album VALUES ('deluxe', 'sade', 'Love Deluxe', 13.5, NULL, 9007199254740993);
+    shops.change(
+        "INSERT INTO album VALUES ('vespertine', 'bjork', 'Vespertine', 21.99, NULL, NULL, 7);
+         UPDATE artist SET name = 'Sade Adu' WHERE id = 'sade'",
+        "INSERT INTO album VALUES
+             ('deluxe', 'sade', 'Love Deluxe', 13.5, NULL, 9007199254740993, 'B1');
+         DELETE FROM album WHERE id = 'pastel';
          UPDATE orders SET note = 'gift wrap, s''il vous plaît' WHERE id = 'o1'",
     )
 }
 
-#[then("both have all three")]
-fn both_have_all_three(world: &World, shops: &Shops) -> Result<(), String> {
+#[then("both have all five")]
+fn both_have_all_five(world: &World, shops: &Shops) -> Result<(), String> {
     let lines = [
-        moved("album", [1, 1, 0, 0, 0, 0]),
-        "  artist: in step\n".to_owned(),
+        moved("album", [1, 1, 0, 1, 0, 0]),
+        "    deleted in source: pastel\n".to_owned(),
+        moved("artist", [1, 0, 0, 0, 0, 0]),
         moved("orders", [0, 1, 0, 0, 0, 0]),
     ];
     shops.said(world, 0, "done", &lines.concat())?;
     let shop = shops.both()?;
-    let barcode = |id: &str| {
-        let album = shop.album.iter().find(|album| album[0] == text(id));
-        album.map(|album| album[5].clone())
-    };
-    let note = shop.orders[0].last();
-    if barcode("vespertine") == Some("Null".to_owned())
-        && barcode("deluxe") == Some("Integer(9007199254740993)".to_owned())
-        && note == Some(&text("gift wrap, s'il vous plaît"))
+    if value(&shop.album, "vespertine", 6) == Some("Integer(7)".to_owned())
+        && value(&shop.album, "deluxe", 5) == Some("Integer(9007199254740993)".to_owned())
+        && value(&shop.album, "pastel", 0).is_none()
+        && value(&shop.artist, "sade", 1) == Some(text("Sade Adu"))
+        && value(&shop.orders, "o1", 4) == Some(text("gift wrap, s'il vous plaît"))
     {
         Ok(())
     } else {
@@ -243,117 +253,103 @@ fn both_have_all_three(world: &World, shops: &Shops) -> Result<(), String> {
     }
 }
 
-#[when("both sides change one price, and an order edited there is deleted on the laptop")]
-fn both_change_a_row(shops: &Shops) -> Result<(), String> {
-    sql_on(
-        &shops.laptop()?,
-        "UPDATE album SET price = 14.99 WHERE id = 'post'; DELETE FROM orders WHERE id = 'o2'",
-    )?;
-    sql_on(
-        &shops.there()?,
+#[when("both sides change one price, and each deletes an order the other edits")]
+fn both_change_rows(shops: &Shops) -> Result<(), String> {
+    shops.change(
+        "UPDATE album SET price = 14.99 WHERE id = 'post';
+         UPDATE orders SET note = 'posted' WHERE id = 'o1'; DELETE FROM orders WHERE id = 'o2'",
         "UPDATE album SET price = 15.49 WHERE id = 'post';
-         UPDATE orders SET note = 'paid' WHERE id = 'o2'",
+         DELETE FROM orders WHERE id = 'o1'; UPDATE orders SET note = 'paid' WHERE id = 'o2'",
     )
 }
 
-/// Each side still has its price, and only the other the order.
-fn both_wait(shops: &Shops) -> Result<(), String> {
-    let (laptop, there) = (shops.laptop()?, shops.there()?);
-    let prices = [
-        Shops::price(&laptop, "post")?,
-        Shops::price(&there, "post")?,
-    ];
-    let order = "SELECT note FROM orders WHERE id = 'o2'";
-    let orders = [rows_of(&laptop, order)?, rows_of(&there, order)?];
-    if prices == ["Real(14.99)", "Real(15.49)"] && orders == [vec![], vec![vec![text("paid")]]] {
-        Ok(())
-    } else {
-        Err(format!("the prices are {prices:?}, the orders {orders:?}"))
-    }
-}
-
 #[then(
-    "it stops and names the album and the order, says how to choose, and each side keeps its own"
+    "it stops and names the album and both orders, says how to choose, and each side keeps its own"
 )]
 fn it_stops(world: &World, shops: &Shops) -> Result<(), String> {
-    let (album, order) = (waits("album", "post"), waits("orders", "o2"));
-    let lines = format!("{album}  artist: in step\n{order}");
+    let (album, orders) = (waits("album", "post"), waits("orders", "o1; o2"));
+    let lines = format!("{album}  artist: in step\n{orders}");
     shops.said(world, 3, "stopped", &lines)?;
-    both_wait(shops)
+    if shops.before.get() == Some(shops.each()?) {
+        Ok(())
+    } else {
+        Err(format!("the shops became {:#?}", shops.each()?))
+    }
 }
 
 #[when("she adds an artist on the laptop before she has chosen")]
 fn she_adds_an_artist(shops: &Shops) -> Result<(), String> {
-    sql_on(
-        &shops.laptop()?,
-        "INSERT INTO artist VALUES ('miles', 'Miles Davis')",
-    )
+    shops.change("INSERT INTO artist VALUES ('miles', 'Miles Davis')", "")
 }
 
-#[then("both have the artist, and the album and the order still wait")]
+#[then("both have the artist, and the album and the orders still wait")]
 fn the_artist_crosses(world: &World, shops: &Shops) -> Result<(), String> {
-    let (album, order) = (waits("album", "post"), waits("orders", "o2"));
-    let lines = format!("{album}{}{order}", moved("artist", [1, 0, 0, 0, 0, 0]));
+    let (album, orders) = (waits("album", "post"), waits("orders", "o1; o2"));
+    let lines = format!("{album}{}{orders}", moved("artist", [1, 0, 0, 0, 0, 0]));
     shops.said(world, 4, "stopped in part", &lines)?;
-    let (here, there) = (Shop::at(&shops.laptop()?)?, Shop::at(&shops.there()?)?);
-    if here.artist.len() != 4 || here.artist != there.artist {
-        return Err(format!("there the artists are {:?}", there.artist));
-    }
-    both_wait(shops)
-}
-
-/// Both have the album at `price`.
-fn both_have_the_price(shops: &Shops, album: &str, price: &str) -> Result<Shop, String> {
-    let shop = shops.both()?;
-    let held = Shops::price(&shops.laptop()?, album)?;
-    if held == price {
-        Ok(shop)
+    let [laptop, mut there] = shops.before.get().ok_or("no shop before")?;
+    there.artist.clone_from(&laptop.artist);
+    if shops.each()? == [laptop, there] {
+        Ok(())
     } else {
-        Err(format!("both have {album} at {held}"))
+        Err(format!("the shops became {:#?}", shops.each()?))
     }
 }
 
-#[then("both have the laptop's price and not the order, and it names what it replaced there")]
+#[then("both have the laptop's price and orders, and it names what it replaced there")]
 fn the_laptops_copies(world: &World, shops: &Shops) -> Result<(), String> {
     let lines = [
         moved("album", [1, 0, 0, 0, 1, 0]),
         "    overwritten in target: post\n  artist: in step\n".to_owned(),
-        moved("orders", [0, 0, 0, 0, 1, 0]),
-        "    overwritten in target: o2\n".to_owned(),
+        moved("orders", [1, 0, 0, 0, 2, 0]),
+        "    overwritten in target: o1; o2\n".to_owned(),
     ];
     shops.said(world, 0, "done", &lines.concat())?;
-    let orders = both_have_the_price(shops, "post", "Real(14.99)")?.orders;
-    if orders.len() == 1 && orders[0][0] == text("o1") {
+    let [laptop, _] = shops.before.get().ok_or("no shop before")?;
+    if shops.both()? == laptop {
         Ok(())
     } else {
-        Err(format!("both have the orders {orders:?}"))
+        Err(format!("both have {:#?}", shops.both()?))
     }
 }
 
-/// The album with a cover and the largest barcode: its whole row travels
-/// back.
-#[when("both sides change another price")]
-fn both_change_another_price(shops: &Shops) -> Result<(), String> {
-    let price = |price| format!("UPDATE album SET price = {price} WHERE id = 'homogenic'");
-    sql_on(&shops.laptop()?, &price("18.99"))?;
-    sql_on(&shops.there()?, &price("16.49"))
+/// One price is of the album with a cover and the largest barcode, and the
+/// order has the 1/3: each whole row travels back.
+#[when(
+    "both sides change another price, she deletes an order edited there, and there an album she edits is deleted"
+)]
+fn both_change_other_rows(shops: &Shops) -> Result<(), String> {
+    shops.change(
+        "UPDATE album SET price = 18.99 WHERE id = 'homogenic';
+         UPDATE album SET price = 11.0 WHERE id = 'diamond'; DELETE FROM orders WHERE id = 'o1'",
+        "UPDATE album SET price = 16.49 WHERE id = 'homogenic';
+         DELETE FROM album WHERE id = 'diamond'; UPDATE orders SET note = 'back' WHERE id = 'o1'",
+    )
 }
 
-#[then("both have the other price, and it names what it replaced on the laptop")]
-fn the_other_price(world: &World, shops: &Shops) -> Result<(), String> {
+#[then("both have what the other side had, and it names what it replaced on the laptop")]
+fn the_other_copies(world: &World, shops: &Shops) -> Result<(), String> {
     let lines = [
-        moved("album", [0, 1, 0, 0, 0, 1]),
-        "    overwritten in source: homogenic\n  artist: in step\n  orders: in step\n".to_owned(),
+        moved("album", [0, 1, 0, 0, 0, 2]),
+        "    overwritten in source: diamond; homogenic\n  artist: in step\n".to_owned(),
+        moved("orders", [0, 1, 0, 0, 0, 1]),
+        "    overwritten in source: o1\n".to_owned(),
     ];
     shops.said(world, 0, "done", &lines.concat())?;
-    both_have_the_price(shops, "homogenic", "Real(16.49)").map(|_| ())
+    let [_, there] = shops.before.get().ok_or("no shop before")?;
+    if shops.both()? == there {
+        Ok(())
+    } else {
+        Err(format!("both have {:#?}", shops.both()?))
+    }
 }
 
 #[when("she deletes an artist on the laptop")]
 fn she_deletes_an_artist(shops: &Shops) -> Result<(), String> {
-    shops.before.set(shops.both()?);
-    let sql = "PRAGMA foreign_keys = ON; DELETE FROM artist WHERE id = 'bjork'";
-    sql_on(&shops.laptop()?, sql)
+    shops.change(
+        "PRAGMA foreign_keys = ON; DELETE FROM artist WHERE id = 'bjork'",
+        "",
+    )
 }
 
 #[then("the artist and their albums are gone from both, and nothing else is")]
@@ -365,7 +361,7 @@ fn the_artist_is_gone(world: &World, shops: &Shops) -> Result<(), String> {
         "    deleted in target: bjork\n  orders: in step\n".to_owned(),
     ];
     shops.said(world, 0, "done", &lines.concat())?;
-    let mut want = shops.before.get().ok_or("no shop before")?;
+    let [_, mut want] = shops.before.get().ok_or("no shop before")?;
     want.artist.retain(|artist| artist[0] != text("bjork"));
     want.album.retain(|album| album[1] != text("bjork"));
     let left = shops.both()?;
