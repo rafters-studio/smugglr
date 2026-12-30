@@ -20,7 +20,7 @@ use crate::cli::{NOT_DONE, STOPPED, USAGE, exit, print_record};
 /// The ending of a blob's file name.
 const BLOB: &str = "blob";
 
-const HELP: &str = "usage: smugglr stash <place> <dir> --key-file <path> --node <name> \
+pub(crate) const HELP: &str = "usage: smugglr stash <place> <dir> --key-file <path> --node <name> \
      [--target <name>]... [--whole]
        smugglr retrieve <place> <blob or dir> --key-file <path> --node <name> \
      [--crossed-off <name>]... [--sync-mode stop|last] [--json]

@@ -396,6 +396,17 @@ mod tests {
     }
 
     #[test]
+    fn no_help_calls_a_copy_better() {
+        for help in [HELP, crate::mesh::HELP, crate::multi::HELP] {
+            let mut words = help.split(|c: char| !c.is_alphanumeric());
+            assert!(
+                !words.any(|word| word.eq_ignore_ascii_case("wins")),
+                "{help}"
+            );
+        }
+    }
+
+    #[test]
     fn help_names_the_format_of_a_steering_column() {
         assert!(HELP.contains("format = \"%d/%m/%Y\""));
     }
