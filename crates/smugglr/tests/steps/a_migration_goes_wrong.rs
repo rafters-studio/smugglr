@@ -1,0 +1,575 @@
+//! The migration of `a_migration_carried` going wrong: every stop leaves both
+//! databases as they were, and she can always go on.
+
+use rstest_bdd_macros::{given, then, when};
+use serde_json::json;
+
+use crate::a_migration_carried::{
+    ADD_TAG, BY_HAND, Carrying, FIRST, TAG, VISITS, a_laptop, as_the_laptop, configure, exec,
+    exec_there, ledger, migratr, place_address, printed, record, said, said_json, snapshot_path,
+    tables, write,
+};
+use crate::setup::{World, rows_of, sql_on};
+use crate::week_of_selling::waits;
+
+fn add_column(table: &str, name: &str) -> String {
+    json!({"up": [{"op": "add_column", "table": table, "column": {"name": name, "type": "TEXT"}}]})
+        .to_string()
+}
+
+fn price(path: &str, price: &str) -> Result<(), String> {
+    sql_on(
+        path,
+        &format!("UPDATE album SET price = {price} WHERE id = 'pastel'"),
+    )
+}
+
+/// What the price of the album both sides change is.
+fn prices(carrying: &Carrying) -> Result<[String; 2], String> {
+    let held = |path: &str| {
+        rows_of(path, "SELECT price FROM album WHERE id = 'pastel'")
+            .map(|rows| rows.concat().concat())
+    };
+    Ok([held(&carrying.laptop()?)?, held(&carrying.there()?)?])
+}
+
+#[given(
+    "a shop on a laptop that ran its migrations, and {place} with no rows and a column of its own"
+)]
+fn a_shop_and_a_stray_column(
+    world: &World,
+    carrying: &Carrying,
+    place: String,
+) -> Result<(), String> {
+    a_laptop(world, carrying)?;
+    let stray = "ALTER TABLE credit ADD COLUMN stray TEXT;";
+    carrying.make(
+        world,
+        place.contains("D1"),
+        &format!("{BY_HAND} {stray} {VISITS}"),
+    )
+}
+
+#[then("it stops and names the column, and nothing has changed")]
+fn it_names_the_column(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let shape = "  shape: The table credit has different columns in the two places: stray. smugglr stopped \
+         before reading any row and wrote nothing. smugglr never changes a shape. Give both places the \
+         same shape, then run again.\n";
+    let record = record(carrying, "stopped", FIRST, shape);
+    let first = "The place has tables, no ledger and another shape, so nothing changed.\n";
+    said(world, 3, &format!("{first}{record}"))?;
+    carrying.unchanged()
+}
+
+#[when("she drops the column there, writes a migration, and allows 10 bytes for a first sync")]
+fn she_drops_it(world: &World, carrying: &Carrying) -> Result<(), String> {
+    sql_on(&carrying.there()?, "ALTER TABLE credit DROP COLUMN stray")?;
+    write(
+        world,
+        "20261101000000_label.json",
+        &add_column("album", "label"),
+    )?;
+    configure(world, "max_wire = 10", true)
+}
+
+#[then("it is too much for one sync, and nothing has changed")]
+fn it_is_too_much(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let heavy = "  Too much for one sync: 9 rows, 265 B in 4 tables.\n  Move it with: smugglr stash \
+         ./laptop.db <dir> --key-file <path> --node <name> --whole, then smugglr retrieve there <dir> \
+         --key-file <path> --node <name>\n";
+    let record = record(carrying, "too much", &format!("{FIRST}{heavy}"), "");
+    let first = "The places are not in step, so no migration ran.\n";
+    said(world, 5, &format!("{first}{record}"))?;
+    carrying.unchanged()
+}
+
+#[when("she lifts the limit")]
+fn she_lifts_the_limit(world: &World) -> Result<(), String> {
+    configure(world, "", true)
+}
+
+#[then("the place has the shop, and has run the migration")]
+fn the_place_has_it(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let record = record(carrying, "done", "", &tables(&[]));
+    let first = "The place already has their shape: recorded in its ledger, running nothing: \
+         20261001000000_open, 20261002000000_titles\n";
+    said(world, 0, &format!("{first}in step\n{record}"))?;
+    rows_of(&carrying.there()?, "SELECT label FROM album")?;
+    as_the_laptop(world, carrying, (3, "7", 1))
+}
+
+#[when("both change a price, an artist goes from the laptop, and she writes a migration")]
+fn both_change_a_price(world: &World, carrying: &Carrying) -> Result<(), String> {
+    // The artist's delete waits for the album that stops, which references it.
+    sql_on(
+        &carrying.laptop()?,
+        "UPDATE album SET price = 20, artist_id = 'sade' WHERE id = 'pastel';
+         DELETE FROM artist WHERE id = 'nina';
+         INSERT INTO artist VALUES ('miles', 'Miles Davis', NULL)",
+    )?;
+    price(&carrying.there()?, "21")?;
+    write(
+        world,
+        "20261102000000_mood.json",
+        &add_column("album", "mood"),
+    )
+}
+
+#[then("it stops and names the price, and nothing has changed")]
+fn it_names_the_price(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let held = "  artist: stopped\n    rows: nina\n    would move: 1 to target, 0 to source, 0 deleted in \
+         target, 0 deleted in source, 0 overwritten in target, 0 overwritten in source\n    These rows \
+         were deleted in one place, and rows of album may still reference them. This run does not sync \
+         album in full, so smugglr holds these deletes: in the other place a delete could take those \
+         rows with it, by a cascade. The run is not done. Sync album in the same run, settling any row \
+         that stops them, and these deletes follow.\n";
+    let lines = tables(&[
+        ("album", waits("album", "pastel")),
+        ("artist", held.to_owned()),
+    ]);
+    let first = "The places are not in step, so no migration ran and neither place changed.\n";
+    let record = record(carrying, "preview", "", &lines);
+    said(world, 3, &format!("{first}{record}"))?;
+    if snapshot_path(world)?.exists() {
+        return Err("it took a snapshot".to_owned());
+    }
+    carrying.unchanged()
+}
+
+#[when("a price changes there while she checks")]
+fn a_price_changes_there(carrying: &Carrying) -> Result<(), String> {
+    price(&carrying.there()?, "23")
+}
+
+#[then("it stops and names the row, and nothing has changed")]
+fn it_names_the_row(world: &World, carrying: &Carrying) -> Result<(), String> {
+    said(world, 3, MOVED)?;
+    carrying.unchanged()
+}
+
+const MOVED: &str = "The place changed since the snapshot, at album 'pastel', so nothing changed on it. \
+     Bring those rows to the local database, or set safe to false under [migratr].\n";
+
+#[when("she changes the same price, and turns safe off")]
+fn she_turns_safe_off(world: &World, carrying: &Carrying) -> Result<(), String> {
+    price(&carrying.laptop()?, "19")?;
+    configure(world, "", false)
+}
+
+#[when("she carries, reading the record as JSON")]
+fn she_carries_json(world: &World, carrying: &Carrying) -> Result<(), String> {
+    carrying.run(world, &["--migratr", "--json"])
+}
+
+#[then("the place has run it, each side keeps its price, and the snapshot is the way back")]
+fn each_keeps_its_price(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let output = world.output.get().ok_or("smugglr was not run")?;
+    let record = said_json(&output)?;
+    let said = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
+    let stopped = &record["tables"]["album"];
+    let prices = prices(carrying)?;
+    let way_back = "Not done: the places are not in step.\nThe snapshot ";
+    if output.status.code() == Some(4)
+        && record["status"] == "stopped"
+        && stopped.to_string().contains("pastel")
+        && said.starts_with(way_back)
+        && said.ends_with("/.migratr/snapshots/laptop.smugglr.db is the way back.\n")
+        && prices == ["Real(19.0)", "Real(23.0)"]
+        && snapshot_path(world)?.exists()
+        && ledger(&carrying.there()?)?.len() == 4
+    {
+        Ok(())
+    } else {
+        Err(format!("{:?} {record:#} {said} {prices:?}", output.status))
+    }
+}
+
+#[when("she carries and says the laptop's copy stays")]
+fn she_carries_hers(world: &World, carrying: &Carrying) -> Result<(), String> {
+    carrying.run(world, &["--migratr", "--sync-mode", "source"])
+}
+
+#[then("both hold the laptop's shop, and the snapshot is gone")]
+fn both_hold_the_laptops(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let count = ledger(&carrying.laptop()?)?.len();
+    as_the_laptop(world, carrying, (count, "7", 1))
+}
+
+#[when("both change a price again")]
+fn both_change_it_again(carrying: &Carrying) -> Result<(), String> {
+    price(&carrying.laptop()?, "24")?;
+    price(&carrying.there()?, "25")
+}
+
+#[then("it says it would stop, and nothing has changed")]
+fn it_would_stop(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let lines = tables(&[("album", waits("album", "pastel"))]);
+    said(world, 3, &record(carrying, "preview", "", &lines))?;
+    carrying.unchanged()
+}
+
+#[when("she writes a migration")]
+fn she_writes_a_migration(world: &World) -> Result<(), String> {
+    write(
+        world,
+        "20261103000000_genre.json",
+        &add_column("album", "genre"),
+    )
+}
+
+#[then("no snapshot was taken, and both hold the laptop's shop")]
+fn no_snapshot_was_taken(world: &World, carrying: &Carrying) -> Result<(), String> {
+    // One left behind would stop the next migration, at the row added there.
+    let record = record(carrying, "done", "", &tables(&[]));
+    said(world, 0, &format!("in step\n{record}"))?;
+    both_hold_the_laptops(world, carrying)
+}
+
+#[when("she writes a migration that fails there, on a row the laptop does not hold")]
+fn a_migration_that_fails(world: &World, carrying: &Carrying) -> Result<(), String> {
+    write(
+        world,
+        "20261104000000_one_title.json",
+        r#"{"up": [{"op": "add_column", "table": "album", "column": {"name": "side", "type": "TEXT"}},
+            {"op": "create_index", "name": "one_title", "table": "album", "columns": ["title"], "unique": true}]}"#,
+    )?;
+    sql_on(
+        &carrying.there()?,
+        "INSERT INTO album (id, title) VALUES ('again', 'Post')",
+    )
+}
+
+#[then("it says what failed, and the place is as it was")]
+fn it_says_what_failed(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let (code, said) = printed(world)?;
+    if code == Some(4) && said.contains("UNIQUE constraint failed: album.title") {
+        carrying.unchanged()
+    } else {
+        Err(format!("smugglr exited {code:?}, printing {said}"))
+    }
+}
+
+#[when("she removes the row there")]
+fn she_removes_the_row(carrying: &Carrying) -> Result<(), String> {
+    sql_on(&carrying.there()?, "DELETE FROM album WHERE id = 'again'")
+}
+
+#[then("both hold the laptop's shop")]
+fn both_hold_it(world: &World, carrying: &Carrying) -> Result<(), String> {
+    both_hold_the_laptops(world, carrying)
+}
+
+#[when("she turns safe on, and migratr runs a migration on the laptop itself")]
+fn migratr_runs_it(world: &World, carrying: &Carrying) -> Result<(), String> {
+    write(
+        world,
+        "20261105000000_pressing.json",
+        &add_column("album", "pressing"),
+    )?;
+    configure(world, "", true)?;
+    migratr(world, &carrying.laptop()?, true).map(drop)
+}
+
+#[then("it stops for want of a snapshot, and nothing has changed")]
+fn it_wants_a_snapshot(world: &World, carrying: &Carrying) -> Result<(), String> {
+    said(
+        world,
+        3,
+        "Migration 20261105000000 ran on the local database with no verified snapshot from before it, \
+         so nothing changed on the place. Either migratr down and run smugglr again, or set safe to \
+         false under [migratr].\n",
+    )?;
+    carrying.unchanged()
+}
+
+#[when("migratr takes it down again")]
+fn migratr_takes_it_down(world: &World, carrying: &Carrying) -> Result<(), String> {
+    migratr(world, &carrying.laptop()?, false).map(drop)
+}
+
+#[when("somebody runs a migration there that the laptop has not")]
+fn somebody_else_migrates(carrying: &Carrying) -> Result<(), String> {
+    sql_on(
+        &carrying.there()?,
+        "ALTER TABLE album ADD COLUMN ahead TEXT;
+         INSERT INTO _migratr_migrations VALUES (20270101000000, 'ahead', 'abc', 'then', NULL, NULL)",
+    )
+}
+
+#[then("it stops and names the version, and nothing has changed")]
+fn it_names_the_version(world: &World, carrying: &Carrying) -> Result<(), String> {
+    said(
+        world,
+        3,
+        "migration 20270101000000 is in the ledger of there and has not run on the local database \
+         with the same checksum. Only one thing fixes it: migratr up on the local database, with \
+         that migration's file. Nothing changed.\n",
+    )?;
+    carrying.unchanged()
+}
+
+// A rebuild that would lose rows.
+
+#[given("a parent table on a laptop and there, in step, and a rebuild of it with {trouble}")]
+fn a_rebuild_with(world: &World, carrying: &Carrying, trouble: String) -> Result<(), String> {
+    let drop_code = json!({"op": "drop_column", "table": "parent",
+        "column": {"name": "code", "type": "TEXT", "unique": true}});
+    let raw = json!({"op": "raw_sql", "up": "CREATE TABLE made (id TEXT PRIMARY KEY)"});
+    let (mut up, mut later) = (vec![drop_code], None);
+    let mut more = "";
+    let mut child = "";
+    let mut own = "";
+    match trouble.as_str() {
+        "raw SQL in the same migration" => up.push(raw),
+        "raw SQL in a later one" => later = Some(raw),
+        "a table that references itself" => more = ", boss TEXT REFERENCES parent (id)",
+        "two tables that reference each other" => {
+            more = ", last TEXT REFERENCES child (id)";
+            child =
+                "CREATE TABLE child (id TEXT PRIMARY KEY, parent_id TEXT REFERENCES parent (id));";
+        }
+        "an ignored table that references it" => {
+            own = "CREATE TABLE kept_away (id TEXT PRIMARY KEY, p TEXT REFERENCES parent (id));
+                INSERT INTO kept_away VALUES ('k1', 'p1');";
+        }
+        other => return Err(format!("no trouble is {other}")),
+    }
+    let sql = format!(
+        "{child} CREATE TABLE parent (id TEXT PRIMARY KEY, code TEXT UNIQUE{more});
+         INSERT INTO parent (id, code) VALUES ('p1', 'a'), ('p2', 'b');"
+    );
+    write(
+        world,
+        "20270101000000_rebuild.json",
+        &json!({"up": up}).to_string(),
+    )?;
+    if let Some(later) = later {
+        write(
+            world,
+            "20270201000000_later.json",
+            &json!({"up": [later]}).to_string(),
+        )?;
+    }
+    let laptop = world.place("laptop.db", &sql)?;
+    world.source.set(laptop.clone());
+    carrying.laptop.set(laptop);
+    carrying.make(world, false, &format!("{sql} {own}"))?;
+    configure(world, "", true)?;
+    world.sync_ok()
+}
+
+#[then("it stops and says {why}, and nothing there was dropped")]
+fn it_says_why(world: &World, carrying: &Carrying, why: String) -> Result<(), String> {
+    let (code, said) = printed(world)?;
+    if code == Some(3) && said.starts_with(&why) {
+        carrying.unchanged()
+    } else {
+        Err(format!("smugglr exited {code:?}, printing {said}"))
+    }
+}
+
+// `smugglr exec` refusing.
+
+#[given("migratr has run a migration on the laptop")]
+fn migratr_ran_one(world: &World, carrying: &Carrying) -> Result<(), String> {
+    write(world, &format!("{TAG}_tag.json"), ADD_TAG)?;
+    carrying.ran.set(migratr(world, &carrying.laptop()?, true)?);
+    Ok(())
+}
+
+/// A laptop's database, the version and way asked for, and the statements.
+type Call<'a> = (&'a str, &'a str, &'a str, Vec<String>);
+
+/// Calls exec with each of `calls`, and keeps what it answers.
+fn ask(world: &World, carrying: &Carrying, calls: &[Call]) -> Result<(), String> {
+    carrying.keep()?;
+    let answers = calls.iter().map(|(laptop, version, way, batch)| {
+        exec_there(world, carrying, (laptop, version, way), batch)
+    });
+    carrying.answers.set(answers.collect::<Result<_, _>>()?);
+    Ok(())
+}
+
+/// Each of a step's calls exited 3 for its reason, and nothing changed.
+fn refused(carrying: &Carrying, reasons: &[&str]) -> Result<(), String> {
+    let answers = carrying.answers.get().ok_or("exec was not run")?;
+    let given = answers
+        .iter()
+        .map(|answer| Ok((answer.status.code(), said_json(answer)?["refused"].clone())))
+        .collect::<Result<Vec<_>, String>>()?;
+    let wanted: Vec<_> = reasons
+        .iter()
+        .map(|&reason| (Some(3), reason.into()))
+        .collect();
+    if given == wanted {
+        carrying.unchanged()
+    } else {
+        Err(format!("exec answered {answers:?}, not {reasons:?}"))
+    }
+}
+
+fn ran(carrying: &Carrying) -> Result<Vec<String>, String> {
+    carrying
+        .ran
+        .get()
+        .ok_or_else(|| "migratr ran nothing".to_owned())
+}
+
+/// `batch` with one byte of its first statement changed, which means the same.
+fn a_byte_changed(batch: &[String]) -> Vec<String> {
+    let mut changed = batch.to_vec();
+    changed[0] = format!("{}{}", changed[0][..1].to_lowercase(), &changed[0][1..]);
+    changed
+}
+
+/// A copy of the laptop's database, to change.
+fn a_copy(world: &World, carrying: &Carrying) -> Result<String, String> {
+    let copy = world.folder()?.join("copy.db");
+    std::fs::copy(carrying.laptop()?, &copy).map_err(|err| err.to_string())?;
+    Ok(copy.display().to_string())
+}
+
+const ANOTHER: &str = "20261107000002";
+
+#[when("migratr sends other statements, or another version")]
+fn other_statements(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let (laptop, batch) = (carrying.laptop()?, ran(carrying)?);
+    let mut longer = batch.clone();
+    longer.push("DROP TABLE stock".to_owned());
+    let calls = [
+        (laptop.as_str(), TAG, "--up", a_byte_changed(&batch)),
+        (&laptop, TAG, "--up", longer),
+        (&laptop, ANOTHER, "--up", batch),
+    ];
+    ask(world, carrying, &calls)
+}
+
+#[then("exec refuses each with its reason, and the place is as it was")]
+fn it_refuses_each(carrying: &Carrying) -> Result<(), String> {
+    refused(carrying, &["hash", "hash", "version"])
+}
+
+#[when("the laptop's ledger has no hash for it")]
+fn no_hash(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let copy = a_copy(world, carrying)?;
+    sql_on(&copy, "UPDATE _migratr_migrations SET up_hash = NULL")?;
+    ask(world, carrying, &[(&copy, TAG, "--up", ran(carrying)?)])
+}
+
+#[then("exec refuses it for that, and the place is as it was")]
+fn it_refuses_without_a_hash(carrying: &Carrying) -> Result<(), String> {
+    refused(carrying, &["null_hash"])
+}
+
+/// Changes the text of the place's CHECK.
+fn check(carrying: &Carrying, was: &str, is: &str) -> Result<(), String> {
+    let sql = format!(
+        "PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET sql = replace(sql, '{was}', '{is}') WHERE name = 'stock'"
+    );
+    sql_on(&carrying.there()?, &sql)
+}
+
+#[when("a CHECK there is not the laptop's")]
+fn another_check(world: &World, carrying: &Carrying) -> Result<(), String> {
+    check(carrying, "qty >= 0", "qty >= 1")?;
+    ask(
+        world,
+        carrying,
+        &[(&carrying.laptop()?, TAG, "--up", ran(carrying)?)],
+    )
+}
+
+#[then("exec refuses it for the shape, and the place is as it was")]
+fn it_refuses_the_shape(carrying: &Carrying) -> Result<(), String> {
+    refused(carrying, &["fingerprint"])?;
+    check(carrying, "qty >= 1", "qty >= 0")
+}
+
+#[when("two of the rows there cannot share the migration's unique index")]
+fn two_rows_alike(world: &World, carrying: &Carrying) -> Result<(), String> {
+    sql_on(&carrying.there()?, "UPDATE stock SET qty = 3")?;
+    ask(
+        world,
+        carrying,
+        &[(&carrying.laptop()?, TAG, "--up", ran(carrying)?)],
+    )
+}
+
+#[then("exec says what failed, and the place is as it was")]
+fn it_says_what_exec_failed(carrying: &Carrying) -> Result<(), String> {
+    let answers = carrying.answers.get().ok_or("exec was not run")?;
+    let said = said_json(&answers[0])?;
+    // D1 does not say which statement of a batch failed.
+    let failed = if carrying.d1.get() == Some(true) {
+        String::new()
+    } else {
+        ran(carrying)?[1].clone()
+    };
+    let error = said["error"].as_str().unwrap_or_default();
+    if answers[0].status.code() == Some(1)
+        && said["failed"] == failed
+        && error.contains("UNIQUE constraint failed: stock.qty")
+    {
+        carrying.unchanged()
+    } else {
+        Err(format!("exec answered {answers:?}"))
+    }
+}
+
+/// The laptop still has the migration; then a copy of it, where migratr went
+/// down, sends one byte changed, and a version the place never had.
+#[when("migratr sends the way down too soon, or not as it was")]
+fn down_too_soon(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let laptop = carrying.laptop()?;
+    sql_on(
+        &carrying.there()?,
+        "UPDATE stock SET qty = 4 WHERE id = 's2'",
+    )?;
+    let up = exec_there(world, carrying, (&laptop, TAG, "--up"), &ran(carrying)?)?;
+    let print = said_json(&up)?["fingerprint"].as_str().map(str::to_owned);
+    carrying.print.set(print.ok_or("no fingerprint")?);
+    let copy = a_copy(world, carrying)?;
+    let down = migratr(world, &copy, false)?;
+    let calls = [
+        (laptop.as_str(), TAG, "--down", down.clone()),
+        (&copy, TAG, "--down", a_byte_changed(&down)),
+        (&copy, ANOTHER, "--down", down),
+    ];
+    ask(world, carrying, &calls)
+}
+
+#[then("exec refuses each way down, and the place is as it was")]
+fn it_refuses_each_down(carrying: &Carrying) -> Result<(), String> {
+    refused(carrying, &["version", "hash", "version"])
+}
+
+#[when("migratr asks for a table's rows, or for nothing")]
+fn asks_for_rows(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let place = place_address(world)?;
+    let calls: [&[&str]; 4] = [
+        &[&place, "--read", "SELECT * FROM stock"],
+        &[&place, "--read", "stock"],
+        &[&place],
+        &["--read"],
+    ];
+    let answers = calls.iter().map(|args| exec(world, args, &[]));
+    carrying.answers.set(answers.collect::<Result<_, _>>()?);
+    Ok(())
+}
+
+#[then("exec says how it is used, and prints no row")]
+fn it_says_how(carrying: &Carrying) -> Result<(), String> {
+    let answers = carrying.answers.get().ok_or("exec was not run")?;
+    let used = |answer: &std::process::Output| {
+        answer.status.code() == Some(2)
+            && answer.stdout.is_empty()
+            && String::from_utf8_lossy(&answer.stderr).contains("usage: smugglr exec")
+            && !String::from_utf8_lossy(&answer.stderr).contains("secret")
+    };
+    if answers.len() == 4 && answers.iter().all(used) {
+        Ok(())
+    } else {
+        Err(format!("exec answered {answers:?}"))
+    }
+}
