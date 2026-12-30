@@ -2008,10 +2008,12 @@ impl Node<'_> {
                 count: piece.count,
                 data: piece.data,
             };
-            if self.send(&part, self.address(&piece.peer)).is_err() {
-                return (sent, true);
+            match self.send(&part, self.address(&piece.peer)) {
+                Ok(()) => sent += 1,
+                Err(err) if full(&err) => return (sent, true),
+                // Not acknowledged, so it is resent.
+                Err(_) => {}
             }
-            sent += 1;
         }
         (sent, false)
     }
@@ -2111,6 +2113,7 @@ impl Node<'_> {
                 );
                 continue;
             }
+            let before = sent;
             for to in &to {
                 match self.change(envelope, false, *to) {
                     Ok(()) => sent += 1,
@@ -2118,12 +2121,20 @@ impl Node<'_> {
                         self.refuse_too_large(envelope);
                         continue 'firsts;
                     }
-                    Err(_) => {
+                    Err(err) if full(&err) => {
                         self.window.congested(FULL);
                         self.outbox.unsend(&firsts[at..]);
                         return Ok(None);
                     }
+                    // One address refused keeps nothing from the others: the
+                    // change stays owed to its peer, and is resent.
+                    Err(_) => {}
                 }
+            }
+            if sent == before {
+                // Refused by all, as with no network: it still waits to go.
+                self.outbox.unsend(&firsts[at..]);
+                return Ok(Some((at, sent)));
             }
         }
         Ok(Some((firsts.len(), sent)))
@@ -2168,6 +2179,7 @@ impl Node<'_> {
             if to.is_empty() {
                 to.insert((self.to, 0));
             }
+            let before = resent;
             for to in to {
                 if resent >= room {
                     break 'resends;
@@ -2178,15 +2190,16 @@ impl Node<'_> {
                         self.refuse_too_large(envelope);
                         continue 'resends;
                     }
-                    Err(_) => {
+                    Err(err) if full(&err) => {
                         self.window.congested(FULL);
                         return Ok(None);
                     }
+                    Err(_) => continue,
                 }
                 self.resent.set(self.resent.get() + 1);
                 resent += 1;
             }
-            changes += 1;
+            changes += usize::from(resent > before);
         }
         // The parts a peer misses, within what is left of the quarter.
         let timing = &self.timing;
@@ -2287,12 +2300,12 @@ impl Node<'_> {
             if copies < self.settings.k && !self.message(&envelope, false).1 {
                 match self.change(&envelope, false, (self.to, 0)) {
                     Ok(()) => {}
-                    // Its maker refuses it too; an echo just lets it go.
-                    Err(err) if too_large(&err) => continue,
-                    Err(_) => {
+                    // An echo is redundancy: one refused is let go.
+                    Err(err) if full(&err) => {
                         self.window.congested(FULL);
                         return;
                     }
+                    Err(_) => continue,
                 }
                 sent += 1;
                 echoed += 1;
@@ -2321,6 +2334,20 @@ fn too_large(err: &std::io::Error) -> bool {
     } else {
         code == Some(40)
     }
+}
+
+/// Whether the system had no room for a datagram just now (ENOBUFS): the one
+/// refusal that says to slow down. Any other is of the address or the network.
+fn full(err: &std::io::Error) -> bool {
+    let code = err.raw_os_error();
+    err.kind() == std::io::ErrorKind::WouldBlock
+        || if cfg!(any(target_os = "linux", target_os = "android")) {
+            code == Some(105)
+        } else if cfg!(windows) {
+            code == Some(10_055)
+        } else {
+            code == Some(55)
+        }
 }
 
 /// How long the node was away, when its last run, kept at `ran` in
@@ -2723,6 +2750,61 @@ mod tests {
         drop(node);
         let node = Node::new(&mut place, &settings, named())?;
         assert_eq!(node.peers, BTreeSet::from(["a".to_owned()]));
+        Ok(())
+    }
+
+    /// A peer heard for the first time is owed what is still owed then, and
+    /// is so when the node starts again, though every other has it by now;
+    /// and not what was settled before, which may be a row since deleted.
+    #[test]
+    fn a_peer_first_heard_late_is_owed_after_a_restart_what_it_was_before() -> Tried {
+        let (mut place, settings, _) = made("late", 6_000_000)?;
+        let named = || Arc::new(Mutex::new(Vec::new()));
+        let mut node = Node::new(&mut place, &settings, named())?;
+        let awake = Peer::heard(&mut node, "a")?;
+        node.outbox.add(&[change(1), change(2)], &node.peers)?;
+        node.send_due()?;
+        awake.acks(&mut node, [1])?;
+        Peer::heard(&mut node, "b")?;
+        turn(&mut node, &mut place)?;
+        awake.acks(&mut node, [2])?;
+        node.outbox.prune(0)?;
+        assert!(node.outbox.owes(&[2; 32], "b"));
+        for again in 1..=2 {
+            drop(node);
+            node = Node::new(&mut place, &settings, named())?;
+            assert!(node.outbox.owes(&[2; 32], "b"), "start {again}");
+            assert!(!node.outbox.owes(&[1; 32], "b"), "start {again}");
+        }
+        Ok(())
+    }
+
+    /// Port 0 is refused by every system before anything is sent.
+    #[test]
+    fn a_peer_whose_address_is_refused_keeps_nothing_from_the_others() -> Tried {
+        let (mut place, settings, _) = made("refused", 6_000_000)?;
+        let mut node = Node::new(&mut place, &settings, Arc::new(Mutex::new(Vec::new())))?;
+        let nowhere = SocketAddr::from(([192, 0, 2, 1], 0));
+        assert!(node.socket.send_to(b"x", nowhere).is_err());
+        let awake = Peer::heard(&mut node, "b")?;
+        node.addresses.insert("a".to_owned(), nowhere);
+        node.peers.insert("a".to_owned());
+        node.outbox.add(&[change(1), change(2)], &node.peers)?;
+        let sent = Instant::now();
+        node.send_due()?;
+        assert_eq!(awake.got(2)?, [(1, false), (2, false)]);
+        assert!(node.outbox.owes(&[1; 32], "a") && node.outbox.owes(&[2; 32], "a"));
+        // So with a resend that is due to both.
+        let due = sent + Duration::from_secs(3_600);
+        node.resend_due(due, 10)?;
+        assert_eq!(awake.got(2)?, [(1, true), (2, true)]);
+        assert!(node.window.cut.is_none(), "no buffer was full");
+        // Refused by all, as with no network, a change waits to go first.
+        node.peers.remove("b");
+        node.outbox.add(&[change(3)], &node.peers)?;
+        node.send_due()?;
+        assert_eq!(node.outbox.unsent(), 1);
+        assert!(node.window.cut.is_none(), "no buffer was full");
         Ok(())
     }
 }

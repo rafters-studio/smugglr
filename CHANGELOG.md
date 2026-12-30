@@ -43,6 +43,9 @@ run said "done" and exited 0.
   new version has no such record yet: start it with every machine awake. If a
   node was started again while a machine slept, compare the databases, or bring
   the one that slept up to date with stash and retrieve.
+- A peer whose address the system refuses no longer keeps a `smugglr mesh` node
+  from sending to the others (#772). The node took the refusal for a full send
+  buffer, said so in its log, and sent nothing more that moment.
 
 ### Added
 

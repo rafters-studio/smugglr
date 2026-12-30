@@ -17,7 +17,7 @@ That is about 25 minutes. Run it when a change touches how a node decides, settl
 | `later` | two asleep past the sunset, the second going later |
 | `toomuch` | one asleep inside the sunset, with peers owing it over `mesh_wire` |
 | `inside` | one asleep inside the sunset |
-| `restart` | one asleep inside the sunset, and every other node started again meanwhile (#772) |
+| `restart` | one asleep inside the sunset, and every other node started again meanwhile; in every other run the one asleep was first heard in the middle of the writes (#772) |
 
 `big.py <binary> <rows> <work dir>` times one large stash and prints peak memory on both nodes. 100,000 rows of a 60 MB database took 22 s and about 950 MB each side.
 

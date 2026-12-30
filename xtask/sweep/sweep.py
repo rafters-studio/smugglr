@@ -27,6 +27,10 @@ rng = random.Random(seed)
 NODES = 5
 SUNSET = int(os.environ.get("SUNSET", "12"))
 LOSS = 0.10
+# In every other run of restart the sleeper is first heard in the middle of the writes. That
+# takes about as long as the sunset, past which a change is dead, so these runs have a longer one.
+late = layout == "restart" and seed % 2 == 0
+GRAVEYARD = SUNSET * 20 if late else SUNSET
 ENGINE = os.environ.get("ENGINE", "s50")
 root = os.path.join(out, f"{layout}-{seed}")
 shutil.rmtree(root, ignore_errors=True)
@@ -86,7 +90,7 @@ class Node:
         peers = [f"127.0.0.1:{proxy_of[(i, j)]}" for j in range(NODES) if j != i]
         extra = "mesh_wire = 1500\n" if layout == "toomuch" else ""
         open(os.path.join(self.dir, "config", "smugglr", "config.toml"), "w").write(
-            f"port = {port_of[i]}\npeers = {json.dumps(peers)}\ngraveyard = {SUNSET}\n"
+            f"port = {port_of[i]}\npeers = {json.dumps(peers)}\ngraveyard = {GRAVEYARD}\n"
             f'steering = "updated_at"\nengine = "{ENGINE}"\n{extra}'
         )
         self.db = os.path.join(self.dir, "n.db")
@@ -132,7 +136,7 @@ key = os.path.join(root, "mesh.key")
 subprocess.run([binary, "mesh", "keygen", "--key-file", key], check=True, stdout=subprocess.DEVNULL)
 os.chmod(key, 0o600)
 nodes = [Node(i) for i in range(NODES)]
-for n in nodes:
+for n in nodes[:4] if late else nodes:
     n.start()
 time.sleep(4)
 
@@ -169,8 +173,28 @@ def work(awake, count):
 
 
 sleepers = {"one": [4], "two": [3, 4], "later": [3, 4], "three": [2, 3, 4], "toomuch": [4], "inside": [4], "restart": [4]}[layout]
-work(nodes, 20)
-time.sleep(2)
+if late:
+    # One is away, so nothing is settled yet and all of it is owed to the one that joins.
+    nodes[3].stop()
+    c = sqlite3.connect(nodes[0].db, timeout=10)
+    c.executemany("INSERT INTO notes VALUES (?,?,?)", [(f"b{k:04}", "backlog", stamp()) for k in range(1500)])
+    c.commit()
+    c.close()
+    work(nodes[:3], 20)
+    nodes[4].start()
+    joining = time.time() + 20
+    while len(nodes[4].rows()) < 60 and time.time() < joining:
+        time.sleep(0.01)
+    nodes[4].stop()
+    nodes[3].start()
+    # It takes all that was written, which only the one asleep then lacks.
+    joining = time.time() + 60
+    while time.time() < joining and nodes[3].rows() != nodes[0].rows():
+        time.sleep(0.2)
+    time.sleep(2)
+else:
+    work(nodes, 20)
+    time.sleep(2)
 asleep = SUNSET // 2 if layout in ("inside", "toomuch", "restart") else SUNSET + 6
 if layout == "later":
     nodes[3].stop()
@@ -181,6 +205,8 @@ else:
     for i in sleepers:
         nodes[i].stop()
 awake = [n for n in nodes if n.p]
+# One that was away while the late one was up has not heard it, and owes it nothing yet.
+writing = [n for n in awake if not (late and n.i == 3)]
 started = time.time()
 if layout == "toomuch":
     # More than the wire's line, so the peers answer too much.
@@ -189,19 +215,19 @@ if layout == "toomuch":
 if layout == "restart":
     # Every other node is started again while one sleeps, and hears only those awake.
     for n in awake:
-        work([m for m in awake if m is not n], 2)
+        work([m for m in writing if m is not n], 2)
         n.stop()
         n.start()
         time.sleep(1.5)
-        work([n], 3)
+        work([n] if n in writing else writing, 3)
 while time.time() - started < asleep:
-    work(awake, 5)
+    work(writing, 5)
     time.sleep(0.5)
 for i in sleepers:
     nodes[i].start()
     if layout == "later":
         time.sleep(3)
-    work(awake, 3)
+    work(writing, 3)
 
 # Quiet, then wait for the mesh to settle or give up.
 deadline = time.time() + max(60, SUNSET * 2)
