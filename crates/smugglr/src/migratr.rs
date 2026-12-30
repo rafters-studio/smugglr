@@ -144,16 +144,17 @@ pub(crate) fn open_file(path: &Path) -> Result<Connection, Error> {
 /// Where the verified snapshot of the database at `local` is kept, in
 /// migratr's folder beside it under a name migratr never prunes. Only a
 /// snapshot that verified carries this name; what it is from before, its own
-/// ledger says.
+/// ledger says. The name holds the database's whole file name, so that of
+/// `laptop.db` is never taken for that of a `laptop.sqlite` beside it.
 fn snapshot_path(local: &Path) -> PathBuf {
     let dir = local
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let stem = local.file_stem().unwrap_or_default().to_string_lossy();
+    let name = local.file_name().unwrap_or_default().to_string_lossy();
     dir.join(".migratr")
         .join("snapshots")
-        .join(format!("{stem}.smugglr.db"))
+        .join(format!("{name}.smugglr.db"))
 }
 
 /// Where a snapshot is while the migration after it has not been checked, and
@@ -161,7 +162,8 @@ fn snapshot_path(local: &Path) -> PathBuf {
 /// no run goes on under safe, but one that finds no such row.
 fn set_aside(snapshot: &Path) -> PathBuf {
     let name = snapshot.file_name().unwrap_or_default().to_string_lossy();
-    snapshot.with_file_name(name.replace(".smugglr.db", ".smugglr-before.db"))
+    let name = name.strip_suffix(".smugglr.db").unwrap_or(&name);
+    snapshot.with_file_name(format!("{name}.smugglr-before.db"))
 }
 
 /// Why nothing is taken from or brought to the database at `address`: its last
@@ -184,13 +186,14 @@ pub fn held_back(address: &str, safe: bool) -> Option<String> {
 const UNCHECKED: &str = "The last migration changed rows of a table it does not name, or was cut off \
      before that was checked, so nothing changed.";
 
-/// How to put `snapshot` back over the database at `address`. Journal files
-/// left beside it belong to what it held, and would be read into the snapshot.
+/// How to put `snapshot` back over the database at `address`. A journal left
+/// beside it, of either kind, belongs to what it held, and SQLite would play
+/// it into the snapshot.
 fn put_back(address: &str, snapshot: &Path) -> String {
     let local = file_path(address).unwrap_or(address);
     format!(
-        "The snapshot {} is the way back. With nothing else using {local}, remove {local}-wal and \
-         {local}-shm if they are there, then move the snapshot over {local}, and run again. That \
+        "The snapshot {} is the way back. With nothing else using {local}, remove {local}-wal, \
+         {local}-shm and {local}-journal if they are there, then move the snapshot over {local}, and run again. That \
          undoes the migration and every other change made to {local} since. If the migration was \
          meant to do it, set safe to false under [migratr] instead, and delete the snapshot once \
          the change is where it should be.",
@@ -209,13 +212,12 @@ fn differing(
     let (ours, theirs) = (a.tables()?, b.tables()?);
     let mut names: BTreeSet<&String> = ours.iter().chain(&theirs).map(|t| &t.name).collect();
     names.retain(|name| !ignore.ignores(name));
-    let hashes = |place: &mut dyn Place, tables: &[Table], name: &str| {
-        Ok::<_, smugglr_place::Error>(match tables.iter().find(|t| t.name == name) {
-            Some(table) if !table.columns.is_empty() => {
-                place.hashes(table)?.into_iter().collect::<Hashes>()
-            }
-            _ => Hashes::new(),
-        })
+    let hashes = |place: &mut dyn Place, tables: &[Table], name: &str| match tables
+        .iter()
+        .find(|t| t.name == name)
+    {
+        Some(table) if !table.columns.is_empty() => hashes(place, table),
+        _ => Ok(Hashes::new()),
     };
     let mut differ = Vec::new();
     for name in names {
@@ -231,21 +233,83 @@ fn differing(
     Ok(differ)
 }
 
-/// Each table of `place` that `named` leaves out, with its rows' hashes.
+/// Each row's hash in `table`, by its key, or by the whole row in a table with
+/// no key, which only an ignored one may be.
+fn hashes(place: &mut dyn Place, table: &Table) -> Result<Hashes, smugglr_place::Error> {
+    let mut table = table.clone();
+    if table.key.is_empty() {
+        table.key.clone_from(&table.columns);
+    }
+    Ok(place.hashes(&table)?.into_iter().collect())
+}
+
+/// Each table of `place` that `named` leaves out, with its rows' hashes; the
+/// tables a sync ignores too, since no other place may hold their rows.
 fn unnamed(
     place: &mut dyn Place,
     named: &BTreeSet<String>,
-    ignore: &Ignore,
 ) -> Result<BTreeMap<String, Hashes>, Error> {
     let mut held = BTreeMap::new();
     for table in place.tables().map_err(stop)? {
         let left_out = !named.iter().any(|n| n.eq_ignore_ascii_case(&table.name));
-        if left_out && !ignore.ignores(&table.name) && !table.columns.is_empty() {
-            let hashes = place.hashes(&table).map_err(stop)?;
-            held.insert(table.name.clone(), hashes.into_iter().collect());
+        if left_out && !Ignore::default().ignores(&table.name) && !table.columns.is_empty() {
+            let hashes = hashes(place, &table).map_err(stop)?;
+            held.insert(table.name.clone(), hashes);
         }
     }
     Ok(held)
+}
+
+/// The tables of `place` that no longer hold the rows in `before`, each with
+/// how many differ and the first.
+fn changed(place: &mut dyn Place, before: BTreeMap<String, Hashes>) -> Result<Vec<String>, Error> {
+    let tables = place.tables().map_err(stop)?;
+    let mut changed = Vec::new();
+    for (name, held) in before {
+        let now = match tables.iter().find(|t| t.name == name) {
+            Some(table) => hashes(place, table).map_err(stop)?,
+            None => Hashes::new(),
+        };
+        let keys: BTreeSet<&Key> = held.keys().chain(now.keys()).collect();
+        let mut differ = keys.iter().filter(|key| held.get(**key) != now.get(**key));
+        if let Some(first) = differ.next() {
+            changed.push(format!(
+                "{name}, in {} of its rows, the first {}",
+                differ.count() + 1,
+                first.join(", ")
+            ));
+        }
+    }
+    Ok(changed)
+}
+
+/// Runs the migration `one` of `files` on the local database that `executor`
+/// and `place` both reach, and returns the tables it does not name whose rows
+/// it changed, as [`changed`] says them, with why it failed, when it did.
+/// Nothing is compared for one that does not name its tables.
+fn run_checked(
+    executor: &mut RusqliteExecutor,
+    place: &mut dyn Place,
+    files: &[Migration],
+    one: &Migration,
+) -> Result<(Vec<String>, Result<(), Error>), Error> {
+    let before = if names_its_tables(one) {
+        unnamed(place, &named_tables(std::slice::from_ref(one))?)?
+    } else {
+        BTreeMap::new()
+    };
+    let ran = up(executor, files, Some(one.version));
+    Ok((changed(place, before)?, ran.map(drop).map_err(stop)))
+}
+
+/// How often the schema of `executor`'s database was changed. A migration that
+/// was rolled back leaves it, and one that ran and was undone does not; a
+/// snapshot begins one past its database's.
+fn schema_version(executor: &RusqliteExecutor) -> Result<i32, Error> {
+    executor
+        .connection()
+        .query_row("PRAGMA schema_version", [], |row| row.get(0))
+        .map_err(stop)
 }
 
 /// A row, for the person to read.
@@ -469,8 +533,9 @@ impl Run<'_> {
             self.said
                 .push(format!("snapshot: {}", self.snapshot.display()));
         }
-        for part in pending.chunk_by(|a, b| names_its_tables(a) == names_its_tables(b)) {
-            self.migrate(part)?;
+        // Each is checked before the next, which may name the table it emptied.
+        for migration in &pending {
+            self.migrate(migration)?;
         }
         if self.request.safe {
             self.name_back()?;
@@ -484,53 +549,47 @@ impl Run<'_> {
         Ok(self.outcome(Finish::Check, None))
     }
 
-    /// The snapshot is still set aside: the last migration changed rows it
-    /// should not have, or was cut off before that was checked. The run stops
-    /// when a table no migration since names differs from the snapshot. Else
-    /// it finishes the one that was cut off, or, when that had run no
-    /// migration, goes on as any other: `None`.
+    /// The snapshot is still set aside: a migration since changed rows it should
+    /// not have, or the run was cut off. When none has run, by the two ledgers,
+    /// this run goes on as any other: `None`. When the migrations since, run
+    /// again on a copy of the snapshot, change no such row and leave what the
+    /// local database holds now, it finishes the run that was cut off. Else it
+    /// stops.
     fn resume(&mut self) -> Result<Option<Outcome>, Error> {
         let aside = set_aside(&self.snapshot);
-        let before = RusqliteExecutor::new(open_file(&aside)?)
-            .read_ledger()
-            .map_err(stop)?;
+        let mut snapshot = RusqliteExecutor::new(open_file(&aside)?);
+        let before = snapshot.read_ledger().map_err(stop)?;
         let here = self.local.read_ledger().map_err(stop)?;
-        let since: Vec<Migration> = self
-            .migrations
+        let held = |ledger: &[LedgerRow], row: &LedgerRow| {
+            let same = |r: &LedgerRow| r.version == row.version && r.checksum == row.checksum;
+            ledger.iter().any(same)
+        };
+        let since: Vec<u64> = here
             .iter()
-            .filter(|m| {
-                let holds = |ledger: &[LedgerRow]| ledger.iter().any(|r| r.version == m.version);
-                holds(&here) && !holds(&before)
-            })
-            .cloned()
+            .filter(|row| !held(&before, row))
+            .map(|row| row.version)
             .collect();
-        let named: Vec<Migration> = since
-            .iter()
-            .filter(|m| names_its_tables(m))
-            .cloned()
-            .collect();
-        let mut held = smugglr_place::open(&aside.display().to_string()).map_err(stop)?;
-        let rows = unnamed(held.as_mut(), &named_tables(&named)?, &self.ignore)?;
-        if !self.changed(rows)?.is_empty() {
-            let mut tables: BTreeMap<String, usize> = BTreeMap::new();
-            for (table, _) in
-                differing(held.as_mut(), self.source.as_mut(), &self.ignore).map_err(stop)?
-            {
-                *tables.entry(table).or_default() += 1;
+        let undone = before.iter().any(|row| !held(&here, row));
+        // The ledgers are alike too once a migration was undone, which brings
+        // no row back; the schema's count tells that from one that never ran.
+        let count = schema_version(&self.local)?.wrapping_add(1);
+        let none_ran = since.is_empty() && !undone && count == schema_version(&snapshot)?;
+        drop(snapshot);
+        if none_ran {
+            self.said.push(
+                "The last run was cut off before its migration had run, so this one goes on."
+                    .to_owned(),
+            );
+        } else {
+            if undone || !self.as_run_again(&aside, &here, &since)? {
+                return Err(self.held(&aside));
             }
-            let tables: Vec<String> = tables.iter().map(|(t, n)| format!("{t} {n}")).collect();
-            return Err(Error::Stop(format!(
-                "{UNCHECKED}\n{}\nRows that differ from the snapshot now, by table: {}.",
-                put_back(&self.request.source, &aside),
-                tables.join(", ")
-            )));
+            self.said.push(
+                "The last run was cut off before it had checked its migration. It is checked now: \
+                 no row changed in a table it does not name, so this run goes on."
+                    .to_owned(),
+            );
         }
-        drop(held);
-        self.said.push(
-            "The snapshot from before the last migration was still set aside. No row differs from \
-             it in a table that migration does not name, so this run goes on."
-                .to_owned(),
-        );
         if self.request.options.dryrun {
             self.snapshot = aside;
             return Ok(None);
@@ -539,8 +598,64 @@ impl Run<'_> {
             self.name_back()?;
             return Ok(None);
         }
-        let ran = since.iter().map(|m| m.version).collect();
-        self.migrate_local(&here, ran).map(Some)
+        self.migrate_local(&here, since).map(Some)
+    }
+
+    /// Whether the migrations `since`, run again one at a time on a copy of the
+    /// snapshot at `aside`, change no row of a table they do not name, and leave
+    /// every row as the local database holds it.
+    fn as_run_again(
+        &mut self,
+        aside: &Path,
+        here: &[LedgerRow],
+        since: &[u64],
+    ) -> Result<bool, Error> {
+        // A migration whose file is gone or changed cannot be run again.
+        let Ok(ran) = self.ran(here) else {
+            return Ok(false);
+        };
+        // In a folder of its own, where migratr's own snapshots go too.
+        let folder = aside.with_extension("again");
+        if folder.exists() {
+            std::fs::remove_dir_all(&folder).map_err(stop)?;
+        }
+        std::fs::create_dir_all(&folder).map_err(stop)?;
+        let copy = folder.join("copy.db");
+        let same = std::fs::copy(aside, &copy).map_err(stop).and_then(|_| {
+            let mut executor = RusqliteExecutor::new(open_file(&copy)?);
+            let mut place = smugglr_place::open(&copy.display().to_string()).map_err(stop)?;
+            for one in ran.iter().filter(|m| since.contains(&m.version)) {
+                let (lost, end) = run_checked(&mut executor, place.as_mut(), &ran, one)?;
+                if !lost.is_empty() || end.is_err() {
+                    return Ok(false);
+                }
+            }
+            let differ = differing(place.as_mut(), self.source.as_mut(), &Ignore::default());
+            Ok(differ.map_err(stop)?.is_empty())
+        });
+        std::fs::remove_dir_all(&folder).map_err(stop)?;
+        same
+    }
+
+    /// Why this run stops while the snapshot is at `aside`, with how many rows
+    /// of each table differ from it.
+    fn held(&mut self, aside: &Path) -> Error {
+        let mut counts = || -> Result<String, smugglr_place::Error> {
+            let mut held = smugglr_place::open(&aside.display().to_string())?;
+            let mut tables: BTreeMap<String, usize> = BTreeMap::new();
+            for (table, _) in differing(held.as_mut(), self.source.as_mut(), &Ignore::default())? {
+                *tables.entry(table).or_default() += 1;
+            }
+            let tables: Vec<String> = tables.iter().map(|(t, n)| format!("{t} {n}")).collect();
+            Ok(tables.join(", "))
+        };
+        match counts() {
+            Ok(tables) => Error::Stop(format!(
+                "{UNCHECKED}\n{}\nRows that differ from the snapshot now, by table: {tables}.",
+                put_back(&self.request.source, aside),
+            )),
+            Err(err) => stop(err),
+        }
     }
 
     /// Gives the snapshot set aside its name back.
@@ -548,67 +663,40 @@ impl Run<'_> {
         std::fs::rename(set_aside(&self.snapshot), &self.snapshot).map_err(stop)
     }
 
-    /// Runs `part`, migrations that all name their tables or all do not, on
-    /// the local database. Under safe, every table they do not name must then
-    /// hold the rows it held before, or the run stops, with the snapshot left
-    /// aside ([`set_aside`]).
-    fn migrate(&mut self, part: &[Migration]) -> Result<(), Error> {
-        let to = part.last().map(|m| m.version);
-        let safe = self.request.safe;
-        let before = if safe && part.iter().all(names_its_tables) {
-            unnamed(self.source.as_mut(), &named_tables(part)?, &self.ignore)?
-        } else {
-            BTreeMap::new()
-        };
-        let ran = up(&mut self.local, &self.migrations, to);
-        let changed = self.changed(before)?;
-        if !changed.is_empty() {
+    /// Runs `one` on the local database. Under safe, every table it does not
+    /// name must then hold the rows it held before, or the run stops, with the
+    /// snapshot left aside ([`set_aside`]).
+    fn migrate(&mut self, one: &Migration) -> Result<(), Error> {
+        if !self.request.safe {
+            return up(&mut self.local, &self.migrations, Some(one.version))
+                .map(drop)
+                .map_err(stop);
+        }
+        let place = self.source.as_mut();
+        let (lost, ran) = run_checked(&mut self.local, place, &self.migrations, one)?;
+        if !lost.is_empty() {
             return Err(Error::NotDone(format!(
-                "The migration changed rows of a table it does not name: {}. Nothing was carried \
-                 to {}.\n{}",
-                changed.join("; "),
+                "Migration {}_{} changed rows of a table it does not name: {}. Nothing was \
+                 carried to {}.\n{}",
+                one.version,
+                one.name,
+                lost.join("; "),
                 self.request.target,
                 put_back(&self.request.source, &set_aside(&self.snapshot))
             )));
         }
-        if let Err(err) = ran {
-            if safe {
-                self.name_back()?;
-            }
-            return Err(stop(err));
+        if ran.is_err() {
+            self.name_back()?;
+            return ran;
         }
-        for migration in part.iter().filter(|m| safe && !names_its_tables(m)) {
+        if !names_its_tables(one) {
             self.said.push(format!(
                 "Migration {}_{} does not name the tables it changes, as raw SQL does not, so \
                  what it did to their rows could not be checked.",
-                migration.version, migration.name
+                one.version, one.name
             ));
         }
         Ok(())
-    }
-
-    /// The tables of the local database that no longer hold the rows in
-    /// `before`, each with how many differ and the first.
-    fn changed(&mut self, before: BTreeMap<String, Hashes>) -> Result<Vec<String>, Error> {
-        let tables = self.source.tables().map_err(stop)?;
-        let mut changed = Vec::new();
-        for (name, held) in before {
-            let now = match tables.iter().find(|t| t.name == name) {
-                Some(table) => self.source.hashes(table).map_err(stop)?,
-                None => Vec::new(),
-            };
-            let now: Hashes = now.into_iter().collect();
-            let keys: BTreeSet<&Key> = held.keys().chain(now.keys()).collect();
-            let mut differ = keys.iter().filter(|key| held.get(**key) != now.get(**key));
-            if let Some(first) = differ.next() {
-                changed.push(format!(
-                    "{name}, in {} of its rows, the first {}",
-                    differ.count() + 1,
-                    first.join(", ")
-                ));
-            }
-        }
-        Ok(changed)
     }
 
     /// Takes the snapshot under a passing name, and gives it its own only
@@ -629,7 +717,8 @@ impl Run<'_> {
             .map_err(stop)?
             .ok_or_else(|| stop("the local database cannot be copied"))?;
         let mut copy = smugglr_place::open(&taken.display().to_string()).map_err(stop)?;
-        let differ = differing(self.source.as_mut(), copy.as_mut(), &self.ignore).map_err(stop)?;
+        let differ =
+            differing(self.source.as_mut(), copy.as_mut(), &Ignore::default()).map_err(stop)?;
         drop(copy);
         if let Some(row) = differ.first() {
             let _ = std::fs::remove_file(&taken);
@@ -1313,7 +1402,7 @@ mod tests {
 
     use migratr::{ColumnInfo, ForeignKeyInfo, SchemaObject, SchemaSnapshot, TableInfo};
 
-    use super::{Rebuild, closure, parents_first, snapshot_path};
+    use super::{Rebuild, closure, parents_first, set_aside, snapshot_path};
 
     fn table(name: &str, parent: Option<&str>) -> TableInfo {
         TableInfo {
@@ -1385,6 +1474,16 @@ mod tests {
     fn the_snapshot_has_a_name_migratr_does_not_prune() {
         let path = snapshot_path(std::path::Path::new("/d/20260101000000_1_up.db"));
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        assert_eq!(name.as_deref(), Some("20260101000000_1_up.smugglr.db"));
+        assert_eq!(name.as_deref(), Some("20260101000000_1_up.db.smugglr.db"));
+    }
+
+    #[test]
+    fn two_databases_of_one_stem_have_snapshots_of_their_own() {
+        let paths = ["/d/laptop.db", "/d/laptop.sqlite"].map(|path| {
+            let snapshot = snapshot_path(std::path::Path::new(path));
+            (set_aside(&snapshot), snapshot)
+        });
+        assert_ne!(paths[0].0, paths[1].0);
+        assert_ne!(paths[0].1, paths[1].1);
     }
 }

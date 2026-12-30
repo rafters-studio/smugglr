@@ -90,11 +90,11 @@ Feature: that migration goes wrong, and no row is lost
 
   @module-smugglr
   Scenario Outline: a migration that empties a table it does not name is stopped before it is carried
-    Given a shop whose albums have tracks, on a laptop and in <place>, in step
-    When her run of a migration is killed in the middle, and she writes another in its place
+    Given a shop whose albums have tracks, on a laptop that keeps <journal>, and in <place>, in step
+    When her run of a migration is killed in the middle, she writes another in its place, and edits a credit
     And she asks what it would do
-    Then it says no row was lost and what the laptop would run, and nothing has changed
-    When the laptop has run it, with nothing checked
+    Then it says none had run and what the laptop would run, and nothing has changed
+    When she takes the edit back, and the laptop has run it, with nothing checked
     And she carries
     Then it checks that one, and stops for her to check it too
     When she carries
@@ -102,9 +102,11 @@ Feature: that migration goes wrong, and no row is lost
     When she writes a migration that fails on the laptop
     And she carries
     Then it says what failed, nothing has changed, and she can still sync
-    When she writes one that drops the albums in its place, and the tracks go with them
+    When she writes one that drops the albums in its place, between two that name the tracks
     And she carries
-    Then it stops and names the table that lost its rows, the place is as it was, and the snapshot is the way back
+    Then it stops at that one and names both tables that lost rows, the place is as it was, and the snapshot is the way back
+    When she carries
+    Then it stops for the rows that are not back, and nothing has changed
     When she edits a credit
     And she carries
     Then it stops until the snapshot is put back, says how and what goes with it, and nothing has changed
@@ -114,7 +116,10 @@ Feature: that migration goes wrong, and no row is lost
     Then each stops until the snapshot is put back and says how, and nothing has changed
     When she turns safe off, and syncs
     Then it goes on, and stops on the two shapes
-    When her app is killed with an edit in its -wal, and she does what it says, safe on
+    When she turns safe on, and migratr takes down what has run
+    And she carries
+    Then it stops until the snapshot is put back, says how and what goes with it, and nothing has changed
+    When her app is killed in the middle of an edit, and she does what it says
     And she writes a migration with raw SQL in place of that one
     And she carries
     Then it says that one could not be checked, and the laptop has run it with every track
@@ -127,9 +132,9 @@ Feature: that migration goes wrong, and no row is lost
     Then the albums and the tracks are gone from both, as she meant
 
     Examples:
-      | place         |
-      | Cloudflare D1 |
-      | a file        |
+      | place         | journal            |
+      | Cloudflare D1 | a -wal             |
+      | a file        | a rollback journal |
 
   @criterion-01a1aa82-c6d3-75d9-9c48-04cb0fae386f @module-smugglr
   Scenario Outline: a rebuild that would lose rows is refused before anything is dropped

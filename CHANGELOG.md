@@ -41,11 +41,17 @@ run said "done" and exited 0.
   not name, the first run names the table and exits 4 with nothing carried. The
   snapshot is kept as `.migratr/snapshots/<database>.smugglr-before.db`, and
   `--migratr`, a plain `smugglr sync` of that database and a `smugglr stash`
-  from it go on once it is put back, as the message says how to. A run killed
-  before the check is held back as well, and the next `--migratr` run makes the
-  check and goes on when no such row changed. A migration with raw SQL cannot
-  be checked, and the run says so. `safe = false` skips it all, for a migration
-  that is meant to change such rows.
+  from it go on once it is put back, as the message says how to. Tables you
+  `ignore` are looked at too, since nothing else may hold their rows. A run
+  killed before the check is held back as well, and the next `--migratr` run
+  makes the check and goes on when no such row changed. A migration with raw
+  SQL cannot be checked, and the run says so. `safe = false` skips it all, for
+  a migration that is meant to change such rows.
+- The snapshot of `--migratr` is named by the database's whole file name,
+  `laptop.db.smugglr.db` (#776). `laptop.db` and a `laptop.sqlite` beside it
+  shared one name, so one could take the other's for its own. Finish a carry
+  begun with an earlier release before you upgrade: its snapshot has the old
+  name, so the second run stops for want of one.
 
 ### Added
 
