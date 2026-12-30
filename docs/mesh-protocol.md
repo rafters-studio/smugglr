@@ -165,7 +165,7 @@ A node that needs a stash, because it came back past the sunset or a peer said t
 
 ## Leaving
 
-Any node can leave and the rest go on. A node that stops acknowledging is resent to on the 10 to 160 second doubling until the sunset. A node gone for good stays a target, and its peers keep its changes, until a person runs `smugglr mesh remove <node> --key-file <path>`. Each peer that hears it, directly or from another peer, stops owing that node anything, until that node is next heard. A node keeps the peers it has heard, with their last addresses, in smugglr's own files, so when it is started again it still owes its changes to one that is asleep. A peer heard for the first time is owed what is still owed to another then, and so after a restart too; what was settled before that reaches it by stash then retrieve.
+Any node can leave and the rest go on. A node that stops acknowledging is resent to on the 10 to 160 second doubling until the sunset. A node gone for good stays a target, and its peers keep its changes, until a person runs `smugglr mesh remove <node> --key-file <path>`. Each peer that hears it, directly or from another peer, stops owing that node anything, until that node is next heard. A node keeps the peers it has heard, with their last addresses, in smugglr's own files, so when it is started again it still owes its changes to one that is asleep. A peer heard for the first time is owed what is still owed to another then, and so after a restart too; what was settled before that reaches it by stash then retrieve. So is one taken off and heard again.
 
 ## Clocks
 
