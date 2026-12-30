@@ -128,3 +128,23 @@ Feature: a phone and a laptop that are never on together are kept in step
     Then both have the laptop's notes and no more, and the tablet its own edit beside
     When the tablet leaves a blob, and the laptop and the phone take it
     Then it holds that edit alone, and all three have the same notes
+
+  @module-multi
+  Scenario: what is hers alone stays, and what is not a blob or a key is refused
+    Given her notes on a laptop, a phone and a tablet, in step
+    When the tablet adds a note and deletes one, and before it leaves them takes a whole blob with an edit from the laptop
+    Then it has the laptop's edit and its own note, and not the one it deleted
+    When the tablet leaves a blob, and the laptop and the phone take what they lack
+    Then it holds those two changes alone, and all three have the same notes
+    When the tablet deletes a note the laptop edits, and takes a whole blob from it
+    Then it stops and names the note, which stays deleted
+    When the laptop has a table the phone lacks, and the phone takes a blob from it
+    Then it stops and names the table, and nothing has changed
+    When the phone has the table too, she has smugglr ignore it, and the phone takes the blob again
+    Then it is taken but for that table, which stays empty
+    When the laptop leaves another blob
+    Then it holds nothing of the ignored table
+    When there is a file in the folder that is not a blob, and one that only looks like one
+    Then the first is passed over, and the second is refused by its name
+    When the key file holds the key as 32 bytes, and then a byte less
+    Then the first is taken as the key, and the second is refused by its name

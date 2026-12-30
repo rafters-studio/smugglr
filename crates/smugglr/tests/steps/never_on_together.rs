@@ -1169,3 +1169,217 @@ fn that_edit_alone(world: &World, together: &Together) -> Result<(), String> {
     together.said(&[(0, &took), (0, &took)])?;
     same(world, &ALL)
 }
+
+// What is hers alone, and what is no blob.
+
+#[when(
+    "the tablet adds a note and deletes one, and before it leaves them takes a whole blob with an edit from the laptop"
+)]
+fn not_yet_left(world: &World, together: &Together) -> Result<(), String> {
+    on(
+        world,
+        "tablet",
+        "INSERT INTO note VALUES ('tent', 'Mend the tent', '2026-10-07', NULL);
+         DELETE FROM note WHERE id = 'rain'",
+    )?;
+    edit(world, "laptop", "milk", "Buy oat milk")?;
+    together.leave(world, "laptop", "all", &["--whole"])?;
+    together.begin(world)?;
+    together.take(world, "tablet", "all", &[])
+}
+
+#[then("it has the laptop's edit and its own note, and not the one it deleted")]
+fn hers_stay(world: &World, together: &Together) -> Result<(), String> {
+    let took = format!("done\n{}", moved("note", [1, 0, 0, 0, 0, 0]));
+    together.said(&[(0, &took)])?;
+    let notes = rows_of(&file(world, "tablet")?, "SELECT body FROM note ORDER BY id")?;
+    let want =
+        ["Buy oat milk", "Call Nina", "Mend the tent"].map(|text| [format!("Text({text:?})")]);
+    if notes == want {
+        Ok(())
+    } else {
+        Err(format!("the tablet has {notes:?}"))
+    }
+}
+
+#[when("the tablet leaves a blob, and the laptop and the phone take what they lack")]
+fn they_take_hers(world: &World, together: &Together) -> Result<(), String> {
+    together.leave(world, "tablet", "hers", &[])?;
+    together.begin(world)?;
+    together.take(world, "laptop", "hers", &[])?;
+    // The whole one first: after the other, it would undo it.
+    together.take(world, "phone", "all", &[])?;
+    together.take(world, "phone", "hers", &[])
+}
+
+#[then("it holds those two changes alone, and all three have the same notes")]
+fn those_two_alone(world: &World, together: &Together) -> Result<(), String> {
+    let held = changes(&together.json("hers")?);
+    if held != ["down note [rain]", "up note [tent]"] {
+        return Err(format!("the blob holds {held:?}"));
+    }
+    same(world, &ALL)
+}
+
+#[when("the tablet deletes a note the laptop edits, and takes a whole blob from it")]
+fn deleted_not_yet_left(world: &World, together: &Together) -> Result<(), String> {
+    on(world, "tablet", "DELETE FROM note WHERE id = 'nina'")?;
+    edit(world, "laptop", "nina", "Call Nina at 5")?;
+    together.leave(world, "laptop", "all", &["--whole"])?;
+    together.begin(world)?;
+    together.take(world, "tablet", "all", &[])
+}
+
+#[then("it stops and names the note, which stays deleted")]
+fn it_stays_deleted(world: &World, together: &Together) -> Result<(), String> {
+    together.said(&[(3, &format!("stopped\n{}", stopped("note", "nina", DELETED)))])?;
+    together.unchanged(world)
+}
+
+#[when("the laptop has a table the phone lacks, and the phone takes a blob from it")]
+fn a_table_it_lacks(world: &World, together: &Together) -> Result<(), String> {
+    on(
+        world,
+        "laptop",
+        "CREATE TABLE draft (id TEXT PRIMARY KEY, text TEXT); INSERT INTO draft VALUES ('d1', 'Dear')",
+    )?;
+    together.take(world, "phone", "all", &[])?;
+    edit(world, "laptop", "milk", "Buy oat milk, twice")?;
+    together.leave(world, "laptop", "draft", &[])?;
+    together.begin(world)?;
+    together.take(world, "phone", "draft", &[])
+}
+
+#[then("it stops and names the table, and nothing has changed")]
+fn it_names_the_table(world: &World, together: &Together) -> Result<(), String> {
+    let (output, _) = &together.answers.get().unwrap_or_default()[0];
+    let said = String::from_utf8_lossy(&output.stdout);
+    let named = said.starts_with("smugglr sync: stopped\n  shape: The table draft is ");
+    if output.status.code() == Some(3) && named {
+        together.unchanged(world)
+    } else {
+        Err(format!("smugglr answered {output:?}"))
+    }
+}
+
+#[when(
+    "the phone has the table too, she has smugglr ignore it, and the phone takes the blob again"
+)]
+fn she_ignores_it(world: &World, together: &Together) -> Result<(), String> {
+    on(
+        world,
+        "phone",
+        "CREATE TABLE draft (id TEXT PRIMARY KEY, text TEXT)",
+    )?;
+    config(world, "ignore = [\"draft\"]\n")?;
+    together.begin(world)?;
+    together.take(world, "phone", "draft", &[])
+}
+
+#[then("it is taken but for that table, which stays empty")]
+fn all_but_that_table(world: &World, together: &Together) -> Result<(), String> {
+    let note = moved("note", [1, 0, 0, 0, 0, 0]);
+    together.said(&[(0, &format!("done\n  ignored: draft\n{note}"))])?;
+    let drafts = rows_of(&file(world, "phone")?, "SELECT * FROM draft")?;
+    if drafts.is_empty() {
+        same(world, &["laptop", "phone"])
+    } else {
+        Err(format!("the phone has {drafts:?}"))
+    }
+}
+
+#[when("the laptop leaves another blob")]
+fn another_blob(world: &World, together: &Together) -> Result<(), String> {
+    on(
+        world,
+        "laptop",
+        "INSERT INTO draft VALUES ('d2', 'Dear Nina')",
+    )?;
+    edit(world, "laptop", "tent", "Sell the tent")?;
+    together.leave(world, "laptop", "last", &[])
+}
+
+#[then("it holds nothing of the ignored table")]
+fn nothing_ignored(together: &Together) -> Result<(), String> {
+    let blob = together.json("last")?;
+    if changes(&blob) == ["upsert note [tent]"] && !blob.to_string().contains("draft") {
+        Ok(())
+    } else {
+        Err(format!("the blob is {blob:#}"))
+    }
+}
+
+/// The phone takes every blob in a folder, with the key file `key`.
+fn takes_the_folder(world: &World, together: &Together, key: &str) -> Result<Output, String> {
+    let (place, folder) = (together.place("phone")?, world.folder()?.join("mixed"));
+    let (folder, key) = (folder.display().to_string(), world.folder()?.join(key));
+    let key = key.display().to_string();
+    world.smugglr(&[
+        "retrieve",
+        &place,
+        &folder,
+        "--node",
+        "phone",
+        "--key-file",
+        &key,
+    ])
+}
+
+#[when("there is a file in the folder that is not a blob, and one that only looks like one")]
+fn not_a_blob(world: &World, together: &Together) -> Result<(), String> {
+    let words = |err: std::io::Error| err.to_string();
+    key_file(world, KEY)?;
+    let folder = world.folder()?.join("mixed");
+    std::fs::create_dir_all(&folder).map_err(words)?;
+    std::fs::copy(together.blob("last")?.0, folder.join("last.blob")).map_err(words)?;
+    std::fs::write(folder.join("notes.txt"), "not a blob").map_err(words)?;
+    let first = takes_the_folder(world, together, "07.key")?;
+    same(world, &["laptop", "phone"])?;
+    std::fs::write(folder.join("odd.blob"), "{\"v\": 1}").map_err(words)?;
+    together.begin(world)?;
+    together.answered(first, String::new());
+    together.answered(takes_the_folder(world, together, "07.key")?, String::new());
+    std::fs::remove_file(folder.join("odd.blob")).map_err(words)
+}
+
+/// The first answer is a take that is done; the second a refusal that begins
+/// with `words` and says no more than how smugglr is used.
+fn taken_then_refused(world: &World, together: &Together, words: &str) -> Result<(), String> {
+    let answers = together.answers.get().unwrap_or_default();
+    let (first, second) = (&answers[0].0, &answers[1].0);
+    let said = String::from_utf8_lossy(&second.stderr);
+    let refused = said
+        .lines()
+        .next()
+        .is_some_and(|line| line.ends_with(words));
+    if first.status.success() && second.status.code() == Some(2) && refused {
+        together.unchanged(world)
+    } else {
+        Err(format!("smugglr answered {first:?}, and then {second:?}"))
+    }
+}
+
+#[then("the first is passed over, and the second is refused by its name")]
+fn odd_is_refused(world: &World, together: &Together) -> Result<(), String> {
+    taken_then_refused(world, together, "odd.blob is not a blob")
+}
+
+#[when("the key file holds the key as 32 bytes, and then a byte less")]
+fn raw_keys(world: &World, together: &Together) -> Result<(), String> {
+    together.begin(world)?;
+    for length in [32, 31] {
+        std::fs::write(world.folder()?.join("raw.key"), vec![7; length])
+            .map_err(|err| err.to_string())?;
+        together.answered(takes_the_folder(world, together, "raw.key")?, String::new());
+    }
+    Ok(())
+}
+
+#[then("the first is taken as the key, and the second is refused by its name")]
+fn a_short_key_is_refused(world: &World, together: &Together) -> Result<(), String> {
+    taken_then_refused(
+        world,
+        together,
+        "raw.key: a key file holds 64 hex digits or 32 bytes",
+    )
+}
