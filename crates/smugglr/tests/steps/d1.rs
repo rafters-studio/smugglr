@@ -66,7 +66,9 @@ fn lookups(api: &str) -> usize {
 }
 
 fn answer(mut stream: TcpStream, name: &str, path: &str, api: &str) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // Never a second handle (`try_clone`): on Windows, dropping both can reset
+    // the connection with an answer of many megabytes still on its way.
+    let mut reader = BufReader::new(&stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let mut length = 0;
