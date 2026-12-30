@@ -428,6 +428,15 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_given_no_number_runs_every_60_seconds() {
+        let watch = |line: &str| parse(&args(line)).ok().and_then(|sync| sync.options.watch);
+        let seconds = std::time::Duration::from_secs;
+        assert_eq!(watch("a b --watch"), Some(seconds(60)));
+        assert_eq!(watch("--watch 5 a b"), Some(seconds(5)));
+        assert!(HELP.contains("rerun every given number of seconds, 60 when none"));
+    }
+
+    #[test]
     fn migratr_takes_neither_watch_nor_table() {
         assert!(parse(&args("a b --migratr --watch")).is_err());
         assert!(parse(&args("a b --migratr --table notes")).is_err());

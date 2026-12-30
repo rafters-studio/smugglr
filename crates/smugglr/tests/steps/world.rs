@@ -32,8 +32,6 @@ pub(crate) struct World {
     /// Each line a watching smugglr printed, with the seconds since it
     /// started.
     pub(crate) lines: Slot<Vec<(f64, String)>>,
-    /// What a program's call to `smugglr::sync` returned.
-    pub(crate) called: Slot<Result<smugglr_core::record::Record, smugglr::Error>>,
     /// What a `--migratr` run saw of its places before it ran: (local, place).
     pub(crate) carried: Slot<(String, String)>,
     /// What the first `--migratr` run said, kept past the runs after it.

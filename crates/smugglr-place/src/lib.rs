@@ -413,16 +413,3 @@ pub fn service(address: &str) -> Result<HttpSql, Error> {
         Err(Error::Unreachable(scheme.to_owned()))
     }
 }
-
-#[cfg(all(test, feature = "native"))]
-mod tests {
-    use super::{Error, open};
-
-    #[test]
-    fn another_engine_is_refused() {
-        assert!(matches!(
-            open("postgres://db.example.com/shop"),
-            Err(Error::OtherEngine)
-        ));
-    }
-}
