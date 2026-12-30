@@ -227,11 +227,14 @@ fn parse(text: &str) -> Result<Config, Problem> {
         let before = err.span().and_then(|at| text.get(..at.start));
         let at = before.map_or(0, |before| before.matches('\n').count());
         match text.lines().nth(at) {
-            Some(line) if line.contains("auth_token_var") => Problem::Setting(format!(
-                "line {}: auth_token_var takes a variable's name in quotes; the line is not \
-                 shown here in case it holds the token",
-                at + 1
-            )),
+            Some(line) if line.contains("auth_token_var") || is_libsql(line) => {
+                Problem::Setting(format!(
+                    "line {} cannot be read, and is not shown here in case it holds a token; a \
+                     place is [places.\"libsql://<host>\"], and auth_token_var a variable's name \
+                     in quotes",
+                    at + 1
+                ))
+            }
             _ => Problem::Toml(err),
         }
     })?;
@@ -243,7 +246,7 @@ fn parse(text: &str) -> Result<Config, Problem> {
         ..Services::default()
     };
     for (address, settings) in file.places {
-        let name = format!("max_answer for {address}");
+        let name = format!("max_answer for {}", shown(&address));
         if let Some(most) = size(&name, settings.max_answer)? {
             services.places.insert(address.clone(), most);
         }
@@ -295,19 +298,34 @@ fn parse(text: &str) -> Result<Config, Problem> {
     })
 }
 
+/// Whether `text` names a libSQL place.
+fn is_libsql(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("libsql://")
+}
+
+/// The address of a place as an error shows it: a libSQL one may hold a
+/// token, written there by mistake.
+fn shown(address: &str) -> &str {
+    if is_libsql(address) {
+        "a libsql:// place"
+    } else {
+        address
+    }
+}
+
 /// Refuses an `auth_token_var` that cannot name a variable, without showing
-/// it: it may be the token itself, as the address may hold one after a `?`.
+/// it: it may be the token itself.
 fn token_var(address: &str, var: &str) -> Result<(), Problem> {
-    let host = address.split('?').next().unwrap_or_default();
-    if !address.to_ascii_lowercase().starts_with("libsql://") {
+    let place = shown(address);
+    if !is_libsql(address) {
         return Err(Problem::Setting(format!(
-            "auth_token_var for {host}: only a libsql:// place has one"
+            "auth_token_var for {place}: only a libsql:// place has one"
         )));
     }
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     if var.is_empty() || var.starts_with(|c: char| c.is_ascii_digit()) || !var.chars().all(word) {
         return Err(Problem::Setting(format!(
-            "auth_token_var for {host} is not a variable's name, such as SHOP_TOKEN, and is not \
+            "auth_token_var for {place} is not a variable's name, such as SHOP_TOKEN, and is not \
              shown here in case it is the token"
         )));
     }
