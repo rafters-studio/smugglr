@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use smugglr_core::ignore::Ignore;
 use smugglr_place::{file_path, ident};
 
+use crate::config::Config;
 use crate::migratr::{Hosted, open_file};
 
 /// migratr's ledger.
@@ -136,14 +137,18 @@ enum Site {
 
 impl Site {
     fn open(address: &str) -> Result<Self, String> {
-        match file_path(address) {
-            Some(path) => open_file(Path::new(path))
+        if let Some(path) = file_path(address) {
+            return open_file(Path::new(path))
                 .map(|connection| Self::File(RusqliteExecutor::new(connection)))
-                .map_err(|err| err.to_string()),
-            None => smugglr_place::service(address)
-                .map(|service| Self::Hosted(Hosted(service)))
-                .map_err(|err| err.to_string()),
+                .map_err(|err| err.to_string());
         }
+        let config = smugglr_memory::config_dir()
+            .map_or_else(|| Ok(Config::default()), |dir| Config::load(&dir))
+            .map_err(|err| err.to_string())?;
+        let service = config.services.service(address);
+        service
+            .map(|service| Self::Hosted(Hosted(service)))
+            .map_err(|err| err.to_string())
     }
 
     fn rows(&mut self, sql: &str) -> Result<Vec<Vec<Json>>, String> {

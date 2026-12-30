@@ -17,6 +17,8 @@ use smugglr_core::ignore::Ignore;
 use smugglr_core::shape::{Column, Shape, TableShape, compare};
 use smugglr_place::{HttpSql, Place, file_path, ident};
 
+use smugglr::config::Services;
+
 use crate::cli::{STOPPED, USAGE};
 
 /// The rows a table's bytes are estimated from (research 01a1b348).
@@ -35,7 +37,7 @@ enum Reader {
 }
 
 impl Reader {
-    fn open(address: &str) -> Result<Self, String> {
+    fn open(address: &str, services: &Services) -> Result<Self, String> {
         if let Some(path) = file_path(address) {
             let full = std::path::Path::new(path)
                 .canonicalize()
@@ -44,7 +46,8 @@ impl Reader {
                 .map_err(|err| format!("{full}: {err}"))?;
             Ok(Self::File(connection, full))
         } else {
-            smugglr_place::service(address)
+            services
+                .service(address)
                 .map(Self::Hosted)
                 .map_err(|err| err.to_string())
         }
@@ -446,8 +449,15 @@ impl Report {
 /// Runs `--discover` on the places at `source` and `target`, ignoring the
 /// tables `ignore` lists beside smugglr's own and the hosts': 0 when a sync
 /// could go ahead, 3 when it would stop.
-pub(crate) fn run(source: &str, target: &str, ignore: &[String], json: bool) -> ExitCode {
-    let readers = Reader::open(source).and_then(|s| Ok((s, Reader::open(target)?)));
+pub(crate) fn run(
+    source: &str,
+    target: &str,
+    services: &Services,
+    ignore: &[String],
+    json: bool,
+) -> ExitCode {
+    let readers =
+        Reader::open(source, services).and_then(|s| Ok((s, Reader::open(target, services)?)));
     let (mut source, mut target) = match readers {
         Ok(readers) => readers,
         Err(err) => {

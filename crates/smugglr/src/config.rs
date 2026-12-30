@@ -20,7 +20,9 @@
 //! `max_answer`, the most one answer of a service may carry, written the same
 //! way, for every service or, under `[places."<address>"]`, for the one at
 //! that address, in place of the limit smugglr knows of the service; a table
-//! that takes more is read in pages (FR-SMUGGLR-071); and `[migratr]`, its `dir` of migrations and whether it is `safe` (FR-SMUGGLR-083). Other
+//! that takes more is read in pages (FR-SMUGGLR-071); and `auth_var`,
+//! under `[places."<address>"]`, the name of the variable that holds that
+//! libSQL service's token (FR-SMUGGLR-071); and `[migratr]`, its `dir` of migrations and whether it is `safe` (FR-SMUGGLR-083). Other
 //! settings are left alone, `last_sync` among them: the 2jz-gte engine reads
 //! and writes it (FR-SMUGGLR-087).
 
@@ -31,7 +33,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use smugglr_core::steering::{Format, Steering};
-use smugglr_place::Place;
+use smugglr_place::{HttpSql, Libsql, Place};
 
 /// The config file's name in smugglr's config directory.
 pub const FILE: &str = "config.toml";
@@ -57,8 +59,8 @@ pub struct Config {
     pub peers: Vec<String>,
     /// The largest value a row may hold to move; `None` when not set, 2 MB.
     pub max_value: Option<u64>,
-    /// The most one answer of a service may carry.
-    pub max_answer: MaxAnswer,
+    /// How a service is opened.
+    pub services: Services,
     /// The most a wazzup is answered with before it is too much; `None`
     /// when not set, 8 MB.
     pub mesh_wire: Option<u64>,
@@ -71,17 +73,20 @@ pub struct Config {
     pub engine: Option<smugglr_sync::Engine>,
 }
 
-/// The most bytes one answer of a service may carry, for every service and
-/// by a service's address; where neither is set, the service's own limit.
+/// How a service is opened: the most bytes one answer of it may carry, for
+/// every service and by a service's address, its own limit where neither is
+/// set; and, by address, the variable that holds a libSQL service's token,
+/// `LIBSQL_AUTH_TOKEN` where it is not set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MaxAnswer {
+pub struct Services {
     all: Option<u64>,
     places: BTreeMap<String, u64>,
+    token_vars: BTreeMap<String, String>,
 }
 
-impl MaxAnswer {
+impl Services {
     /// Opens the place at `address`, as [`smugglr_place::open`] does, a
-    /// service with the limit set for it.
+    /// service with what is set for it.
     ///
     /// # Errors
     /// As [`smugglr_place::open`].
@@ -89,8 +94,20 @@ impl MaxAnswer {
         if smugglr_place::file_path(address).is_some() {
             return smugglr_place::open(address);
         }
+        Ok(Box::new(self.service(address)?))
+    }
+
+    /// Opens the service at `address`, with what is set for it.
+    ///
+    /// # Errors
+    /// As [`smugglr_place::service`].
+    pub fn service(&self, address: &str) -> Result<HttpSql, smugglr_place::Error> {
+        let service = match self.token_vars.get(address) {
+            Some(var) => Libsql::open(address, var)?,
+            None => smugglr_place::service(address)?,
+        };
         let most = self.places.get(address).copied().or(self.all);
-        Ok(Box::new(smugglr_place::service(address)?.max_answer(most)))
+        Ok(service.max_answer(most))
     }
 }
 
@@ -141,6 +158,7 @@ struct TableFile {
 #[derive(Debug, Default, Deserialize)]
 struct PlaceFile {
     max_answer: Option<toml::Value>,
+    auth_var: Option<String>,
 }
 
 /// Why the config could not be read.
@@ -204,18 +222,37 @@ enum Problem {
 }
 
 fn parse(text: &str) -> Result<Config, Problem> {
-    let file: File = toml::from_str(text).map_err(Problem::Toml)?;
+    let file: File = toml::from_str(text).map_err(|err| {
+        // The parser shows the line it stopped at.
+        let before = err.span().and_then(|at| text.get(..at.start));
+        let at = before.map_or(0, |before| before.matches('\n').count());
+        match text.lines().nth(at) {
+            Some(line) if line.contains("auth_var") || is_libsql(line) => {
+                Problem::Setting(format!(
+                    "line {} cannot be read, and is not shown here in case it holds a token; a \
+                     place is [places.\"libsql://<host>\"], and auth_var a variable's name \
+                     in quotes",
+                    at + 1
+                ))
+            }
+            _ => Problem::Toml(err),
+        }
+    })?;
     let max_wire = size("max_wire", file.max_wire)?;
     let backpressure = size("backpressure", file.backpressure)?;
     let max_value = size("max_value", file.max_value)?;
-    let mut max_answer = MaxAnswer {
+    let mut services = Services {
         all: size("max_answer", file.max_answer)?,
-        ..MaxAnswer::default()
+        ..Services::default()
     };
     for (address, settings) in file.places {
-        let name = format!("max_answer for {address}");
+        let name = format!("max_answer for {}", shown(&address));
         if let Some(most) = size(&name, settings.max_answer)? {
-            max_answer.places.insert(address, most);
+            services.places.insert(address.clone(), most);
+        }
+        if let Some(var) = settings.auth_var {
+            token_var(&address, &var)?;
+            services.token_vars.insert(address, var);
         }
     }
     let mesh_wire = size("mesh_wire", file.mesh_wire)?;
@@ -253,12 +290,46 @@ fn parse(text: &str) -> Result<Config, Problem> {
         backpressure,
         peers: file.peers,
         max_value,
-        max_answer,
+        services,
         mesh_wire,
         stash_max,
         migratr: file.migratr,
         engine,
     })
+}
+
+/// Whether `text` names a libSQL place.
+fn is_libsql(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("libsql://")
+}
+
+/// The address of a place as an error shows it: a libSQL one may hold a
+/// token, written there by mistake.
+fn shown(address: &str) -> &str {
+    if is_libsql(address) {
+        "a libsql:// place"
+    } else {
+        address
+    }
+}
+
+/// Refuses an `auth_var` that cannot name a variable, without showing
+/// it: it may be the token itself.
+fn token_var(address: &str, var: &str) -> Result<(), Problem> {
+    let place = shown(address);
+    if !is_libsql(address) {
+        return Err(Problem::Setting(format!(
+            "auth_var for {place}: only a libsql:// place has one"
+        )));
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if var.is_empty() || var.starts_with(|c: char| c.is_ascii_digit()) || !var.chars().all(word) {
+        return Err(Problem::Setting(format!(
+            "auth_var for {place} is not a variable's name, such as SHOP_TOKEN, and is not \
+             shown here in case it is the token"
+        )));
+    }
+    Ok(())
 }
 
 /// The setting `name`, given as bytes or as text such as `"100 MB"`.
@@ -397,9 +468,9 @@ mod tests {
             "max_answer = \"5 MB\"\n[places.\"d1://shop\"]\nmax_answer = 2048\n\
              [places.\"d1://other\"]\ncolour = \"blue\"\n",
         )?;
-        assert_eq!(config.max_answer.all, Some(5_000_000));
+        assert_eq!(config.services.all, Some(5_000_000));
         let places = [("d1://shop".to_owned(), 2048)];
-        assert_eq!(config.max_answer.places, places.into());
+        assert_eq!(config.services.places, places.into());
         for text in [
             "max_answer = \"lots\"",
             "[places.\"d1://shop\"]\nmax_answer = -1",

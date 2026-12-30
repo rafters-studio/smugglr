@@ -1,0 +1,11 @@
+{
+  "name": "libsql",
+  "private": true,
+  "type": "module",
+  "description": "A shop on a laptop kept in step with a libSQL database: at Turso, at Bunny, or on a server of your own.",
+  "license": "MIT",
+  "scripts": {
+    "vendor": "node test/vendor.mjs",
+    "test": "node test/run.mjs"
+  }
+}

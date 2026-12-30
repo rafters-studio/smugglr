@@ -104,7 +104,7 @@ impl D1 {
             Ok(value) if !value.is_empty() => Ok(value),
             _ => Err(Error::Missing {
                 address: format!("d1://{name}"),
-                var,
+                var: var.to_owned(),
             }),
         };
         let account = var(ACCOUNT_ID)?;

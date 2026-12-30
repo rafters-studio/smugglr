@@ -254,12 +254,12 @@ fn sync_run(command: &Sync) -> ExitCode {
         .clone()
         .or_else(smugglr_memory::config_dir);
     let mut settings = smugglr::config::Migratr::default();
-    let mut max_answer = smugglr::config::MaxAnswer::default();
+    let mut services = smugglr::config::Services::default();
     if let Some(dir) = &dir {
         match Config::load(dir) {
             Ok(config) => {
                 settings = config.migratr;
-                max_answer = config.max_answer;
+                services = config.services;
                 options.ignore = config.ignore;
                 options.max_wire = config.max_wire;
                 options.max_value = config.max_value;
@@ -276,11 +276,11 @@ fn sync_run(command: &Sync) -> ExitCode {
         return usage("smugglr sync takes two places");
     };
     if command.discover {
-        return crate::discover::run(source, target, &options.ignore, command.json);
+        return crate::discover::run(source, target, &services, &options.ignore, command.json);
     }
-    let places = max_answer
+    let places = services
         .open(source)
-        .and_then(|source| Ok((source, max_answer.open(target)?)));
+        .and_then(|source| Ok((source, services.open(target)?)));
     let (mut source, mut target) = match places {
         Ok(places) => places,
         Err(err) => return usage(&err.to_string()),
@@ -296,7 +296,7 @@ fn sync_run(command: &Sync) -> ExitCode {
             dir: migrations,
             safe: settings.safe != Some(false),
             options,
-            max_answer,
+            services,
         };
         drop((source, target));
         return carry_command(&request, command.json);

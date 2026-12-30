@@ -19,9 +19,11 @@ ureq = { workspace = true, optional = true }
 [features]
 default = ["native"]
 # The places that need a native build: a local file (rusqlite) and an
-# HTTP-SQL service over HTTP (ureq), D1 included. Without it, the place
+# HTTP-SQL service over HTTP (ureq), D1 and libSQL included. libSQL gives a
+# REAL as a JSON number, and only `float_roundtrip` reads every one of them
+# exactly. Without it, the place
 # interface and HTTP-SQL through a caller's own transport build for wasm32.
-native = ["dep:rusqlite", "dep:ureq"]
+native = ["dep:rusqlite", "dep:ureq", "serde_json/float_roundtrip"]
 
 [lints]
 workspace = true
