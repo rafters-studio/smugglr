@@ -2682,11 +2682,12 @@ mod tests {
     /// The bodies of the rows a node holds, and the changes it owes.
     type HeldAndOwed = (Vec<String>, Vec<(Op, Vec<String>)>);
 
-    /// What a late copy finds: a note another node added and then edited, that
-    /// the app here changed with `sql` since, and a node started again, which
-    /// has not looked and no longer knows what it has heard. The rows and the
-    /// changes owed after `late`, one of the two, arrives and the node looks.
-    fn after_a_late_copy(name: &str, sql: &str, late: usize) -> Tried<HeldAndOwed> {
+    /// What a late copy finds: a note another node added, which that node then
+    /// edited, or the app here when the edit is `own`; the app changed it with
+    /// `sql` since; and the node was started again, so it has not looked and no
+    /// longer knows what it has heard. The rows, and the changes owed, after
+    /// `late`, one of the two, arrives and the node looks.
+    fn after_a_late_copy(name: &str, (sql, own): (&str, bool), late: usize) -> Tried<HeldAndOwed> {
         let (mut place, mut settings, path) = made(name, 6_000_000)?;
         // The body says which copy is further on.
         settings.sync_mode = SyncMode::Last;
@@ -2697,8 +2698,14 @@ mod tests {
             theirs(&node, None, Some("2026-01-01")),
             theirs(&node, Some("2026-01-01"), Some("2026-01-03")),
         ];
-        hears(&mut node, &mut place, &[&copies[0], &copies[1]])?;
         let app = rusqlite::Connection::open(&path)?;
+        hears(&mut node, &mut place, &[&copies[0]])?;
+        if own {
+            app.execute_batch("UPDATE notes SET body = '2026-01-03'")?;
+            node.look(&mut place)?;
+        } else {
+            hears(&mut node, &mut place, &[&copies[1]])?;
+        }
         app.execute_batch(sql)?;
         drop(node);
         let mut node = Node::new(&mut place, &settings, named())?;
@@ -2717,16 +2724,20 @@ mod tests {
     /// The five steps of #790.
     #[test]
     fn a_late_insert_does_not_bring_back_a_row_deleted_and_not_yet_noticed() -> Tried {
-        let (held, owed) = after_a_late_copy("late-insert", "DELETE FROM notes", 0)?;
-        assert_eq!(held, Vec::<String>::new());
-        assert_eq!(owed, [(Op::Down, Vec::new())]);
+        for own in [false, true] {
+            let deleted = ("DELETE FROM notes", own);
+            let (held, owed) = after_a_late_copy(&format!("late-insert-{own}"), deleted, 0)?;
+            assert_eq!(held, Vec::<String>::new(), "its own edit: {own}");
+            // Its own edit is still owed too, as nobody has acknowledged it.
+            assert!(owed.contains(&(Op::Down, Vec::new())), "{owed:?}");
+        }
         Ok(())
     }
 
     #[test]
     fn a_late_copy_does_not_take_the_place_of_an_edit_not_yet_noticed() -> Tried {
         let edit = "UPDATE notes SET body = '2026-01-02'";
-        let (held, owed) = after_a_late_copy("late-edit", edit, 1)?;
+        let (held, owed) = after_a_late_copy("late-edit", (edit, false), 1)?;
         assert_eq!(held, ["2026-01-02"]);
         let row = vec!["1".to_owned(), "'2026-01-02'".to_owned()];
         assert_eq!(owed, [(Op::Upsert, row)]);
