@@ -2779,12 +2779,13 @@ mod tests {
         Ok(())
     }
 
-    /// Port 0 is refused by every system before anything is sent.
+    /// An IPv6 address is refused by every system to a node's IPv4 socket,
+    /// before anything is sent. Port 0 is not, by Windows.
     #[test]
     fn a_peer_whose_address_is_refused_keeps_nothing_from_the_others() -> Tried {
         let (mut place, settings, _) = made("refused", 6_000_000)?;
         let mut node = Node::new(&mut place, &settings, Arc::new(Mutex::new(Vec::new())))?;
-        let nowhere = SocketAddr::from(([192, 0, 2, 1], 0));
+        let nowhere = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 9));
         assert!(node.socket.send_to(b"x", nowhere).is_err());
         let awake = Peer::heard(&mut node, "b")?;
         node.addresses.insert("a".to_owned(), nowhere);
