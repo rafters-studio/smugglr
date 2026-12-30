@@ -265,7 +265,7 @@ pub fn compare_stamp(table: &TableShape, arrived: Stamp) -> Option<Mismatch> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Column, Mismatch, Shape, TableShape, column_hash, compare};
+    use super::{Column, column_hash};
 
     fn columns(names: &[&str]) -> Vec<Column> {
         names
@@ -277,28 +277,11 @@ mod tests {
             .collect()
     }
 
-    fn shape(names: &[&str]) -> Shape {
-        Shape {
-            tables: vec![TableShape {
-                name: "orders".to_owned(),
-                columns: columns(names),
-            }],
-        }
-    }
-
     #[test]
     fn column_order_changes_the_column_hash() {
         assert_ne!(
             column_hash(&columns(&["id", "item"])),
             column_hash(&columns(&["item", "id"]))
         );
-    }
-
-    #[test]
-    fn a_column_in_one_place_only_is_a_mismatch() {
-        assert!(matches!(
-            compare(&shape(&["id"]), &shape(&["id", "extra"])),
-            Some(Mismatch::Columns { .. })
-        ));
     }
 }

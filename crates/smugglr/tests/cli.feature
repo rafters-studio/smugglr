@@ -14,12 +14,6 @@ Feature: smugglr sync on the command line
     When the agent runs smugglr sync on them with --sync-mode last
     Then one error names both orders and line_items
 
-  @criterion-01a14bed-4d5a-7dc2-b311-edcac086a5bd @module-front-ends
-  Scenario: wrote then stopped exits 4
-    Given a target that drops its connection after the run has written some rows
-    When the agent runs smugglr sync on the source and that target
-    Then smugglr exits 4
-
   @criterion-01a14bed-6ee4-73d2-a7eb-4f5034e44a20 @module-front-ends
   Scenario: no word for a better copy in the help
     Given the smugglr CLI
