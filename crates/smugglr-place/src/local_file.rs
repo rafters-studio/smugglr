@@ -385,34 +385,6 @@ mod tests {
     }
 
     #[test]
-    fn a_big_integer_round_trips_and_hashes_where_it_lives() -> Result<(), Error> {
-        let path = file("round-trip")?;
-        let mut place = LocalFile::open(&path)?;
-        let table = place
-            .tables()?
-            .into_iter()
-            .next()
-            .ok_or(Error::Adapter("no table".to_owned()))?;
-        let values = vec!["'a'".to_owned(), "9007199254740993".to_owned()];
-        let hash = row_hash(&["'a'", "9007199254740993"]);
-        let change = Change {
-            op: Op::Up,
-            table: "t".to_owned(),
-            key: vec!["'a'".to_owned()],
-            from: None,
-            to: Some(hash),
-            values: values.clone(),
-        };
-        place.write(&table, std::slice::from_ref(&change))?;
-        assert_eq!(place.hashes(&table)?, vec![(change.key.clone(), hash)]);
-        // Weighed where the row lives, as the bytes of its quote() text.
-        assert_eq!(place.weights(&table)?, vec![(change.key.clone(), 3 + 16)]);
-        assert_eq!(place.rows(&table, &[change.key])?, vec![values]);
-        let _ = std::fs::remove_file(&path);
-        Ok(())
-    }
-
-    #[test]
     fn a_write_waits_out_another_connection_holding_the_lock() -> Result<(), Error> {
         let path = file("busy")?;
         let mut place = LocalFile::open(&path)?;

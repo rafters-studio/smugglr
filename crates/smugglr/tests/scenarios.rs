@@ -3,6 +3,11 @@
 //! `scenarios!` discovers every `.feature` file under `tests/` and emits one
 //! test per scenario. Step definitions must compile into this binary.
 
+#![expect(
+    clippy::too_many_arguments,
+    reason = "each scenario is given every story's state"
+)]
+
 #[path = "steps/cli.rs"]
 mod cli;
 #[path = "steps/d1.rs"]
@@ -29,6 +34,8 @@ mod shape;
 mod steering_dates;
 #[path = "steps/sync.rs"]
 mod sync;
+#[path = "steps/week_of_selling.rs"]
+mod week_of_selling;
 #[path = "steps/whole.rs"]
 mod whole;
 
@@ -41,6 +48,7 @@ use rstest::fixture;
 use rstest_bdd::Slot;
 use rstest_bdd_macros::{ScenarioState, scenarios, then, when};
 use setup::{World, world};
+use week_of_selling::{Shops, shops};
 use whole::{Soak, soak};
 
 #[derive(Debug, Default, ScenarioState)]
@@ -85,6 +93,7 @@ scenarios!(
         soak: Soak,
         devices: Devices,
         front: Front,
-        exec: Exec
+        exec: Exec,
+        shops: Shops
     ]
 );

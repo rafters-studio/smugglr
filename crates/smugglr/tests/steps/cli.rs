@@ -36,41 +36,6 @@ fn refuses_other_engine(world: &World) -> Result<(), String> {
     }
 }
 
-#[given("two places where the source's orders table has rows the target lacks")]
-fn source_orders_has_rows(world: &World) -> Result<(), String> {
-    world.source.set(world.place(
-        "source.db",
-        &format!("{ORDERS}; INSERT INTO orders VALUES ('o1', 'tent'), ('o2', 'stove')"),
-    )?);
-    world.target.set(world.place("target.db", ORDERS)?);
-    Ok(())
-}
-
-#[when("the agent runs smugglr sync on them without --json")]
-fn sync_as_text(world: &World) -> Result<(), String> {
-    world.sync(&[]).map(|_| ())
-}
-
-#[then("the output names orders with its status and counts in text")]
-fn record_as_text(world: &World) -> Result<(), String> {
-    let output = world.output.get().ok_or("smugglr was not run")?;
-    let said = String::from_utf8_lossy(&output.stdout);
-    let line = said
-        .lines()
-        .find(|line| line.trim_start().starts_with("orders"));
-    match line {
-        Some(line)
-            if !said.trim_start().starts_with('{')
-                && line.contains("moved")
-                && line.contains("2 to target")
-                && line.contains("0 to source") =>
-        {
-            Ok(())
-        }
-        _ => Err(format!("smugglr printed {said:?}")),
-    }
-}
-
 const LINE_ITEMS: &str = "CREATE TABLE line_items (id TEXT PRIMARY KEY, qty INTEGER)";
 
 /// A source whose notes and orders tables both have rows.
@@ -309,26 +274,6 @@ fn one_record_per_run(world: &World) -> Result<(), String> {
     }
 }
 
-#[when("the agent runs smugglr sync on them without --watch")]
-fn sync_without_watch(world: &World) -> Result<(), String> {
-    world.sync(&[]).map(|_| ())
-}
-
-#[then("smugglr exits after printing one record")]
-fn one_record(world: &World) -> Result<(), String> {
-    let output = world.output.get().ok_or("smugglr was not run")?;
-    let said = String::from_utf8_lossy(&output.stdout);
-    let records = said
-        .lines()
-        .filter(|line| line.starts_with("smugglr sync:"))
-        .count();
-    if output.status.code().is_some() && records == 1 {
-        Ok(())
-    } else {
-        Err(format!("smugglr exited {} printing {said}", output.status))
-    }
-}
-
 #[when(
     "the agent runs smugglr sync on them with --watch and no number, and stops it after three minutes"
 )]
@@ -492,31 +437,6 @@ fn one_error_names_both(world: &World) -> Result<(), String> {
             String::from_utf8_lossy(&output.stdout)
         )),
     }
-}
-
-/// Fails unless the last smugglr run exited `want`, naming what it printed.
-fn exits(world: &World, want: i32) -> Result<(), String> {
-    let output = world.output.get().ok_or("smugglr was not run")?;
-    if output.status.code() == Some(want) {
-        Ok(())
-    } else {
-        Err(format!(
-            "smugglr exited {:?}, printing {:?} and saying {:?}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ))
-    }
-}
-
-#[then("smugglr exits 0")]
-fn exits_0(world: &World) -> Result<(), String> {
-    exits(world, 0)
-}
-
-#[then("smugglr exits 3")]
-fn exits_3(world: &World) -> Result<(), String> {
-    exits(world, 3)
 }
 
 #[when("the agent runs smugglr sync on them with --sync-type multi and --sync-mode source")]

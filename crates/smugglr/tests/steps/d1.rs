@@ -8,7 +8,7 @@
 //! `_cf_*` tables not to be read; foreign keys always on, whatever a pragma
 //! says; temp tables refused; no answer over 50 MB. It runs a batch as one transaction, which
 //! is the stand-in's own assumption, not D1's documented behaviour (d1.rs).
-//! Before a release the @hosted scenario runs against the real service with
+//! Before a release the @hosted story runs against the real service with
 //! credentials.
 
 use std::collections::BTreeMap;
@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 
-use rstest_bdd_macros::{given, then, when};
+use rstest_bdd_macros::{given, then};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value as Json, json};
@@ -24,7 +24,6 @@ use smugglr_place::{D1, HttpSql, Key, Place};
 
 use crate::http_sql::service;
 use crate::setup::{NOTES, THREE_NOTES, World, rows_of};
-use crate::shape::record;
 
 const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
 const TOKEN: &str = "stand-in-token";
@@ -283,106 +282,6 @@ pub(crate) fn d1(
     Ok((format!("d1://{name}"), api))
 }
 
-/// The table both services hold, with values that only travel whole when
-/// each keeps its kind: integers at and beyond 2^53, a real, NULL, text
-/// holding a quote and a comma, and an untyped column holding an integer.
-const THINGS: &str = "CREATE TABLE things (id TEXT PRIMARY KEY, n INTEGER, r REAL, \
-     body TEXT, extra)";
-
-/// A second table, whose one row is changed differently in each place.
-const ORDERS: &str = "CREATE TABLE orders (id TEXT PRIMARY KEY, item TEXT)";
-
-/// What each service holds, before the sync.
-const SERVICE_ROWS: &str = "INSERT INTO things VALUES \
-     ('a', 9223372036854775807, 1.5, 'it''s, here', NULL), \
-     ('b', 9007199254740993, 0.1, 'both', 'same'); \
-     INSERT INTO orders VALUES ('o1', 'from the service')";
-
-/// What each local file holds, before the sync.
-const FILE_ROWS: &str = "INSERT INTO things VALUES \
-     ('b', 9007199254740993, 0.1, 'both', 'same'), \
-     ('d', -9223372036854775808, 1e300, '', 42); \
-     INSERT INTO orders VALUES ('o1', 'from the file')";
-
-#[given(
-    "the same table held in a hosted SQLite service reached through its adapter and in an HTTP-SQL service, each beside an identical local file"
-)]
-fn hosted_and_http_sql(world: &World) -> Result<(), String> {
-    let shape = format!("{THINGS}; {ORDERS}");
-    let (hosted, api) = d1(
-        world,
-        "shop",
-        "hosted.db",
-        &format!("{shape}; {SERVICE_ROWS}"),
-    )?;
-    let http_sql = service(world, "service.db", &format!("{shape}; {SERVICE_ROWS}"))?;
-    let rows = format!("{shape}; {FILE_ROWS}");
-    let beside_hosted = world.place("beside-hosted.db", &rows)?;
-    let beside_http_sql = world.place("beside-http-sql.db", &rows)?;
-    world
-        .copies
-        .set(vec![(beside_hosted, hosted), (beside_http_sql, http_sql)]);
-    world.watched.set(api);
-    Ok(())
-}
-
-#[when("the agent syncs each pair with smugglr sync --json")]
-fn sync_each_pair(world: &World) -> Result<(), String> {
-    let copies = world.copies.get().ok_or("no pairs")?;
-    let records = copies
-        .iter()
-        .map(|(file, service)| {
-            let output = world.smugglr(&["sync", file, service, "--json"])?;
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        })
-        .collect::<Result<Vec<String>, String>>()?;
-    world.records.set(records);
-    Ok(())
-}
-
-#[then(
-    "the two records hold the same statuses, counts and keys, and the two services' rows hash the same"
-)]
-fn records_and_hashes_match(world: &World) -> Result<(), String> {
-    let records = world.records.get().ok_or("no records")?;
-    let [hosted, http_sql] = records
-        .iter()
-        .map(|said| {
-            serde_json::from_str::<Json>(said)
-                .map_err(|err| format!("not a record ({err}): {said}"))
-        })
-        .collect::<Result<Vec<Json>, String>>()?
-        .try_into()
-        .map_err(|_| "not two records")?;
-    // A run that moved rows and stopped on one, so the records have
-    // statuses, counts and keys to compare.
-    if http_sql["status"] != json!("stopped in part") {
-        return Err(format!(
-            "the HTTP-SQL run did not move and stop: {http_sql}"
-        ));
-    }
-    for part in ["status", "tables"] {
-        if hosted[part] != http_sql[part] {
-            return Err(format!(
-                "the records' {part} differ: {} and {}",
-                hosted[part], http_sql[part]
-            ));
-        }
-    }
-    let copies = world.copies.get().ok_or("no pairs")?;
-    let api = world.watched.get().ok_or("no D1 API")?;
-    let mut hosted = D1::new("shop", ACCOUNT, TOKEN, &api).place();
-    let mut http_sql = HttpSql::open(&copies[1].1);
-    for name in ["things", "orders"] {
-        let here = hashes(&mut hosted, name)?;
-        let there = hashes(&mut http_sql, name)?;
-        if here != there {
-            return Err(format!("{name} hashes differ: {here:?} and {there:?}"));
-        }
-    }
-    Ok(())
-}
-
 /// Each row's key and hash in the table `name` of `place`, by key.
 fn hashes(place: &mut dyn Place, name: &str) -> Result<Vec<(Key, [u8; 16])>, String> {
     let tables = place.tables().map_err(|err| err.to_string())?;
@@ -393,46 +292,6 @@ fn hashes(place: &mut dyn Place, name: &str) -> Result<Vec<(Key, [u8; 16])>, Str
     let mut hashes = place.hashes(table).map_err(|err| err.to_string())?;
     hashes.sort();
     Ok(hashes)
-}
-
-#[given(
-    "a local file and a D1 database that holds a _cf_KV table, with no ignore list in the config"
-)]
-fn file_and_d1_with_cf_kv(world: &World) -> Result<(), String> {
-    world
-        .source
-        .set(world.place("field.db", &format!("{NOTES}; {THREE_NOTES}"))?);
-    let (address, _) = d1(
-        world,
-        "shop",
-        "d1.db",
-        &format!(
-            "{NOTES}; CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID; \
-             INSERT INTO _cf_KV VALUES ('__wrangler', x'01')"
-        ),
-    )?;
-    world.target.set(address);
-    Ok(())
-}
-
-#[then("the record lists _cf_KV once among the ignored tables and the run does not stop on it")]
-fn cf_kv_ignored_once(world: &World) -> Result<(), String> {
-    let record = record(world)?;
-    if record["ignored"] != json!(["_cf_KV"]) {
-        return Err(format!("the record ignores {}", record["ignored"]));
-    }
-    let output = world.output.get().ok_or("smugglr was not run")?;
-    if !output.status.success() || record["status"] != json!("done") {
-        return Err(format!(
-            "the run stopped ({}): {record}, saying {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    if record["tables"]["notes"].is_null() {
-        return Err(format!("the run did not sync notes: {record}"));
-    }
-    Ok(())
 }
 
 /// Real files and the stand-in: every kind of value, a blob and an empty

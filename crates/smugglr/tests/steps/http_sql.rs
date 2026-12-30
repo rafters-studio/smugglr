@@ -2,7 +2,7 @@
 //! run against: a SQLite file behind a small server in this test process.
 //!
 //! The server speaks the parts of HTTP-SQL 0.0.1 smugglr uses: one statement
-//! or a batch, `atomic`, tagged `bigint` parameters, and the success and
+//! or a batch, `atomic`, tagged `bigint` and `blob` parameters, and the success and
 //! error envelopes, emitting integers beyond 2^53 as tagged `bigint`.
 
 use std::collections::BTreeMap;
@@ -170,6 +170,11 @@ fn param(value: &Json) -> Result<Value, String> {
             .and_then(|digits| digits.parse().ok())
             .map(Value::Integer)
             .ok_or("an unreadable bigint")?,
+        Json::Object(tagged) if tagged.get("$type") == Some(&json!("blob")) => tagged["$value"]
+            .as_str()
+            .and_then(smugglr_core::hex::unbase64)
+            .map(Value::Blob)
+            .ok_or("an unreadable blob")?,
         other => return Err(format!("this service does not take {other}")),
     })
 }
@@ -265,44 +270,6 @@ fn names_what_was_written(world: &World) -> Result<(), String> {
             "the service holds {held:?}; the record is {record}, exit {:?}",
             output.status.code()
         ))
-    }
-}
-
-#[given(
-    "a local file and a service that speaks HTTP-SQL, where the file has rows the service lacks"
-)]
-fn file_and_service(world: &World) -> Result<(), String> {
-    world
-        .source
-        .set(world.place("field.db", &format!("{NOTES}; {THREE_NOTES}"))?);
-    world.target.set(service(world, "service.db", NOTES)?);
-    Ok(())
-}
-
-#[given(
-    "a service that speaks HTTP-SQL holding a row with the integer {integer}, and a local file without it"
-)]
-fn service_with_integer(world: &World, integer: i64) -> Result<(), String> {
-    let rows = format!("{NOTES}; INSERT INTO notes VALUES ('big', 'whole', {integer})");
-    world.source.set(service(world, "service.db", &rows)?);
-    world.target.set(world.place("field.db", NOTES)?);
-    Ok(())
-}
-
-#[when("the agent runs smugglr sync on the service and the file")]
-fn sync_service_and_file(world: &World) -> Result<(), String> {
-    world.sync_ok()
-}
-
-#[then("the file's row holds {integer}")]
-fn file_row_holds(world: &World, integer: i64) -> Result<(), String> {
-    let path = world.target.get().ok_or("no file")?;
-    let held = rows_of(&path, "SELECT created_at FROM notes WHERE id = 'big'")?;
-    let want = vec![vec![format!("{:?}", Value::Integer(integer))]];
-    if held == want {
-        Ok(())
-    } else {
-        Err(format!("the file holds {held:?}, not {integer}"))
     }
 }
 
