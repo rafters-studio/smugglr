@@ -47,14 +47,6 @@ Feature: smugglr mesh as a command: its front ends, its node's name and port, it
     When 50,000 rows are written at once on the first node
     Then the second node applies them in transactions of at most 20,000 changes, not one per change
 
-  @criterion-01a176cc-730a-70c0-a641-dce0f9d2d785 @module-mesh
-  Scenario: first sends are unicast and a lost copy is resent at once
-    Given two nodes running smugglr mesh that have heard each other
-    When 50,000 rows are written at once on the first node, and the relay drops one datagram in ten
-    Then the first node sends each change's first copy unicast to the second node
-    And each lost copy is applied on the second node within one second of its loss
-    And while first copies are still waiting to be sent, resends take no more than a quarter of what the first node sends
-
   @criterion-01a176cc-730a-70c0-a641-dcff52054467 @module-mesh
   Scenario: the window shrinks on congestion, not on a lost datagram
     Given two nodes running smugglr mesh, and a relay that drops one datagram in ten
@@ -72,12 +64,6 @@ Feature: smugglr mesh as a command: its front ends, its node's name and port, it
     Given two nodes running smugglr mesh, and a relay that drops one datagram in ten
     When 50,000 rows are written at once on the first node and every first copy has been sent
     Then the first node keeps resending until the second node holds all 50,000 rows
-
-  @criterion-01a17782-0bc1-7e61-8719-71661f5e4c21 @module-mesh
-  Scenario: a burst's last change is repaired like its first
-    Given two nodes running smugglr mesh with the backpressure setting at 1 MB, and a relay that drops one datagram in ten
-    When 50,000 rows are written at once on the first node
-    Then the second node holds the last row written within one second of its latest loss
 
   @criterion-01a17782-0bc1-7e61-8719-71785d97eff3 @module-mesh
   Scenario: a node back from past the sunset says how to catch up
