@@ -785,8 +785,8 @@ impl Node<'_> {
                 // In the outbox first, then kept as each key's last hash:
                 // a step that fails leaves the rows to be found again.
                 self.outbox.add(&found.found, &self.peers)?;
-                self.local.keep(&found.found)?;
             }
+            self.local.keep(&found)?;
             self.scanned = Some(Instant::now());
             self.scan_took = started.elapsed();
         }

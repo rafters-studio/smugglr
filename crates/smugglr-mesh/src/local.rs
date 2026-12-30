@@ -42,6 +42,9 @@ pub(crate) struct Changes {
     pub(crate) found: Vec<Envelope>,
     /// The budget left rows over.
     pub(crate) full: bool,
+    /// What the place stood at before a complete look; `None` for a look
+    /// that left rows over, or when the place cannot say.
+    version: Option<(i64, u64)>,
 }
 
 /// The value limit of the node whose database is `place` (FR-SMUGGLR-071):
@@ -108,6 +111,8 @@ pub(crate) struct Local {
     oversized: HashSet<(Row, Option<[u8; 16]>)>,
     /// The dropped log: every change the node dropped, until it is replayed.
     dropped: Vec<Envelope>,
+    /// What the place stood at before the last complete look.
+    looked: Option<(i64, u64)>,
 }
 
 impl Local {
@@ -131,6 +136,7 @@ impl Local {
             named: HashSet::new(),
             oversized: HashSet::new(),
             dropped: Vec::new(),
+            looked: None,
         };
         local.read_tables(place, settings)?;
         match local.store.read(&local.journal)? {
@@ -282,15 +288,17 @@ impl Local {
         self.tombstones.insert(row, envelope.clone());
     }
 
-    /// Keeps `found`, the node's own changes now in its outbox, as the last
-    /// hash of each key: written to the journal first, and only then in
-    /// memory, so a change that could not be kept is found again.
-    pub(crate) fn keep(&mut self, found: &[Envelope]) -> Result<(), Error> {
-        let lines: String = found.iter().map(Self::moved_lines).collect();
+    /// Keeps what a look found, the node's own changes now in its outbox, as
+    /// the last hash of each key: written to the journal first, and only then
+    /// in memory, so a change that could not be kept is found again. Only then
+    /// is the look done, and the next one spared if nothing changes.
+    pub(crate) fn keep(&mut self, look: &Changes) -> Result<(), Error> {
+        let lines: String = look.found.iter().map(Self::moved_lines).collect();
         self.append(&lines)?;
-        for envelope in found {
+        for envelope in &look.found {
             self.remember_move(envelope);
         }
+        self.looked = look.version;
         Ok(())
     }
 
@@ -310,6 +318,8 @@ impl Local {
     /// named in the record once and not sent, and its key's last hash stays
     /// as it was, so the next edit that fits starts from a hash its peers
     /// hold.
+    /// A place that stands where it did before the last complete look has
+    /// nothing new, and its tables are not read (#758).
     pub(crate) fn changes(
         &mut self,
         place: &mut dyn Place,
@@ -319,6 +329,15 @@ impl Local {
         budget: u64,
         weigh: impl Fn(&Envelope) -> u64,
     ) -> Result<Changes, Error> {
+        // Asked before the tables are read, so what is committed while they
+        // are read is found by the next look.
+        let version = place.version()?;
+        if version.is_some() && version == self.looked {
+            return Ok(Changes {
+                version,
+                ..Changes::default()
+            });
+        }
         let (most, address) = limit(place, settings);
         let (mut found, mut spent) = (Vec::new(), 0_u64);
         let mut full = false;
@@ -391,7 +410,11 @@ impl Local {
                 }
             }
         }
-        Ok(Changes { found, full })
+        Ok(Changes {
+            found,
+            full,
+            version: version.filter(|_| !full),
+        })
     }
 
     /// The row each change's key holds here, as the decision path reads it.
@@ -940,7 +963,7 @@ mod tests {
     use smugglr_core::shape::Stamp;
     use smugglr_core::steering::{Format, Steering};
     use smugglr_memory::Files;
-    use smugglr_place::LocalFile;
+    use smugglr_place::{Key, LocalFile, Place, Table};
 
     use super::{Applied, Local, misread, stamp, stopped};
     use crate::{BACKPRESSURE, Error, K, Settings};
@@ -1022,7 +1045,7 @@ mod tests {
             let found =
                 self.local
                     .changes(&mut self.place, &self.settings, &SIGN, NOW, u64::MAX, |_| 0)?;
-            self.local.keep(&found.found)?;
+            self.local.keep(&found)?;
             Ok(())
         }
 
@@ -1187,6 +1210,146 @@ mod tests {
         let applied = node.take(std::slice::from_ref(&later))?;
         assert_eq!(applied.wrote, [later.signature]);
         assert_eq!(node.body()?, "later");
+        Ok(())
+    }
+
+    /// A node's place that counts the reads of its tables.
+    struct Counted {
+        place: LocalFile,
+        reads: usize,
+        /// Whether it can say what it stands at.
+        says: bool,
+        /// What another program commits once a table has been read.
+        during: Option<(std::path::PathBuf, &'static str)>,
+    }
+
+    type Placed<T> = Result<T, smugglr_place::Error>;
+
+    impl Place for Counted {
+        fn address(&self) -> &str {
+            self.place.address()
+        }
+
+        fn version(&mut self) -> Placed<Option<(i64, u64)>> {
+            if self.says {
+                self.place.version()
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn tables(&mut self) -> Placed<Vec<Table>> {
+            self.place.tables()
+        }
+
+        fn hashes(&mut self, table: &Table) -> Placed<Vec<(Key, [u8; 16])>> {
+            self.reads += 1;
+            let hashes = self.place.hashes(table)?;
+            if let Some((path, sql)) = self.during.take() {
+                Connection::open(path)
+                    .and_then(|other| other.execute_batch(sql))
+                    .map_err(|err| smugglr_place::Error::Adapter(err.to_string()))?;
+            }
+            Ok(hashes)
+        }
+
+        fn rows(&mut self, table: &Table, keys: &[Key]) -> Placed<Vec<Vec<String>>> {
+            self.place.rows(table, keys)
+        }
+
+        fn write(&mut self, table: &Table, changes: &[Change]) -> Placed<Vec<Key>> {
+            self.place.write(table, changes)
+        }
+    }
+
+    /// One look with room for `budget` changes, kept: the keys it found, and
+    /// whether it read the table.
+    fn look(
+        node: &mut Node,
+        place: &mut Counted,
+        budget: u64,
+    ) -> Result<(Vec<String>, bool), Error> {
+        let before = place.reads;
+        let look = node
+            .local
+            .changes(place, &node.settings, &SIGN, NOW, budget, |_| 1)?;
+        node.local.keep(&look)?;
+        let mut keys: Vec<String> = look.found.iter().map(|e| e.change.key.concat()).collect();
+        keys.sort();
+        Ok((keys, place.reads > before))
+    }
+
+    fn counted(node: &Node) -> Result<Counted, Error> {
+        Ok(Counted {
+            place: LocalFile::open(&node.path)?,
+            reads: 0,
+            says: true,
+            during: None,
+        })
+    }
+
+    #[test]
+    fn tables_are_read_only_when_something_was_committed_since_the_last_complete_look() -> Tried {
+        let mut node = Node::new()?;
+        let mut place = counted(&node)?;
+        let found = |keys: &[&str]| (keys.iter().map(|&key| key.to_owned()).collect(), true);
+        let unread = (Vec::new(), false);
+        assert_eq!(look(&mut node, &mut place, 9)?, found(&[]));
+        assert_eq!(look(&mut node, &mut place, 9)?, unread);
+
+        // Another program's change, and one it commits while the look runs.
+        node.write_outside("mine", "2026-01-02")?;
+        place.during = Some((
+            node.path.clone(),
+            "INSERT INTO notes VALUES ('2', 'late', '2026-01-02')",
+        ));
+        assert_eq!(look(&mut node, &mut place, 9)?, found(&["'1'"]));
+        assert_eq!(look(&mut node, &mut place, 9)?, found(&["'2'"]));
+        assert_eq!(look(&mut node, &mut place, 9)?, unread);
+
+        // A row a trigger writes when the node applies a change.
+        Connection::open(&node.path)?.execute_batch(
+            "CREATE TRIGGER copy AFTER UPDATE ON notes WHEN new.id = '1'
+             BEGIN INSERT INTO notes VALUES ('3', new.body, new.updated); END",
+        )?;
+        assert_eq!(look(&mut node, &mut place, 9)?, found(&[]));
+        let mine = hash(&row("mine", "2026-01-02"));
+        let theirs = node.signed(Some(mine), row("theirs", "2026-01-03"));
+        node.local
+            .apply(&mut place, &node.settings, &SIGN, &[theirs], NOW)?;
+        assert_eq!(look(&mut node, &mut place, 9)?, found(&["'3'"]));
+        assert_eq!(look(&mut node, &mut place, 9)?, unread);
+        Ok(())
+    }
+
+    #[test]
+    fn a_look_not_complete_or_not_kept_is_made_again() -> Tried {
+        let mut node = Node::new()?;
+        let mut place = counted(&node)?;
+        look(&mut node, &mut place, 9)?;
+        Connection::open(&node.path)?.execute_batch(
+            "INSERT INTO notes VALUES ('2', 'a', '2026-01-02'), ('3', 'b', '2026-01-02')",
+        )?;
+        // Found, and not kept: the outbox could not take it.
+        let lost = node
+            .local
+            .changes(&mut place, &node.settings, &SIGN, NOW, 9, |_| 1)?;
+        assert_eq!(lost.found.len(), 2);
+        // Room for one of the two, then for the other.
+        assert_eq!(look(&mut node, &mut place, 1)?.0.len(), 1);
+        assert_eq!(look(&mut node, &mut place, 1)?.0.len(), 1);
+        assert_eq!(look(&mut node, &mut place, 1)?, (Vec::new(), false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_place_that_cannot_say_whether_it_changed_is_read_at_every_look() -> Tried {
+        let mut node = Node::new()?;
+        let mut place = counted(&node)?;
+        place.says = false;
+        for _ in 0..3 {
+            assert_eq!(look(&mut node, &mut place, 9)?, (Vec::new(), true));
+        }
         Ok(())
     }
 }

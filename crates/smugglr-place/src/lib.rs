@@ -181,6 +181,16 @@ pub trait Place {
         Ok(self.address().to_owned())
     }
 
+    /// What the place's database stands at: the same as at an earlier call
+    /// only when nothing was committed to it in between, by this connection
+    /// or another. `None`, by default, when the place cannot say (#758).
+    ///
+    /// # Errors
+    /// When the place cannot be read.
+    fn version(&mut self) -> Result<Option<(i64, u64)>, Error> {
+        Ok(None)
+    }
+
     /// Every table the place holds, except SQLite's own. A table of the
     /// host's own ([`Place::own_tables`]) is named and never read, so it has
     /// no columns.
