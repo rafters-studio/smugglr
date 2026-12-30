@@ -2589,6 +2589,27 @@ mod tests {
         Ok(())
     }
 
+    /// The three before the one it has may only be out of order, and are
+    /// resent too on a machine that stalls long enough here: not looked at.
+    #[test]
+    fn once_first_copies_have_gone_every_skipped_one_is_resent_at_once() -> Tried {
+        let (mut place, settings, _) = made("last", 6_000_000)?;
+        let mut node = Node::new(&mut place, &settings, Arc::new(Mutex::new(Vec::new())))?;
+        let peer = Peer::heard(&mut node, "a")?;
+        let changes: Vec<Envelope> = (1..=32).map(change).collect();
+        node.outbox.add(&changes, &node.peers)?;
+        node.send_due()?;
+        assert_eq!(peer.got(32)?.len(), 32);
+        peer.acks(&mut node, [32])?;
+        node.send_due()?;
+        let skipped: Vec<(u8, bool)> = (1..=28).map(|n| (n, true)).collect();
+        let mut got = peer.got(28)?;
+        got.retain(|(n, _)| *n <= 28);
+        got.sort_unstable();
+        assert_eq!(got, skipped);
+        Ok(())
+    }
+
     /// So a burst's last changes still have changes sent after them, which
     /// show a peer has skipped one.
     #[test]
