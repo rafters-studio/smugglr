@@ -22,7 +22,7 @@ Feature: a migration is carried to a hosted database
     Then it shows what the laptop would run, and nothing has changed
     When she carries
     Then the laptop has run them for her to check, the place has not, and a snapshot is from before
-    When she edits an album while she checks, and there a visitor is counted
+    When she edits an album and a credit while she checks, and there a visitor is counted
     And she asks what it would do
     Then it shows what the place would run, and nothing has changed
     When she carries
@@ -35,7 +35,7 @@ Feature: a migration is carried to a hosted database
     Then the table is rebuilt there, and both sides hold every row
     When she writes a migration that takes a column from a table others reference
     And she carries
-    And she edits an album while she checks, and there a visitor is counted
+    And she edits an album and a credit while she checks, and there a visitor is counted
     And she asks what it would do
     Then it shows each table it would drop, children first, and nothing has changed
     When she carries

@@ -541,11 +541,14 @@ fn snapshot(world: &World) -> Result<String, String> {
     }
 }
 
-#[when("she edits an album while she checks, and there a visitor is counted")]
+/// The credit is in the table that gained a column, so every row of it differs
+/// from the place's.
+#[when("she edits an album and a credit while she checks, and there a visitor is counted")]
 fn she_edits_while_she_checks(carrying: &Carrying) -> Result<(), String> {
     sql_on(
         &carrying.laptop()?,
         "UPDATE album SET title = title || ' (live)' WHERE id = 'post';
+         UPDATE credit SET role = role || ', live' WHERE id = 'c1';
          INSERT INTO sale (artist_id, paid) VALUES ('bjork', 17.49)",
     )?;
     sql_on(&carrying.there()?, "UPDATE visit SET n = n + 1")
@@ -587,8 +590,14 @@ pub(crate) fn as_the_laptop(
 
 #[then("the place has run them, her edit crossed, and the snapshot is gone")]
 fn the_place_ran_them(world: &World, carrying: &Carrying) -> Result<(), String> {
-    let moves = ["album", "sale"].map(|table| (table, moved(table, 1, 0)));
-    let lines = tables(&moves);
+    // Hers is kept, over a row the migration alone made differ.
+    let credit = "  credit: moved, 1 to target, 0 to source, 0 deleted in target, 0 deleted in source, 1 \
+         overwritten in target, 0 overwritten in source\n    overwritten in target: c1\n";
+    let lines = tables(&[
+        ("album", moved("album", 1, 0)),
+        ("credit", credit.to_owned()),
+        ("sale", moved("sale", 1, 0)),
+    ]);
     said(
         world,
         0,
