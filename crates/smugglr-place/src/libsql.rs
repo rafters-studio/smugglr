@@ -63,7 +63,8 @@ impl Libsql {
     /// `libsql://<host>:<port>?tls=0`, and [`Error::Missing`], naming the
     /// variable, when a server with TLS has no token.
     pub fn open(address: &str, var: &str) -> Result<HttpSql, Error> {
-        let url = url(address).ok_or_else(|| Error::Adapter(ADDRESS.to_owned()))?;
+        let (server, _) = server(address).ok_or_else(|| Error::Adapter(ADDRESS.to_owned()))?;
+        let url = format!("{server}/v2/pipeline");
         // A token read from a file often brings the end of its line.
         let token = std::env::var(var).map(|token| token.trim().to_owned());
         let token = token.ok().filter(|token| !token.is_empty());
@@ -87,8 +88,9 @@ impl Libsql {
     }
 }
 
-/// Where the server at a libSQL `address` answers; `None` when it is not one.
-fn url(address: &str) -> Option<String> {
+/// The server at an `address` of a host and `?tls=0` where it has no TLS, as
+/// a URL, and its port when given; `None` when it is not one.
+pub(crate) fn server(address: &str) -> Option<(String, Option<u16>)> {
     let (_, rest) = address.split_once("://")?;
     let (host, tls) = match rest.split_once('?') {
         None => (rest, true),
@@ -97,7 +99,7 @@ fn url(address: &str) -> Option<String> {
     };
     let host = host.strip_suffix('/').unwrap_or(host);
     let (name, port) = match host.rsplit_once(':') {
-        Some((name, port)) => (name, Some(port.parse::<u16>().ok()?)),
+        Some((name, port)) => (name, Some(port.parse().ok()?)),
         None => (host, None),
     };
     let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
@@ -105,7 +107,7 @@ fn url(address: &str) -> Option<String> {
         return None;
     }
     let scheme = if tls { "https" } else { "http" };
-    Some(format!("{scheme}://{host}/v2/pipeline"))
+    Some((format!("{scheme}://{host}"), port))
 }
 
 /// The `quote()` text of `real`, as the local SQLite writes it.

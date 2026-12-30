@@ -22,7 +22,8 @@
 //! that address, in place of the limit smugglr knows of the service; a table
 //! that takes more is read in pages (FR-SMUGGLR-071); and `auth_var`,
 //! under `[places."<address>"]`, the name of the variable that holds that
-//! libSQL service's token (FR-SMUGGLR-071); and `[migratr]`, its `dir` of migrations and whether it is `safe` (FR-SMUGGLR-083). Other
+//! libSQL service's token, or that rqlite service's name and password
+//! (FR-SMUGGLR-071); and `[migratr]`, its `dir` of migrations and whether it is `safe` (FR-SMUGGLR-083). Other
 //! settings are left alone, `last_sync` among them: the 2jz-gte engine reads
 //! and writes it (FR-SMUGGLR-087).
 
@@ -33,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use smugglr_core::steering::{Format, Steering};
-use smugglr_place::{HttpSql, Libsql, Place};
+use smugglr_place::{HttpSql, Libsql, Place, Rqlite};
 
 /// The config file's name in smugglr's config directory.
 pub const FILE: &str = "config.toml";
@@ -75,13 +76,14 @@ pub struct Config {
 
 /// How a service is opened: the most bytes one answer of it may carry, for
 /// every service and by a service's address, its own limit where neither is
-/// set; and, by address, the variable that holds a libSQL service's token,
-/// `LIBSQL_AUTH_TOKEN` where it is not set.
+/// set; and, by address, the variable that holds a libSQL service's token or
+/// an rqlite one's name and password, `LIBSQL_AUTH_TOKEN` or `RQLITE_AUTH`
+/// where it is not set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Services {
     all: Option<u64>,
     places: BTreeMap<String, u64>,
-    token_vars: BTreeMap<String, String>,
+    auth_vars: BTreeMap<String, String>,
 }
 
 impl Services {
@@ -102,7 +104,8 @@ impl Services {
     /// # Errors
     /// As [`smugglr_place::service`].
     pub fn service(&self, address: &str) -> Result<HttpSql, smugglr_place::Error> {
-        let service = match self.token_vars.get(address) {
+        let service = match self.auth_vars.get(address) {
+            Some(var) if hides_auth(address) == Some("rqlite") => Rqlite::open(address, var)?,
             Some(var) => Libsql::open(address, var)?,
             None => smugglr_place::service(address)?,
         };
@@ -227,11 +230,12 @@ fn parse(text: &str) -> Result<Config, Problem> {
         let before = err.span().and_then(|at| text.get(..at.start));
         let at = before.map_or(0, |before| before.matches('\n').count());
         match text.lines().nth(at) {
-            Some(line) if line.contains("auth_var") || is_libsql(line) => {
+            Some(line) if line.contains("auth_var") || hides_auth(line).is_some() => {
                 Problem::Setting(format!(
-                    "line {} cannot be read, and is not shown here in case it holds a token; a \
-                     place is [places.\"libsql://<host>\"], and auth_var a variable's name \
-                     in quotes",
+                    "line {} cannot be read, and is not shown here in case it holds a token or a \
+                     password; a place is [places.\"libsql://<host>\"] or \
+                     [places.\"rqlite://<host>:<port>\"], and auth_var a variable's name in \
+                     quotes",
                     at + 1
                 ))
             }
@@ -251,8 +255,8 @@ fn parse(text: &str) -> Result<Config, Problem> {
             services.places.insert(address.clone(), most);
         }
         if let Some(var) = settings.auth_var {
-            token_var(&address, &var)?;
-            services.token_vars.insert(address, var);
+            auth_var(&address, &var)?;
+            services.auth_vars.insert(address, var);
         }
     }
     let mesh_wire = size("mesh_wire", file.mesh_wire)?;
@@ -298,35 +302,34 @@ fn parse(text: &str) -> Result<Config, Problem> {
     })
 }
 
-/// Whether `text` names a libSQL place.
-fn is_libsql(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("libsql://")
+/// The kind of place `text` names that takes an `auth_var`, whose address
+/// may hold what belongs in it, written there by mistake.
+fn hides_auth(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    ["libsql", "rqlite"]
+        .into_iter()
+        .find(|kind| text.contains(&format!("{kind}://")))
 }
 
-/// The address of a place as an error shows it: a libSQL one may hold a
-/// token, written there by mistake.
-fn shown(address: &str) -> &str {
-    if is_libsql(address) {
-        "a libsql:// place"
-    } else {
-        address
-    }
+/// The address of a place as an error shows it.
+fn shown(address: &str) -> String {
+    hides_auth(address).map_or_else(|| address.to_owned(), |kind| format!("the {kind}:// place"))
 }
 
 /// Refuses an `auth_var` that cannot name a variable, without showing
-/// it: it may be the token itself.
-fn token_var(address: &str, var: &str) -> Result<(), Problem> {
+/// it: it may be the token or the password itself.
+fn auth_var(address: &str, var: &str) -> Result<(), Problem> {
     let place = shown(address);
-    if !is_libsql(address) {
+    if hides_auth(address).is_none() {
         return Err(Problem::Setting(format!(
-            "auth_var for {place}: only a libsql:// place has one"
+            "auth_var for {place}: only a libsql:// or rqlite:// place has one"
         )));
     }
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     if var.is_empty() || var.starts_with(|c: char| c.is_ascii_digit()) || !var.chars().all(word) {
         return Err(Problem::Setting(format!(
             "auth_var for {place} is not a variable's name, such as SHOP_TOKEN, and is not \
-             shown here in case it is the token"
+             shown here in case it is a token or a password"
         )));
     }
     Ok(())

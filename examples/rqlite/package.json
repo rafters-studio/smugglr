@@ -1,0 +1,11 @@
+{
+  "name": "rqlite",
+  "private": true,
+  "type": "module",
+  "description": "A shop on a laptop kept in step with an rqlite database.",
+  "license": "MIT",
+  "scripts": {
+    "vendor": "node test/vendor.mjs",
+    "test": "node test/run.mjs"
+  }
+}

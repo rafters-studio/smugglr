@@ -588,6 +588,8 @@ pub(crate) mod d1 {
         Real,
         Text,
         Blob,
+        /// Text given as its bytes, for rqlite.
+        Utf8,
     }
 
     /// Parameter `?n` turned back from text into its kind.
@@ -599,6 +601,7 @@ pub(crate) mod d1 {
             Kind::Real => format!("CAST(?{n} AS REAL)"),
             Kind::Text => format!("?{n}"),
             Kind::Blob => format!("unhex(?{n})"),
+            Kind::Utf8 => format!("CAST(?{n} AS TEXT)"),
         }
     }
 
