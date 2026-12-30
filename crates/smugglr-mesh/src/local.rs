@@ -134,7 +134,9 @@ pub(crate) struct Local {
     dropped: Vec<Envelope>,
     /// What the place stood at before the last complete look.
     looked: Option<(i64, u64)>,
-    /// A change waits for the next look ([`Local::unnoticed`]).
+    /// A complete look has been made since the node started.
+    has_looked: bool,
+    /// A change waits for the first look ([`Local::until_looked`]).
     until_look: bool,
     /// The furthest steering values read as of the last complete look on
     /// 2jz-gte; `None` until there is one.
@@ -169,6 +171,7 @@ impl Local {
             oversized: HashSet::new(),
             dropped: Vec::new(),
             looked: None,
+            has_looked: false,
             until_look: false,
             tops: None,
             whole_at: 0,
@@ -336,6 +339,7 @@ impl Local {
             self.remember_move(envelope);
         }
         self.looked = look.version;
+        self.has_looked |= !look.full;
         if look.tops.is_some() {
             self.tops.clone_from(&look.tops);
             self.whole_at = look.whole_at.unwrap_or(self.whole_at);
@@ -907,19 +911,20 @@ impl Local {
         Ok(applied)
     }
 
-    /// The changes among `envelopes` to rows changed `here` that the node has
-    /// not noticed, and the others; `None` when there are none. Decided now, a
-    /// late copy could take the place of such a change, and nobody would hear
-    /// of it (#790), so they wait for the next look, which reads every row.
+    /// Before the node's first look: the changes among `envelopes` to rows
+    /// changed `here` that it has not noticed, and the others; `None` when
+    /// there are none. A node that has just started does not know which copies
+    /// it has heard. Decided now, a late one could take the place of such a
+    /// change, and nobody would hear of it (#790), so they wait for that look.
     fn until_looked(
         &mut self,
         envelopes: &[Envelope],
         here: &HashMap<Row, Here>,
     ) -> Option<(Vec<Envelope>, Vec<Envelope>)> {
-        if !here.iter().any(|(row, here)| self.unnoticed(row, here)) {
+        if self.has_looked || !here.iter().any(|(row, here)| self.unnoticed(row, here)) {
             return None;
         }
-        (self.looked, self.tops, self.until_look) = (None, None, true);
+        self.until_look = true;
         Some(envelopes.iter().cloned().partition(|envelope| {
             let row = (envelope.change.table.clone(), envelope.change.key.clone());
             here.get(&row)
@@ -1359,8 +1364,8 @@ mod tests {
         Ok(())
     }
 
-    /// A change to a row edited here and not yet noticed waits for the look,
-    /// and is not named (#790). One to a row too large to send, which stays
+    /// Before the first look, a change to a row edited here and not yet noticed
+    /// waits for it, and is not named (#790). One to a row too large to send, which stays
     /// other than noted, does not wait for ever.
     #[test]
     fn a_change_waits_unnamed_for_the_look_but_not_over_a_row_too_large_to_send() -> Tried {
@@ -1579,6 +1584,24 @@ mod tests {
         assert_eq!(look(&mut node, &mut place, 1)?.0.len(), 1);
         assert_eq!(look(&mut node, &mut place, 1)?.0.len(), 1);
         assert_eq!(look(&mut node, &mut place, 1)?, (Vec::new(), false));
+        Ok(())
+    }
+
+    /// Once a node has looked, a change that meets a row edited here a moment
+    /// ago waits for nothing, and makes no look read every row (#790).
+    #[test]
+    fn on_2jz_gte_a_running_nodes_look_stays_narrow_when_a_change_meets_an_edit() -> Tried {
+        let mut node = Node::new()?;
+        let mut place = counted(&node)?;
+        assert_eq!(look_2jz(&mut node, &mut place, 9)?.1, "whole");
+        node.write_outside("mine", "2026-01-02")?;
+        let f = hash(&row("f", "2026-01-01"));
+        let theirs = node.signed(Some(f), row("theirs", "2026-01-03"));
+        node.local
+            .apply(&mut place, &node.settings, &SIGN, &[theirs], NOW)?;
+        assert!(!node.local.waited_for_look());
+        let asked = look_2jz(&mut node, &mut place, 9)?.1;
+        assert_eq!(asked, "2025-12-31T23:50:00.000Z");
         Ok(())
     }
 
