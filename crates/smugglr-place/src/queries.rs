@@ -365,6 +365,9 @@ fn past(key: &[String], after: &crate::Key) -> String {
         .join(" OR ")
 }
 
+/// How a statement [`within`] makes begins.
+pub(crate) const WITHIN: &str = "WITH _smugglr_rows(";
+
 /// The rows of `sql`, `width` columns of `quote()` text, only when they take
 /// at most `room` bytes of JSON together: each row's columns come after those
 /// bytes, and one row of the bytes and NULLs says there are no rows or they
@@ -379,7 +382,7 @@ pub(crate) fn within(sql: &str, width: usize, room: u64) -> String {
         .map(|name| format!("length(CAST(json_quote({name}) AS BLOB)) + {CELL}"))
         .collect();
     format!(
-        "WITH _smugglr_rows({}) AS NOT MATERIALIZED ({sql}) \
+        "{WITHIN}{}) AS NOT MATERIALIZED ({sql}) \
          SELECT _smugglr_size._smugglr_bytes, _smugglr_rows.* FROM \
          (SELECT coalesce(sum({ROW} + {}), 0) AS _smugglr_bytes FROM _smugglr_rows) \
          AS _smugglr_size LEFT JOIN _smugglr_rows ON _smugglr_size._smugglr_bytes <= {room}",
@@ -468,14 +471,56 @@ pub(crate) fn weights(table: &Table, limit: u64) -> String {
     )
 }
 
+/// The columns' `quote()` text of the row each of `keys` names, as
+/// [`row_within`] gives one's, the parameters being each key's columns in
+/// turn, and by that statement for one key. Among several none may hold NULL,
+/// which IN does not find, and IN may find a row that `IS` does not: it gives
+/// the key its column's affinity first, so the largest integer, rounded, is
+/// alike a REAL.
+pub(crate) fn rows_within(table: &Table, limit: u64, keys: &[&crate::Key]) -> String {
+    if keys.len() == 1 {
+        return row_within(table, limit);
+    }
+    let width = table.key.len();
+    let columns: Vec<String> = table.key.iter().map(|column| ident(column)).collect();
+    let asked: Vec<String> = (0..keys.len())
+        .map(|i| {
+            let key: Vec<String> = (1..=width)
+                .map(|n| format!("+?{}", i * width + n))
+                .collect();
+            if width == 1 {
+                key.concat()
+            } else {
+                format!("({})", key.join(", "))
+            }
+        })
+        .collect();
+    let asked = asked.join(", ");
+    let found = if width == 1 {
+        format!("{} IN ({asked})", columns.concat())
+    } else {
+        format!("({}) IN (VALUES {asked})", columns.join(", "))
+    };
+    format!(
+        "SELECT {} FROM {} WHERE {found}",
+        quoted_within(table, limit),
+        ident(&table.name)
+    )
+}
+
 /// One row's columns' `quote()` text, by key, as [`quoted_within`] gives
-/// it: a value over `limit` bytes is never quoted.
+/// it: a value over `limit` bytes is never quoted. The `+` leaves a parameter
+/// without an affinity, as in [`past`].
 pub(crate) fn row_within(table: &Table, limit: u64) -> String {
+    let columns = table.key.iter().enumerate();
+    let found: Vec<String> = columns
+        .map(|(i, column)| format!("{} IS +?{}", ident(column), i + 1))
+        .collect();
     format!(
         "SELECT {} FROM {} WHERE {}",
         quoted_within(table, limit),
         ident(&table.name),
-        by_key(&table.key, 1)
+        found.join(" AND ")
     )
 }
 
