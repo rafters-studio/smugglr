@@ -37,10 +37,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 
 use crate::http_sql::{TOO_LARGE, Transport};
+use crate::queries;
 use crate::queries::d1::{Kind, MAX_PARAMS, returning, typed_params, writes};
 use crate::{Error, HttpSql};
 use smugglr_core::hex::{base64, unbase64};
@@ -249,13 +251,29 @@ impl D1 {
             Ok(id) => id,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let response = self
-            .agent
-            .post(format!("{}/{id}/raw", self.databases()))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header("Content-Type", "application/json")
-            .send(json!({ "batch": batch }).to_string());
-        let results = match Self::result(response)? {
+        let reads = batch.iter().all(|statement| {
+            let sql = statement["sql"].as_str().unwrap_or_default();
+            sql.starts_with("SELECT ") || sql.starts_with(queries::WITHIN)
+        });
+        let body = json!({ "batch": batch }).to_string();
+        let ask = || {
+            Self::result(
+                self.agent
+                    .post(format!("{}/{id}/raw", self.databases()))
+                    .header("Authorization", format!("Bearer {}", self.token))
+                    .header("Content-Type", "application/json")
+                    .send(&body),
+            )
+        };
+        let mut result = ask()?;
+        for _ in 0..WAITS {
+            if !reads || !matches!(&result, Err((code, _)) if code == OVERLOADED) {
+                break;
+            }
+            std::thread::sleep(WAIT);
+            result = ask()?;
+        }
+        let results = match result {
             Ok(Json::Array(results)) if results.len() == statements.len() => results,
             Ok(other) => return Err(format!("D1 answered a batch with {other}")),
             Err(refusal) => return Ok(Err(refusal)),
@@ -407,6 +425,13 @@ const ANSWER_LIMIT: u64 = 50_000_000;
 /// What D1 says of an answer over it, under the code it gives every refused
 /// statement, 7500.
 const OVER_ANSWER_LIMIT: &str = "exceeded the maximum response size limit";
+
+/// D1's code when it has used too much within a window of 10 seconds: a read
+/// is asked again once that is over, [`WAITS`] times (#763). A write is not,
+/// since D1 does not say that none of it was made.
+const OVERLOADED: &str = "d1_7429";
+const WAIT: Duration = Duration::from_secs(10);
+const WAITS: usize = 3;
 
 impl Transport for D1 {
     fn send(&self, request: &Json) -> Result<(bool, Json), String> {
