@@ -1,5 +1,5 @@
 // The shop's story, told to an empty rqlite database: at the server
-// `pnpm vendor` got, which asks for a name and password. The story and the
+// of `./vendor.mjs`, which asks for a name and password. The story and the
 // shop's files are examples/libsql's.
 
 import assert from 'node:assert/strict';
@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { float, freePort, tell, until } from '../../libsql/test/story.mjs';
+import { rqlited } from './vendor.mjs';
 
 const shown = (type, value) => {
   if (value === null) return 'null';
@@ -22,7 +23,7 @@ await tell('rqlite', async (work) => {
   writeFileSync(users, JSON.stringify([{ username: 'ada', password, perms: ['all'] }]));
   const [port, raft] = [await freePort(), await freePort()];
   const server = spawn(
-    path.join(import.meta.dirname, '../vendor/rqlited'),
+    rqlited,
     ['-auth', users, '-http-addr', `127.0.0.1:${port}`, '-raft-addr', `127.0.0.1:${raft}`, path.join(work, 'server')],
     { stdio: 'ignore' },
   );

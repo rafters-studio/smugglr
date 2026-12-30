@@ -1,8 +1,9 @@
-// Downloads the rqlite server the story runs against into vendor/, once, and
-// checks it before it is unpacked: `pnpm vendor`.
+// The rqlite server the story runs against: `pnpm vendor`. On Linux it is
+// downloaded into vendor/, once, and checked before it is unpacked. rqlite
+// publishes none for macOS, so there it is the one on the PATH.
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -15,9 +16,18 @@ const BUILDS = {
 
 const vendor = path.join(import.meta.dirname, '../vendor');
 
-if (!existsSync(path.join(vendor, 'rqlited'))) {
+/** The server's program. */
+export const rqlited = process.platform === 'darwin' ? 'rqlited' : path.join(vendor, 'rqlited');
+
+if (process.platform === 'darwin') {
+  const { status } = spawnSync(rqlited, ['-version'], { stdio: 'inherit' });
+  if (status !== 0) {
+    console.error('there is no rqlited on the PATH: brew install rqlite');
+    process.exit(1);
+  }
+} else if (!existsSync(rqlited)) {
   const build = BUILDS[`${process.platform}-${process.arch}`];
-  assert.ok(build, `rqlite publishes no server for ${process.platform} on ${process.arch}; put an rqlited 10.6.6 at ${vendor}`);
+  assert.ok(build, `rqlite publishes no server for ${process.platform} on ${process.arch}`);
   const [target, sha256] = build;
   const response = await fetch(`${RELEASE}/rqlite-v10.6.6-${target}.tar.gz`);
   assert.ok(response.ok, `${response.url} answered ${response.status}`);

@@ -371,15 +371,18 @@ fn past(key: &[String], after: &crate::Key) -> String {
 /// take more. So a service that would answer with any size never does.
 pub(crate) fn within(sql: &str, width: usize, room: u64) -> String {
     // Named, so an answer that lists its columns does not repeat each one's
-    // whole expression.
-    let names: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
+    // whole expression, and as no table is, since `sql` would read a table of
+    // the same name as these rows.
+    let names: Vec<String> = (0..width).map(|i| format!("_smugglr_{i}")).collect();
     let bytes: Vec<String> = names
         .iter()
         .map(|name| format!("length(CAST(json_quote({name}) AS BLOB)) + {CELL}"))
         .collect();
     format!(
-        "WITH p({}) AS NOT MATERIALIZED ({sql}) SELECT s.n, p.* FROM \
-         (SELECT coalesce(sum({ROW} + {}), 0) AS n FROM p) AS s LEFT JOIN p ON s.n <= {room}",
+        "WITH _smugglr_rows({}) AS NOT MATERIALIZED ({sql}) \
+         SELECT _smugglr_size._smugglr_bytes, _smugglr_rows.* FROM \
+         (SELECT coalesce(sum({ROW} + {}), 0) AS _smugglr_bytes FROM _smugglr_rows) \
+         AS _smugglr_size LEFT JOIN _smugglr_rows ON _smugglr_size._smugglr_bytes <= {room}",
         names.join(", "),
         bytes.join(" + ")
     )

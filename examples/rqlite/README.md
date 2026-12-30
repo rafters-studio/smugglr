@@ -35,5 +35,4 @@ pnpm test
 ```
 
 `pnpm vendor` downloads the rqlite server the story runs against, 10.6.6 for
-Linux, and checks its sha256. rqlite publishes none for macOS: there, put an
-`rqlited` 10.6.6 of your own, such as Homebrew's, at `vendor/rqlited`.
+Linux, and checks its sha256. On a Mac the story uses the `rqlited` on the PATH, from `brew install rqlite`.
