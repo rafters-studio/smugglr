@@ -20,8 +20,6 @@ use crate::week_of_selling::{SCHEMA, SHOP};
 /// A table whose database hands out its keys.
 const VISITS: &str = "CREATE TABLE visits (id INTEGER PRIMARY KEY, name TEXT);";
 
-const TABLES: [&str; 4] = ["album", "artist", "orders", "visits"];
-
 /// What the script's last lines did, and its shops before them.
 #[derive(Debug, Default, ScenarioState)]
 pub(crate) struct Script {
@@ -56,7 +54,9 @@ fn shops(world: &World) -> Result<[String; 2], String> {
         let mut held = String::new();
         for name in ["one.db", "two.db"] {
             let path = shop(world, who, name)?;
-            for table in TABLES {
+            let tables = "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name";
+            for table in rows_of(&path, tables)?.concat() {
+                let table = table.trim_start_matches("Text(").trim_end_matches(')');
                 let rows = rows_of(&path, &format!("SELECT * FROM {table} ORDER BY id"))?;
                 let _ = writeln!(held, "{name} {table} {rows:?}");
             }
@@ -201,6 +201,51 @@ fn a_script(world: &World) -> Result<(), String> {
     on(world, "two.db", &format!("{SCHEMA} {VISITS} {theirs}"))
 }
 
+#[when("the script asks what the two shops are")]
+fn it_asks_what_they_are(world: &World, script: &Script) -> Result<(), String> {
+    script.before.set(shops(world)?[0].clone());
+    let (one, two) = (
+        shop(world, "script", "one.db")?,
+        shop(world, "script", "two.db")?,
+    );
+    run(
+        world,
+        script,
+        &[vec!["sync", &one, &two, "--discover", "--json"]],
+    )
+}
+
+#[then("it reads what each holds, and that nothing is in the way")]
+fn it_reads_what_they_are(world: &World, script: &Script) -> Result<(), String> {
+    let holds = |name: &str, sizes: [(u64, u64); 4]| -> Result<Value, String> {
+        let path = std::fs::canonicalize(shop(world, "script", name)?)
+            .map_err(|err| err.to_string())?
+            .display()
+            .to_string();
+        let tables: Vec<Value> = ["album", "artist", "orders", "visits"]
+            .iter()
+            .zip(sizes)
+            .map(|(name, (rows, bytes))| {
+                json!({
+                    "name": name, "rows": rows, "bytes_estimate": bytes, "sampled_rows": rows,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "address": path, "identity": format!("file {path}"), "ledger": {"kind": "none"},
+            "tables": tables, "copy_order": ["artist", "orders", "visits", "album"], "cycle": [],
+            "self_references": [], "triggers": [], "views": [], "indexes": [], "ignored": [],
+        }))
+    };
+    let want = json!({
+        "source": holds("one.db", [(4, 220), (3, 45), (2, 103), (1, 6)])?,
+        "target": holds("two.db", [(0, 0), (0, 0), (0, 0), (2, 16)])?,
+        "blocking": [], "shapes_match": true,
+    });
+    reads(script, 0, &want)?;
+    nothing_moved(world, script)
+}
+
 /// The record of the first sync, whose tables each `status`.
 fn first(run: &str, status: &str) -> Value {
     json!({
@@ -269,7 +314,7 @@ fn another_number(world: &World, script: &Script) -> Result<(), String> {
     both_sync(world, script, &[], &options(world)?)
 }
 
-#[then("it reads that the visits moved both ways")]
+#[then("it reads that the visits moved both ways, and that it could not see a delete")]
 fn the_visits_move(world: &World, script: &Script) -> Result<(), String> {
     let in_step = json!({"status": "in step"});
     let tables = json!({

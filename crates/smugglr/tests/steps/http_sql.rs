@@ -8,15 +8,15 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use rstest_bdd_macros::{given, then, when};
+use rstest_bdd_macros::{given, then};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value as Json, json};
 use smugglr_place::{HttpSql, Place};
 
-use crate::setup::{NOTES, THREE_NOTES, World, rows_of};
+use crate::setup::{NOTES, World, rows_of};
 
 /// The largest integer a JSON number carries exactly.
 const JSON_SAFE: i64 = (1 << 53) - 1;
@@ -24,7 +24,7 @@ const JSON_SAFE: i64 = (1 << 53) - 1;
 /// Serves the SQLite file at `path` over HTTP-SQL on this machine until the
 /// test process ends, and returns its address.
 fn serve(path: &str) -> Result<String, String> {
-    serve_until(path, false, usize::MAX)
+    serve_within(path, usize::MAX)
 }
 
 /// The largest answer each service gave, by its address.
@@ -36,34 +36,105 @@ fn largest(address: &str) -> usize {
         .map_or(0, |largest| largest.get(address).copied().unwrap_or(0))
 }
 
-/// Serves the SQLite file at `path` as [`serve`] does; when `drops`, once it
-/// has answered one atomic batch (a write) it drops every later connection
-/// unanswered, as a service whose connection is lost. An answer of more than
-/// `most` bytes is refused with HTTP-SQL's `payload_too_large`.
-fn serve_until(path: &str, drops: bool, most: usize) -> Result<String, String> {
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
-    let address = listener.local_addr().map_err(|err| err.to_string())?;
-    let url = format!("http://{address}/");
-    let (path, at) = (path.to_owned(), url.clone());
-    std::thread::spawn(move || {
-        let mut written = false;
-        for stream in listener.incoming().flatten() {
-            let wrote = answer(stream, &path, &at, drops && written, most);
-            written |= wrote.unwrap_or(false);
-        }
-    });
-    Ok(url)
+/// Serves the SQLite file at `path` as [`serve`] does; an answer of more
+/// than `most` bytes is refused with HTTP-SQL's `payload_too_large`.
+fn serve_within(path: &str, most: usize) -> Result<String, String> {
+    Server::start(path, most).map(|(url, _)| url)
 }
 
-/// Reads one request and, unless `dropped`, answers it. Returns whether it
-/// answered an atomic batch.
+/// What a server does with what it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Power {
+    /// It answers.
+    On,
+    /// It takes this many writes, and goes silent at the next, not made.
+    SilentAt(usize),
+    /// It takes this many writes, and goes silent once the last is made.
+    SilentAfter(usize),
+    /// It takes this many writes, then closes each connection unanswered.
+    ClosesAfter(usize),
+}
+
+/// A server whose power the test holds.
+#[derive(Debug, Clone)]
+pub(crate) struct Server(Arc<Mutex<State>>);
+
+#[derive(Debug)]
+struct State {
+    power: Power,
+    /// The writes taken since the power was set.
+    writes: usize,
+    /// The connections it is silent on, open still.
+    silent: Vec<TcpStream>,
+}
+
+/// What a server does with one request.
+enum Act {
+    Answer,
+    Close,
+    /// Runs it or not, and says nothing.
+    Silent(bool),
+}
+
+impl Server {
+    /// Serves the SQLite file at `path` until the test process ends.
+    pub(crate) fn start(path: &str, most: usize) -> Result<(String, Self), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
+        let address = listener.local_addr().map_err(|err| err.to_string())?;
+        let url = format!("http://{address}/");
+        let server = Self(Arc::new(Mutex::new(State {
+            power: Power::On,
+            writes: 0,
+            silent: Vec::new(),
+        })));
+        let (path, at, state) = (path.to_owned(), url.clone(), server.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = answer(stream, &path, &at, &state, most);
+            }
+        });
+        Ok((url, server))
+    }
+
+    /// Sets the power, and closes the connections it was silent on.
+    pub(crate) fn set(&self, power: Power) {
+        if let Ok(mut state) = self.0.lock() {
+            *state = State {
+                power,
+                writes: 0,
+                silent: Vec::new(),
+            };
+        }
+    }
+
+    /// Whether it has gone silent on a request.
+    pub(crate) fn is_silent(&self) -> bool {
+        self.0.lock().is_ok_and(|state| !state.silent.is_empty())
+    }
+
+    fn act(&self, write: bool) -> Act {
+        let Ok(mut state) = self.0.lock() else {
+            return Act::Close;
+        };
+        let before = state.writes;
+        state.writes += usize::from(write);
+        match state.power {
+            Power::SilentAt(taken) if write && before == taken => Act::Silent(false),
+            Power::SilentAfter(taken) if write && before + 1 == taken => Act::Silent(true),
+            Power::ClosesAfter(taken) if before >= taken => Act::Close,
+            _ => Act::Answer,
+        }
+    }
+}
+
+/// Reads one request and does with it what `server` says.
 fn answer(
     mut stream: TcpStream,
     path: &str,
     at: &str,
-    dropped: bool,
+    server: &Server,
     most: usize,
-) -> std::io::Result<bool> {
+) -> std::io::Result<()> {
     // Never a second handle (`try_clone`), as in the D1 stand-in's `answer`.
     let mut reader = BufReader::new(&stream);
     let mut length = 0;
@@ -80,14 +151,24 @@ fn answer(
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    if dropped {
-        return Ok(false);
-    }
     let request: Result<Json, String> =
         serde_json::from_slice(&body).map_err(|err| err.to_string());
     let atomic = request
         .as_ref()
         .is_ok_and(|request| request["atomic"].as_bool() == Some(true));
+    let act = server.act(atomic);
+    if matches!(act, Act::Close) {
+        return Ok(());
+    }
+    if let Act::Silent(run) = act {
+        if run {
+            let _ = request.and_then(|request| execute(path, &request));
+        }
+        if let Ok(mut state) = server.0.lock() {
+            state.silent.push(stream);
+        }
+        return Ok(());
+    }
     let (status, envelope) = match request.and_then(|request| execute(path, &request)) {
         Ok(envelope) => ("200 OK", envelope),
         Err(message) => (
@@ -112,8 +193,7 @@ fn answer(
         "HTTP/1.1 {status}\r\nContent-Type: application/http-sql+json\r\n\
          Http-Sql-Version: 0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{envelope}",
         envelope.len()
-    )?;
-    Ok(atomic && status == "200 OK")
+    )
 }
 
 fn execute(path: &str, request: &Json) -> Result<Json, String> {
@@ -224,56 +304,6 @@ pub(crate) fn service(world: &World, name: &str, sql: &str) -> Result<String, St
     serve(&path)
 }
 
-#[given("a target that drops its connection after the run has written some rows")]
-fn dropping_target(world: &World) -> Result<(), String> {
-    world
-        .source
-        .set(world.place("field.db", &format!("{NOTES}; {THREE_NOTES}"))?);
-    let path = world.place("service.db", NOTES)?;
-    world.service.set(path.clone());
-    // The write lands; the read-back after it finds the connection gone.
-    world.target.set(serve_until(&path, true, usize::MAX)?);
-    Ok(())
-}
-
-#[when("the agent runs smugglr sync --json on the source and that target")]
-fn sync_json_on_that_target(world: &World) -> Result<(), String> {
-    world.sync(&["--json"]).map(|_| ())
-}
-
-#[then("the record names the tables and keys of the rows written before the connection dropped")]
-fn names_what_was_written(world: &World) -> Result<(), String> {
-    let output = world.output.get().ok_or("smugglr was not run")?;
-    let printed = String::from_utf8_lossy(&output.stdout);
-    let record: Json = serde_json::from_str(&printed)
-        .map_err(|err| format!("smugglr printed no record ({err}): {printed:?}"))?;
-    let path = world.service.get().ok_or("no service")?;
-    // The service held no notes before the run: each it holds now was written.
-    let held: Vec<Json> = Connection::open(&path)
-        .and_then(|connection| {
-            connection
-                .prepare("SELECT id FROM notes ORDER BY id")?
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()
-        })
-        .map_err(|err| format!("{path}: {err}"))?
-        .into_iter()
-        .map(Json::String)
-        .collect();
-    // The table being written stops, naming the rows it wrote.
-    let notes = &record["tables"]["notes"];
-    let named = notes["rows"].as_array().cloned().unwrap_or_default();
-    let tables = record["tables"].as_object().map(serde_json::Map::len);
-    if !held.is_empty() && notes["status"] == "stopped" && named == held && tables == Some(1) {
-        Ok(())
-    } else {
-        Err(format!(
-            "the service holds {held:?}; the record is {record}, exit {:?}",
-            output.status.code()
-        ))
-    }
-}
-
 /// Notes whose rows take about 300 kB of JSON.
 const MANY_NOTES: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
      WHERE i < 3000) INSERT INTO notes SELECT 'n' || i, 'note ' || i, i FROM n";
@@ -284,7 +314,7 @@ const FEW: usize = 20_000;
 #[given("a local file and a service whose answers are smaller than its table of notes")]
 fn service_of_small_answers(world: &World) -> Result<(), String> {
     let path = world.place("service.db", &format!("{NOTES}; {MANY_NOTES}"))?;
-    world.source.set(serve_until(&path, false, FEW)?);
+    world.source.set(serve_within(&path, FEW)?);
     world.service.set(path);
     world.target.set(world.place("field.db", NOTES)?);
     Ok(())

@@ -18,10 +18,10 @@ mod a_script_reads;
 mod cli;
 #[path = "steps/d1.rs"]
 mod d1;
-#[path = "steps/discover.rs"]
-mod discover;
 #[path = "steps/engine_2jz_gte.rs"]
 mod engine_2jz_gte;
+#[path = "steps/first_day.rs"]
+mod first_day;
 #[path = "steps/http_sql.rs"]
 mod http_sql;
 #[path = "steps/mesh.rs"]
@@ -30,6 +30,8 @@ mod mesh;
 mod migratr;
 #[path = "steps/multi.rs"]
 mod multi;
+#[path = "steps/power_goes_out.rs"]
+mod power_goes_out;
 #[path = "steps/world.rs"]
 mod setup;
 #[path = "steps/shape.rs"]
@@ -47,8 +49,10 @@ use std::process::{Command, Output};
 
 use a_migration_carried::{Carrying, carrying};
 use a_script_reads::{Script, script};
+use first_day::{Day, day};
 use mesh::{Front, front};
 use multi::{Devices, devices};
+use power_goes_out::{Night, night};
 use rstest::fixture;
 use rstest_bdd::Slot;
 use rstest_bdd_macros::{ScenarioState, scenarios, then, when};
@@ -100,6 +104,8 @@ scenarios!(
         front: Front,
         shops: Shops,
         script: Script,
-        carrying: Carrying
+        carrying: Carrying,
+        night: Night,
+        day: Day
     ]
 );
