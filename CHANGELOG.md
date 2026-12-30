@@ -20,6 +20,16 @@ run said "done" and exited 0.
   through others, are held and named, and the run is not done, as when a table
   is left out of a run. Delete the row, or raise `max_value` and point the row
   at a parent both places hold, and the next run makes them.
+- Several changes to one row that reach a hosted place together are all
+  written (#778). From 0.6.0 to 0.6.7 only the first of them was: a second was
+  compared with the row as it was before the batch. It happened to a D1 or
+  HTTP-SQL database and to a browser tab's own, never to a local file, in two
+  ways. A retrieve of several blobs with two or more changes to one row could
+  leave an older version there, exit 4, and say that something in the place
+  changes rows; retrieving again did not help. And from 0.6.1 a `smugglr mesh`
+  node on a service took a second change as written when it was not, and then
+  offered the old row to its peers as its own edit, over the newer one.
+  `smugglr sync` writes each row once, so it does not do this.
 - A `smugglr mesh` node no longer reads its whole database when nothing has
   changed in it (#758). Since the first mesh release, 0.6.1, a node read and
   hashed every row again and again, waiting only twice as long as the last

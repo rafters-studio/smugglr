@@ -26,7 +26,7 @@ use smugglr_core::row_hash::row_hash;
 use smugglr_core::shape::{Column, Stamp};
 use smugglr_core::steering::{Columns, Moment, Seen};
 use smugglr_memory::Store;
-use smugglr_place::{Key, Place, Table, ident};
+use smugglr_place::{Key, Place, Table, ident, landed};
 
 use crate::wire::{Line, RowNow};
 use crate::{Error, Settings};
@@ -917,8 +917,9 @@ impl Local {
                 ..envelope.change.clone()
             })
             .collect();
-        let landed: BTreeSet<Key> = place.write(&table, &changes)?.into_iter().collect();
-        let read_back = read_back(place, &table, &landed)?;
+        let written = place.write(&table, &changes)?;
+        let landed = landed(&changes, &written);
+        let read_back = read_back(place, &table, &written.into_iter().collect())?;
         for envelope in misread(envelopes, &landed, &read_back) {
             println!(
                 "smugglr mesh: a change to {name} {:?} from {} reads back as {}, not {}",
@@ -929,8 +930,8 @@ impl Local {
             );
         }
         let (mut makers, mut keys, mut count) = (BTreeSet::new(), BTreeSet::new(), 0);
-        for &(envelope, _) in envelopes {
-            if landed.contains(&envelope.change.key) {
+        for (&(envelope, _), landed) in envelopes.iter().zip(landed) {
+            if landed {
                 self.held.remove(&envelope.signature);
                 moves.push(envelope.clone());
                 applied.has.push(envelope.signature);
@@ -1046,21 +1047,21 @@ fn guarded<'a>(
 }
 
 /// The changes among `envelopes` whose rows do not read as they should, of
-/// the keys that `landed`. The read comes after the whole burst, so only a
-/// key's last change should read back as its `to`.
+/// those that `landed`. The read comes after the whole burst, so only a key's
+/// last change to land should read back as its `to`.
 fn misread<'a>(
     envelopes: &[Writing<'a>],
-    landed: &BTreeSet<Key>,
+    landed: &[bool],
     read_back: &HashMap<Key, [u8; 16]>,
 ) -> Vec<&'a Envelope> {
     let last: HashMap<&Key, &'a Envelope> = envelopes
         .iter()
-        .map(|&(envelope, _)| (&envelope.change.key, envelope))
+        .zip(landed)
+        .filter(|(_, landed)| **landed)
+        .map(|(&(envelope, _), _)| (&envelope.change.key, envelope))
         .collect();
     last.into_iter()
-        .filter(|(key, envelope)| {
-            landed.contains(*key) && read_back.get(*key).copied() != envelope.change.to
-        })
+        .filter(|(key, envelope)| read_back.get(*key).copied() != envelope.change.to)
         .map(|(_, envelope)| envelope)
         .collect()
 }
@@ -1103,11 +1104,12 @@ fn stamp(table: &Table) -> Stamp {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use rusqlite::Connection;
+    use serde_json::{Value as Json, json};
     use smugglr_core::change::{Change, op};
     use smugglr_core::envelope::{Envelope, VERSION};
     use smugglr_core::plan::SyncMode;
@@ -1115,7 +1117,7 @@ mod tests {
     use smugglr_core::shape::Stamp;
     use smugglr_core::steering::{Format, Moment, Steering};
     use smugglr_memory::Files;
-    use smugglr_place::{Key, LocalFile, Place, Table};
+    use smugglr_place::{HttpSql, Key, LocalFile, Place, Table, Transport};
 
     use super::{Applied, Local, WHOLE, misread, stamp, stopped};
     use crate::{BACKPRESSURE, Error, K, Settings};
@@ -1293,6 +1295,80 @@ mod tests {
         Ok(())
     }
 
+    /// An HTTP-SQL service over a node's database file.
+    #[derive(Debug)]
+    struct Service(Connection);
+
+    impl Service {
+        fn run(&self, statement: &Json) -> rusqlite::Result<Json> {
+            let sql = statement["sql"].as_str().unwrap_or_default();
+            let params = statement["params"].as_array().cloned().unwrap_or_default();
+            let params = params.iter().map(|param| param.as_str());
+            let mut prepared = self.0.prepare(sql)?;
+            let width = prepared.column_count();
+            let rows = prepared
+                .query_map(rusqlite::params_from_iter(params), |row| {
+                    (0..width)
+                        .map(|i| {
+                            Ok(match row.get::<_, rusqlite::types::Value>(i)? {
+                                rusqlite::types::Value::Integer(n) => json!(n),
+                                rusqlite::types::Value::Text(text) => json!(text),
+                                _ => Json::Null,
+                            })
+                        })
+                        .collect::<rusqlite::Result<Vec<Json>>>()
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let wrote = if width == 0 { self.0.changes() } else { 0 };
+            Ok(json!({"rows": rows, "rowsAffected": wrote}))
+        }
+    }
+
+    impl Transport for Service {
+        fn send(&self, request: &Json) -> Result<(bool, Json), String> {
+            let answer = match request["batch"].as_array() {
+                Some(batch) => batch
+                    .iter()
+                    .map(|statement| self.run(statement))
+                    .collect::<rusqlite::Result<Vec<Json>>>()
+                    .map(|results| json!({ "results": results })),
+                None => self.run(request),
+            };
+            answer
+                .map(|answer| (true, answer))
+                .map_err(|err| err.to_string())
+        }
+    }
+
+    /// A node on a service is given changes that build on each other in one
+    /// burst, and holds the last of them (#778).
+    #[test]
+    fn on_a_service_each_change_of_a_burst_to_one_row_lands() -> Tried {
+        let mut node = Node::new()?;
+        let service = Service(Connection::open(&node.path)?);
+        let mut place = HttpSql::through("http://127.0.0.1/node", Box::new(service));
+        let first = node.signed(
+            Some(hash(&row("f", "2026-01-01"))),
+            row("first", "2026-01-02"),
+        );
+        let second = node.signed(first.change.to, row("second", "2026-01-03"));
+
+        let burst = [first.clone(), second.clone()];
+        let applied = node
+            .local
+            .apply(&mut place, &node.settings, &SIGN, &burst, NOW)?;
+        // A row left behind would go out to every peer as this node's edit.
+        let look = node
+            .local
+            .changes(&mut place, &node.settings, &SIGN, NOW, 9, |_| 1)?;
+        let sent: Vec<_> = look.found.iter().map(|e| &e.change.values[1]).collect();
+        assert_eq!(sent, Vec::<&String>::new());
+        assert_eq!(node.body()?, "second");
+        assert_eq!(applied.wrote, [first.signature, second.signature]);
+        assert_eq!(applied.waiting.len(), 0);
+        Ok(())
+    }
+
     #[test]
     fn a_row_that_moved_since_it_was_read_is_held_not_overwritten() -> Tried {
         let mut node = Node::new()?;
@@ -1322,7 +1398,7 @@ mod tests {
         let second = node.signed(first.change.to, row("second", "2026-01-03"));
         let burst = [(&first, None), (&second, first.change.to)];
         let key = vec![ID.to_owned()];
-        let landed = BTreeSet::from([key.clone()]);
+        let landed = [true, true];
 
         let settled = HashMap::from([(key.clone(), hash(&row("second", "2026-01-03")))]);
         assert_eq!(misread(&burst, &landed, &settled).len(), 0);

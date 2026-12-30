@@ -2,7 +2,7 @@
 //! order.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use smugglr_core::change::{Change, op};
 use smugglr_core::envelope::{
@@ -17,7 +17,7 @@ use smugglr_core::record::{
 use smugglr_core::shape::Mismatch;
 use smugglr_core::steering::further_on;
 use smugglr_memory::{Device, Row};
-use smugglr_place::{Key, Place, Table};
+use smugglr_place::{Key, Place, Table, landed};
 
 use crate::{Blob, Error, Settings, columns, hashes, rows, stamp, tables};
 
@@ -298,24 +298,20 @@ impl Run {
         }
     }
 
-    /// Writes `changes` to `name`, and returns those written.
+    /// Writes `changes` to `name`, and returns whether each landed.
     fn write(
         &mut self,
         place: &mut dyn Place,
         name: &str,
-        changes: Vec<Change>,
-    ) -> Result<Vec<Change>, Error> {
-        if changes.is_empty() {
-            return Ok(changes);
-        }
-        let Some(table) = self.tables.get(name) else {
-            return Ok(Vec::new());
+        changes: &[Change],
+    ) -> Result<Vec<bool>, Error> {
+        let Some(table) = self.tables.get(name).filter(|_| !changes.is_empty()) else {
+            return Ok(vec![false; changes.len()]);
         };
-        let written = place.write(table, &changes)?;
-        let written: HashSet<&Key> = written.iter().collect();
-        let mut landed = Vec::new();
-        for change in changes {
-            if !written.contains(&change.key) {
+        let written = place.write(table, changes)?;
+        let landed = landed(changes, &written);
+        for (change, landed) in changes.iter().zip(&landed) {
+            if !landed {
                 self.name(name, &change.key, WAITING);
                 continue;
             }
@@ -334,7 +330,6 @@ impl Run {
                 .entry(name.to_owned())
                 .or_default()
                 .insert(change.key.clone(), change.to);
-            landed.push(change);
         }
         Ok(landed)
     }
@@ -420,10 +415,11 @@ impl Run {
                     });
                 }
             }
-            let landed: BTreeSet<Key> = self
-                .write(place, &name, changes)?
+            let landed = self.write(place, &name, &changes)?;
+            let landed: BTreeSet<Key> = changes
                 .into_iter()
-                .map(|change| change.key)
+                .zip(landed)
+                .filter_map(|(change, landed)| landed.then_some(change.key))
                 .collect();
             for key in overwriting.into_iter().filter(|key| landed.contains(key)) {
                 let moves = self.moves.entry(name.clone()).or_default();
@@ -563,21 +559,14 @@ impl Run {
             }
             let mut applied = false;
             for (name, envelopes) in applying {
-                let before = self.here.get(&name).cloned().unwrap_or_default();
-                let changes = envelopes.iter().map(|e| e.change.clone()).collect();
-                // A change lands when its key was written, so its key says it.
-                let landed: HashSet<Key> = self
-                    .write(place, &name, changes)?
-                    .into_iter()
-                    .map(|change| change.key)
-                    .collect();
-                for envelope in envelopes {
+                let mut at = self.here.get(&name).cloned().unwrap_or_default();
+                let changes: Vec<Change> = envelopes.iter().map(|e| e.change.clone()).collect();
+                let landed = self.write(place, &name, &changes)?;
+                for (envelope, _) in envelopes.iter().zip(landed).filter(|(_, landed)| *landed) {
                     let change = &envelope.change;
-                    if !landed.contains(&change.key) {
-                        continue;
-                    }
                     applied = true;
-                    self.applied(&name, envelope, before.get(&change.key).copied());
+                    self.applied(&name, envelope, at.get(&change.key).copied());
+                    set(&mut at, &change.key, change.to);
                 }
             }
             if !applied {

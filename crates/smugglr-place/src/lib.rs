@@ -25,6 +25,8 @@ mod queries;
 pub mod rqlite;
 mod value;
 
+use std::collections::HashMap;
+
 use smugglr_core::change::Change;
 use smugglr_core::steering::Moment;
 
@@ -297,14 +299,37 @@ pub trait Place {
             .collect())
     }
 
-    /// Writes the changes to the table, all in one transaction, each only
-    /// where its row is still at the change's `from` (no row when `from` is
-    /// `None`), and returns the keys of the rows it wrote. The engine's
-    /// statement carries that condition; the place decides nothing.
+    /// Writes the changes to the table in order, all in one transaction, each
+    /// only where its row is still at the change's `from` (no row when `from`
+    /// is `None`), as the changes before it leave the row, and returns the key
+    /// of each change it wrote: a key once for each of its changes that landed
+    /// ([`landed`]). The engine's statement carries that condition; the place
+    /// decides nothing.
     ///
     /// # Errors
     /// When the place cannot be written; nothing is then written.
     fn write(&mut self, table: &Table, changes: &[Change]) -> Result<Vec<Key>, Error>;
+}
+
+/// Which of `changes` landed, given the keys `written` that [`Place::write`]
+/// returned for them. Of several changes to one row, each builds on the one
+/// before it, so when fewer landed than were given, the first ones did.
+#[must_use]
+pub fn landed(changes: &[Change], written: &[Key]) -> Vec<bool> {
+    let mut left: HashMap<&Key, usize> = HashMap::new();
+    for key in written {
+        *left.entry(key).or_default() += 1;
+    }
+    changes
+        .iter()
+        .map(|change| match left.get_mut(&change.key) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        })
+        .collect()
 }
 
 /// The condition [`Place::hashes_from`] asks `place` with.
