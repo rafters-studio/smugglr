@@ -7,7 +7,7 @@ end every key that differs must be named in the record of a node; anything else
 is silent. Also counts false stops and rows that came back.
 
 Usage: sweep.py <binary> <layout> <seed> <base-port> <out-dir>
-Layouts: one, two, later, three (sleepers past the sunset), toomuch, inside.
+Layouts: one, two, later, three (sleepers past the sunset), toomuch, inside, restart.
 ENGINE in the environment names the engine, s50 when not set.
 Prints one JSON line."""
 import json
@@ -168,10 +168,10 @@ def work(awake, count):
         time.sleep(0.05)
 
 
-sleepers = {"one": [4], "two": [3, 4], "later": [3, 4], "three": [2, 3, 4], "toomuch": [4], "inside": [4]}[layout]
+sleepers = {"one": [4], "two": [3, 4], "later": [3, 4], "three": [2, 3, 4], "toomuch": [4], "inside": [4], "restart": [4]}[layout]
 work(nodes, 20)
 time.sleep(2)
-asleep = SUNSET // 2 if layout in ("inside", "toomuch") else SUNSET + 6
+asleep = SUNSET // 2 if layout in ("inside", "toomuch", "restart") else SUNSET + 6
 if layout == "later":
     nodes[3].stop()
     work([n for n in nodes if n.i != 3], 15)
@@ -186,6 +186,14 @@ if layout == "toomuch":
     # More than the wire's line, so the peers answer too much.
     for k in range(60):
         awake[0].write("INSERT INTO notes VALUES (?,?,?)", (f"m{k}", "x" * 40, stamp()))
+if layout == "restart":
+    # Every other node is started again while one sleeps, and hears only those awake.
+    for n in awake:
+        work([m for m in awake if m is not n], 2)
+        n.stop()
+        n.start()
+        time.sleep(1.5)
+        work([n], 3)
 while time.time() - started < asleep:
     work(awake, 5)
     time.sleep(0.5)
