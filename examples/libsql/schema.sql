@@ -8,7 +8,8 @@ CREATE TABLE album (
   title TEXT NOT NULL,
   price REAL NOT NULL,
   cover BLOB,
-  barcode INTEGER
+  barcode INTEGER,
+  shelf
 );
 CREATE TABLE orders (
   id TEXT PRIMARY KEY,

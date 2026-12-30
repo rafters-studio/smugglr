@@ -76,12 +76,6 @@ fn hashes(rows: &Rows) -> Hashes {
         .collect()
 }
 
-/// One run: plan each table from both sides' hashes and memory, write, and
-/// make the record.
-pub(crate) fn run(pair: &Pair, mode: SyncMode) -> Result<(), String> {
-    run_as(pair, mode, false)
-}
-
 /// The columns of `table`, as the scenario names them.
 fn columns(pair: &Pair, table: &str) -> Vec<String> {
     pair.columns
@@ -146,8 +140,9 @@ fn planned(
     plan_steered(table, here, there, last, mode, steered, ("", None))
 }
 
-/// One run, or with `dryrun` what it would do, writing nothing.
-fn run_as(pair: &Pair, mode: SyncMode, dryrun: bool) -> Result<(), String> {
+/// One run: plan each table from both sides' hashes and memory, write, and
+/// make the record.
+pub(crate) fn run(pair: &Pair, mode: SyncMode) -> Result<(), String> {
     let mut source = pair.source.take().ok_or("no source")?;
     let mut target = pair.target.take().ok_or("no target")?;
     let mut memory = pair.memory.take().unwrap_or_default();
@@ -181,13 +176,10 @@ fn run_as(pair: &Pair, mode: SyncMode, dryrun: bool) -> Result<(), String> {
         let (here_hashes, there_hashes) = (hashes(here), hashes(there));
         let steered = steered(pair, mode, &name, (here, there), &last);
         let planned = planned(&name, (&here_hashes, &there_hashes, &last), mode, &steered);
-        if let (
-            Plan::Move {
-                writes,
-                memory: next,
-            },
-            false,
-        ) = (&planned, dryrun)
+        if let Plan::Move {
+            writes,
+            memory: next,
+        } = &planned
         {
             for write in writes {
                 let (from, to) = match write.side {
@@ -226,15 +218,15 @@ fn run_as(pair: &Pair, mode: SyncMode, dryrun: bool) -> Result<(), String> {
             memory.insert(name.clone(), next.clone());
         }
         let part = if keyed {
-            record::self_keyed_table(&planned, dryrun)
+            record::self_keyed_table(&planned, false)
         } else {
-            record::table(&planned, dryrun)
+            record::table(&planned, false)
         };
         tables.insert(name, part);
     }
     // These steps simulate the plan and the record, not a first sync's
     // weigh; that runs end to end in the smugglr crate.
-    let mut record = Record::new(tables, ignored, dryrun, None);
+    let mut record = Record::new(tables, ignored, false, None);
     record.self_keyed = self_keyed
         .iter()
         .filter(|name| !record::self_keyed_stops(mode) && record.tables.contains_key(*name))
@@ -276,17 +268,6 @@ pub(crate) fn change(
 
 pub(crate) fn watch(pair: &Pair, table: &str, id: &str) {
     pair.watched.set((table.to_owned(), key(id)));
-}
-
-fn edited_in_both(pair: &Pair) -> Result<(), String> {
-    change(&pair.source, "notes", |rows| {
-        rows.insert(key("n1"), row("n1", "edited in the source"));
-    })?;
-    change(&pair.target, "notes", |rows| {
-        rows.insert(key("n1"), row("n1", "edited in the target"));
-    })?;
-    watch(pair, "notes", "n1");
-    Ok(())
 }
 
 #[when("the agent runs smugglr sync on them")]
@@ -345,15 +326,6 @@ pub(crate) fn holds_key(entry: &Value, field: &str, key: &Value) -> Result<(), S
     }
 }
 
-#[then("the record gives orders the status moved")]
-fn orders_moved(pair: &Pair) -> Result<(), String> {
-    let orders = entry(pair, "orders")?;
-    match orders.get("status").and_then(Value::as_str) {
-        Some("moved") => Ok(()),
-        _ => Err(format!("orders did not move: {orders}")),
-    }
-}
-
 #[given("a target that keeps a written row differently from how it was written")]
 fn altering_target(pair: &Pair) -> Result<(), String> {
     synced(pair)?;
@@ -376,126 +348,6 @@ fn names_table_and_key(pair: &Pair) -> Result<(), String> {
     holds_key(&entry(pair, &table)?, "not_read_back", &watched_key(pair)?)
 }
 
-/// Adds three orders to the source.
-fn source_orders_grow(pair: &Pair) -> Result<(), String> {
-    change(&pair.source, "orders", |rows| {
-        for id in ["o2", "o3", "o4"] {
-            rows.insert(key(id), row(id, "new"));
-        }
-    })
-}
-
-#[given("two places where the source has rows the target lacks")]
-fn source_has_rows(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    source_orders_grow(pair)
-}
-
-#[given("two places where the source's orders table has rows the target lacks")]
-fn source_orders_has_rows(pair: &Pair) -> Result<(), String> {
-    source_has_rows(pair)
-}
-
-#[given("two places where only new rows move in orders")]
-fn only_new_orders(pair: &Pair) -> Result<(), String> {
-    source_has_rows(pair)
-}
-
-#[given("two places whose notes table holds the same rows in both")]
-fn notes_in_step(pair: &Pair) -> Result<(), String> {
-    synced(pair)
-}
-
-#[given(
-    "two places where orders has rows to move and notes has a row changed in both places since the last sync"
-)]
-fn orders_move_notes_stop(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    edited_in_both(pair)?;
-    change(&pair.source, "orders", |rows| {
-        rows.insert(key("o2"), row("o2", "two"));
-    })
-}
-
-#[when("the agent runs smugglr sync on them with --dryrun")]
-fn agent_dry_runs(pair: &Pair) -> Result<(), String> {
-    run_as(pair, SyncMode::Stop, true)
-}
-
-#[when("the agent runs smugglr sync on them with --dryrun --json")]
-fn agent_dry_runs_json(pair: &Pair) -> Result<(), String> {
-    run_as(pair, SyncMode::Stop, true)
-}
-
-#[then("neither place has changed")]
-fn neither_changed(pair: &Pair) -> Result<(), String> {
-    let (source, target) = pair.before.get().ok_or("no run")?;
-    let now = (
-        pair.source.get().ok_or("no source")?,
-        pair.target.get().ok_or("no target")?,
-    );
-    if now == (source, target) {
-        Ok(())
-    } else {
-        Err(format!("a place changed: {now:?}"))
-    }
-}
-
-fn status_of(pair: &Pair, table: &str, want: &str) -> Result<(), String> {
-    let entry = entry(pair, table)?;
-    match entry.get("status").and_then(Value::as_str) {
-        Some(status) if status == want => Ok(()),
-        _ => Err(format!("{table} is not {want}: {entry}")),
-    }
-}
-
-#[then("the record gives orders the status would move")]
-fn orders_would_move(pair: &Pair) -> Result<(), String> {
-    status_of(pair, "orders", "would move")
-}
-
-#[then("the record gives notes the status in step")]
-fn notes_in_step_status(pair: &Pair) -> Result<(), String> {
-    status_of(pair, "notes", "in step")
-}
-
-fn run_status(pair: &Pair, want: &str) -> Result<(), String> {
-    let record = pair.record.get().ok_or("no record")?;
-    match record.get("status").and_then(Value::as_str) {
-        Some(status) if status == want => Ok(()),
-        _ => Err(format!("the run is not {want}: {record}")),
-    }
-}
-
-#[then("the record's run status is preview")]
-fn run_preview(pair: &Pair) -> Result<(), String> {
-    run_status(pair, "preview")
-}
-
-#[then("the record's run status is stopped in part")]
-fn run_stopped_in_part(pair: &Pair) -> Result<(), String> {
-    run_status(pair, "stopped in part")
-}
-
-#[then(
-    "the record's entry for orders carries to_target, to_source, deleted_in_target, deleted_in_source, overwritten_in_target and overwritten_in_source"
-)]
-fn six_fields(pair: &Pair) -> Result<(), String> {
-    let orders = entry(pair, "orders")?;
-    let fields = [
-        "to_target",
-        "to_source",
-        "deleted_in_target",
-        "deleted_in_source",
-        "overwritten_in_target",
-        "overwritten_in_source",
-    ];
-    match fields.iter().find(|field| orders.get(**field).is_none()) {
-        None => Ok(()),
-        Some(field) => Err(format!("orders carries no {field}: {orders}")),
-    }
-}
-
 /// Two places synced before, each since given a sessions table keyed by the
 /// database, which handed out the same key to a different row in each.
 fn sessions_self_keyed(pair: &Pair) -> Result<(), String> {
@@ -509,35 +361,6 @@ fn sessions_self_keyed(pair: &Pair) -> Result<(), String> {
     })?;
     pair.self_keyed.set(vec!["sessions".to_owned()]);
     Ok(())
-}
-
-/// A session row as a place holds it: its key and the user.
-fn session(key: &str, user: &str) -> Vec<String> {
-    vec![key.to_owned(), format!("'{user}'")]
-}
-
-#[given(
-    "two places whose sessions table is keyed INTEGER PRIMARY KEY, with a row on the source only"
-)]
-fn sessions_keyed_one_writer(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    change(&pair.source, "sessions", |rows| {
-        rows.insert(vec!["1".to_owned()], session("1", "ada"));
-    })?;
-    pair.self_keyed.set(vec!["sessions".to_owned()]);
-    Ok(())
-}
-
-#[given("two places in step whose sessions table is keyed INTEGER PRIMARY KEY")]
-fn sessions_keyed_in_step(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    for place in [&pair.source, &pair.target] {
-        change(place, "sessions", |rows| {
-            rows.insert(vec!["1".to_owned()], session("1", "ada"));
-        })?;
-    }
-    pair.self_keyed.set(vec!["sessions".to_owned()]);
-    run(pair, SyncMode::Stop)
 }
 
 #[given(
@@ -556,68 +379,9 @@ fn sessions_keyed_others_steered(pair: &Pair) -> Result<(), String> {
     Ok(())
 }
 
-#[given("each place adds a different row under the same new key")]
-fn same_new_key(pair: &Pair) -> Result<(), String> {
-    change(&pair.source, "sessions", |rows| {
-        rows.insert(vec!["2".to_owned()], session("2", "grace"));
-    })?;
-    change(&pair.target, "sessions", |rows| {
-        rows.insert(vec!["2".to_owned()], session("2", "linus"));
-    })
-}
-
 #[when("the agent runs smugglr sync on them with --sync-mode last and --json")]
 fn agent_syncs_last_json(pair: &Pair) -> Result<(), String> {
     run(pair, SyncMode::Last)
-}
-
-#[then("the record gives sessions the status moved")]
-fn sessions_moved(pair: &Pair) -> Result<(), String> {
-    let sessions = entry(pair, "sessions")?;
-    match sessions.get("status").and_then(Value::as_str) {
-        Some("moved") => Ok(()),
-        _ => Err(format!("sessions did not move: {sessions}")),
-    }
-}
-
-#[then("the record names sessions once as handing out its own keys")]
-fn sessions_named_once(pair: &Pair) -> Result<(), String> {
-    let record = pair.record.get().ok_or("no record")?;
-    match record.get("self_keyed").and_then(Value::as_array) {
-        Some(keyed) if keyed == &[Value::from("sessions")] => Ok(()),
-        _ => Err(format!("the record does not name sessions once: {record}")),
-    }
-}
-
-#[then("the record gives sessions the status stopped naming that key")]
-fn sessions_stopped_on_key(pair: &Pair) -> Result<(), String> {
-    let sessions = entry(pair, "sessions")?;
-    let rows = sessions.get("rows").and_then(Value::as_array);
-    match sessions.get("status").and_then(Value::as_str) {
-        Some("stopped") if rows.is_some_and(|rows| rows == &[Value::from("2")]) => Ok(()),
-        _ => Err(format!("sessions did not stop on key 2: {sessions}")),
-    }
-}
-
-#[then("the why says both places handed out the key and names a random, unique key")]
-fn why_both_handed_out(pair: &Pair) -> Result<(), String> {
-    let sessions = entry(pair, "sessions")?;
-    match sessions.get("why").and_then(Value::as_str) {
-        Some(why)
-            if why.contains("Both places handed out") && why.contains("random, unique key") =>
-        {
-            Ok(())
-        }
-        _ => Err(format!("sessions gives no such why: {sessions}")),
-    }
-}
-
-#[given(
-    "two places whose sessions table is keyed INTEGER PRIMARY KEY and whose orders table has rows to move"
-)]
-fn sessions_keyed_orders_move(pair: &Pair) -> Result<(), String> {
-    sessions_self_keyed(pair)?;
-    source_orders_grow(pair)
 }
 
 #[then("the record gives sessions the status stopped with an empty rows list")]

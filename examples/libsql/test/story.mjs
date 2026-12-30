@@ -125,7 +125,7 @@ export async function tell(name, serve) {
     assert.deepEqual([whole.artist.length, whole.album.length, whole.orders.length], [3, 4, 2]);
 
     passed('she adds an album on the laptop and an order is edited there; she syncs, and both have both');
-    laptop.exec("INSERT INTO album VALUES ('vespertine', 'bjork', 'Vespertine', 21.99, NULL, NULL)");
+    laptop.exec("INSERT INTO album VALUES ('vespertine', 'bjork', 'Vespertine', 21.99, NULL, NULL, 7)");
     await there("UPDATE orders SET note = 'gift wrap, s''il vous plaît' WHERE id = 'o1'");
     sync(0);
     const more = await both();

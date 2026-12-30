@@ -8,6 +8,8 @@
     reason = "each scenario is given every story's state"
 )]
 
+#[path = "steps/a_script_reads.rs"]
+mod a_script_reads;
 #[path = "steps/cli.rs"]
 mod cli;
 #[path = "steps/d1.rs"]
@@ -41,6 +43,7 @@ mod whole;
 
 use std::process::{Command, Output};
 
+use a_script_reads::{Script, script};
 use exec_steps::{Exec, exec};
 use mesh::{Front, front};
 use multi::{Devices, devices};
@@ -94,6 +97,7 @@ scenarios!(
         devices: Devices,
         front: Front,
         exec: Exec,
-        shops: Shops
+        shops: Shops,
+        script: Script
     ]
 );

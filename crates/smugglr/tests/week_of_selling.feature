@@ -35,20 +35,20 @@ Feature: a shop on a laptop and one somewhere else are kept in step
     Given a shop on a laptop, and an empty one with its tables in <place>
     When she syncs
     Then both have the whole shop
-    When she adds an album on the laptop, and there an album is added and an order edited
+    When on the laptop she adds an album and edits an artist, and there one album is added, one deleted and an order edited
     And she syncs
-    Then both have all three
-    When both sides change one price, and an order edited there is deleted on the laptop
+    Then both have all five
+    When both sides change one price, and each deletes an order the other edits
     And she syncs
-    Then it stops and names the album and the order, says how to choose, and each side keeps its own
+    Then it stops and names the album and both orders, says how to choose, and each side keeps its own
     When she adds an artist on the laptop before she has chosen
     And she syncs
-    Then both have the artist, and the album and the order still wait
+    Then both have the artist, and the album and the orders still wait
     When she syncs and says the laptop's copy stays
-    Then both have the laptop's price and not the order, and it names what it replaced there
-    When both sides change another price
+    Then both have the laptop's price and orders, and it names what it replaced there
+    When both sides change another price, she deletes an order edited there, and there an album she edits is deleted
     And she syncs and says the other copy stays
-    Then both have the other price, and it names what it replaced on the laptop
+    Then both have what the other side had, and it names what it replaced on the laptop
     When she deletes an artist on the laptop
     And she syncs
     Then the artist and their albums are gone from both, and nothing else is
