@@ -40,8 +40,8 @@ run said "done" and exited 0.
   removed the snapshot. Now, when a migration changes rows of a table it does
   not name, the first run names the table and exits 4 with nothing carried. The
   snapshot is kept as `.migratr/snapshots/<database>.smugglr-before.db`, and
-  `--migratr` goes on once it is moved back over the local database. A migration
-  with raw SQL cannot be checked, and the run says so. `safe = false` skips it.
+  `--migratr` goes on once it is put back over the local database, as the message
+  says how to. A migration with raw SQL cannot be checked, and the run says so. `safe = false` skips it.
 
 ### Added
 

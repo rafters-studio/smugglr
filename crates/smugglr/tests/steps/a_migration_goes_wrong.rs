@@ -2,12 +2,13 @@
 //! databases as they were, and she can always go on.
 
 use rstest_bdd_macros::{given, then, when};
+use rusqlite::Connection;
 use serde_json::json;
 
 use crate::a_migration_carried::{
     ADD_TAG, BY_HAND, Carrying, FIRST, NO_CODE, TAG, VISITS, a_laptop, as_the_laptop, configure,
     exec, exec_there, ledger, migrations, migratr, place_address, printed, record, said, said_json,
-    snapshot_path, tables, write,
+    shop, snapshot_path, tables, write,
 };
 use crate::setup::{World, rows_of, sql_on};
 use crate::week_of_selling::waits;
@@ -330,7 +331,11 @@ fn a_shop_with_tracks(world: &World, carrying: &Carrying, place: String) -> Resu
     write(world, "20261003000000_tracks.json", TRACKS)?;
     let laptop = carrying.laptop()?;
     migratr(world, &laptop, true)?;
-    sql_on(&laptop, THREE_TRACKS)?;
+    // As many apps keep their database.
+    sql_on(
+        &laptop,
+        &format!("PRAGMA journal_mode = WAL; {THREE_TRACKS}"),
+    )?;
     carrying.make(world, place.contains("D1"), VISITS)?;
     carrying.run(world, &["--migratr"])?;
     let (code, said) = printed(world)?;
@@ -341,17 +346,19 @@ fn a_shop_with_tracks(world: &World, carrying: &Carrying, place: String) -> Resu
     }
 }
 
+/// What it says of the way back.
+const PUT_BACK: &str = "The snapshot ./.migratr/snapshots/laptop.smugglr-before.db is the way back. With \
+     nothing else using ./laptop.db, remove ./laptop.db-wal and ./laptop.db-shm if they are there, then \
+     move the snapshot over ./laptop.db, and run again. That undoes the migration and every other change \
+     made to ./laptop.db since.\n";
+
 #[then(
     "it stops and names the table that lost its rows, the place is as it was, and the snapshot is the way back"
 )]
 fn it_names_the_emptied_table(world: &World, carrying: &Carrying) -> Result<(), String> {
-    said(
-        world,
-        4,
-        "The migration changed rows of a table it does not name: track, in 3 of its rows, the \
-         first 't1'. Nothing was carried to there.\nThe snapshot \
-         ./.migratr/snapshots/laptop.smugglr-before.db is the way back.\n",
-    )?;
+    let lost = "The migration changed rows of a table it does not name: track, in 3 of its rows, the \
+         first 't1'. Nothing was carried to there.\n";
+    said(world, 4, &format!("{lost}{PUT_BACK}"))?;
     let held = tracks(&aside(world)?)?;
     if held != 3 {
         return Err(format!("the snapshot holds {held} tracks"));
@@ -364,28 +371,67 @@ fn aside(world: &World) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
-#[then("it stops until the snapshot is put back, and nothing has changed")]
+#[when("she edits an album")]
+fn she_edits_an_album(carrying: &Carrying) -> Result<(), String> {
+    price(&carrying.laptop()?, "27")
+}
+
+#[then(
+    "it stops until the snapshot is put back, says how and what goes with it, and nothing has changed"
+)]
 fn it_waits_for_the_snapshot(world: &World, carrying: &Carrying) -> Result<(), String> {
+    // The three artists have lost a column.
     said(
         world,
         3,
-        "The last migration changed rows of a table it does not name, and \
-         ./.migratr/snapshots/laptop.smugglr-before.db holds them as they were. Move it over \
-         ./laptop.db and run again. Nothing changed.\n",
+        &format!(
+            "The last migration changed rows of a table it does not name, and the snapshot from \
+             before it is not back yet, so nothing changed.\n{PUT_BACK}Rows that differ from the \
+             snapshot now, by table: album 1, artist 3, track 3.\n"
+        ),
     )?;
     carrying.unchanged()
 }
 
-#[when("she puts the snapshot back, and writes a migration with raw SQL in its place")]
-fn she_puts_it_back(world: &World, carrying: &Carrying) -> Result<(), String> {
+/// The app's last edits are in the -wal alone when it is killed, and the
+/// -wal and -shm stay beside the database.
+#[when("her app is killed with an edit in its -wal, and she does what it says")]
+fn she_does_what_it_says(world: &World, carrying: &Carrying) -> Result<(), String> {
     let words = |err: std::io::Error| err.to_string();
-    std::fs::rename(aside(world)?, carrying.laptop()?).map_err(words)?;
+    let laptop = carrying.laptop()?;
+    let files = ["", "-wal", "-shm"].map(|end| format!("{laptop}{end}"));
+    let app = Connection::open(&laptop).map_err(|err| err.to_string())?;
+    app.execute_batch("UPDATE album SET title = title || ' again'; DELETE FROM credit;")
+        .map_err(|err| err.to_string())?;
+    let left = files.clone().map(std::fs::read);
+    drop(app);
+    for (file, bytes) in files.iter().zip(left) {
+        std::fs::write(file, bytes.map_err(words)?).map_err(words)?;
+    }
+
+    std::fs::remove_file(&files[1]).map_err(words)?;
+    std::fs::remove_file(&files[2]).map_err(words)?;
+    std::fs::rename(aside(world)?, &laptop).map_err(words)?;
+    let checked = rows_of(&laptop, "PRAGMA integrity_check")?.concat();
+    // All as it was when both were in step.
+    if checked == ["Text(\"ok\")"] && shop(&laptop)? == shop(&carrying.there()?)? {
+        Ok(())
+    } else {
+        Err(format!(
+            "{checked:?}, and the laptop has {:?}",
+            shop(&laptop)?
+        ))
+    }
+}
+
+#[when("she writes a migration with raw SQL in place of that one")]
+fn she_writes_another(world: &World) -> Result<(), String> {
     let dir = migrations(world)?;
     std::fs::rename(
         dir.join("20261202000000_no_code.json"),
         dir.with_file_name("later.json"),
     )
-    .map_err(words)?;
+    .map_err(|err| err.to_string())?;
     write(
         world,
         "20261201000000_dear.json",

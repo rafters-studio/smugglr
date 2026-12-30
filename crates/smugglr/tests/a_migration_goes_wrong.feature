@@ -76,9 +76,13 @@ Feature: that migration goes wrong, and no row is lost
     When she writes a migration that takes a column from a table others reference
     And she carries
     Then it stops and names the table that lost its rows, the place is as it was, and the snapshot is the way back
-    When she carries
-    Then it stops until the snapshot is put back, and nothing has changed
-    When she puts the snapshot back, and writes a migration with raw SQL in its place
+    When she edits an album
+    And she carries
+    Then it stops until the snapshot is put back, says how and what goes with it, and nothing has changed
+    When she asks what it would do
+    Then it stops until the snapshot is put back, says how and what goes with it, and nothing has changed
+    When her app is killed with an edit in its -wal, and she does what it says
+    And she writes a migration with raw SQL in place of that one
     And she carries
     Then it says that one could not be checked, and the laptop has run it with every track
     When she carries

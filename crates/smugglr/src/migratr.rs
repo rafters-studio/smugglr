@@ -246,11 +246,24 @@ impl Run<'_> {
     fn go<E: Executor>(&mut self, place: &mut E) -> Result<Outcome, Error> {
         let aside = set_aside(&self.snapshot);
         if self.request.safe && aside.exists() {
+            let mut held = smugglr_place::open(&aside.display().to_string()).map_err(stop)?;
+            let differ =
+                differing(held.as_mut(), self.source.as_mut(), &self.ignore).map_err(stop)?;
+            let mut tables: BTreeMap<&str, usize> = BTreeMap::new();
+            for (table, _) in &differ {
+                *tables.entry(table).or_default() += 1;
+            }
+            let tables: Vec<String> = tables.iter().map(|(t, n)| format!("{t} {n}")).collect();
             return Err(Error::Stop(format!(
-                "The last migration changed rows of a table it does not name, and {} holds them as \
-                 they were. Move it over {} and run again. Nothing changed.",
-                aside.display(),
-                self.request.source
+                "The last migration changed rows of a table it does not name, and the snapshot \
+                 from before it is not back yet, so nothing changed.\n{}\nRows that differ from \
+                 the snapshot now, by table: {}.",
+                self.put_back(&aside),
+                if tables.is_empty() {
+                    "none".to_owned()
+                } else {
+                    tables.join(", ")
+                }
             )));
         }
         let here = self.local.read_ledger().map_err(stop)?;
@@ -469,12 +482,25 @@ impl Run<'_> {
         }
         let aside = set_aside(&self.snapshot);
         std::fs::rename(&self.snapshot, &aside).map_err(stop)?;
-        self.snapshot = aside;
-        Err(self.not_done(format_args!(
-            "The migration changed rows of a table it does not name: {}. Nothing was carried to {}.",
+        Err(Error::NotDone(format!(
+            "The migration changed rows of a table it does not name: {}. Nothing was carried to \
+             {}.\n{}",
             changed.join("; "),
-            self.request.target
+            self.request.target,
+            self.put_back(&aside)
         )))
+    }
+
+    /// How to put `snapshot` back over the local database. Journal files left
+    /// beside it belong to what it held, and would be read into the snapshot.
+    fn put_back(&self, snapshot: &Path) -> String {
+        let local = file_path(&self.request.source).unwrap_or(&self.request.source);
+        format!(
+            "The snapshot {} is the way back. With nothing else using {local}, remove {local}-wal \
+             and {local}-shm if they are there, then move the snapshot over {local}, and run \
+             again. That undoes the migration and every other change made to {local} since.",
+            snapshot.display()
+        )
     }
 
     /// Each table of the local database that `named` leaves out, with its
