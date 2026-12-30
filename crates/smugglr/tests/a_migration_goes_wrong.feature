@@ -73,7 +73,18 @@ Feature: that migration goes wrong, and no row is lost
   @module-smugglr
   Scenario Outline: a migration that empties a table it does not name is stopped before it is carried
     Given a shop whose albums have tracks, on a laptop and in <place>, in step
-    When she writes a migration that drops the albums, and the tracks go with them
+    When her run of a migration is killed in the middle, and she writes another in its place
+    And she asks what it would do
+    Then it says no row was lost and what the laptop would run, and nothing has changed
+    When the laptop has run it, with nothing checked
+    And she carries
+    Then it checks that one, and stops for her to check it too
+    When she carries
+    Then both sides hold every track
+    When she writes a migration that fails on the laptop
+    And she carries
+    Then it says what failed, nothing has changed, and she can still sync
+    When she writes one that drops the albums in its place, and the tracks go with them
     And she carries
     Then it stops and names the table that lost its rows, the place is as it was, and the snapshot is the way back
     When she edits a credit

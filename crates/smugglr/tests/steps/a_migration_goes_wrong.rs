@@ -1,6 +1,10 @@
 //! The migration of `a_migration_carried` going wrong: every stop leaves both
 //! databases as they were, and she can always go on.
 
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
 use rstest_bdd_macros::{given, then, when};
 use rusqlite::Connection;
 use serde_json::json;
@@ -354,11 +358,100 @@ const PUT_BACK: &str = "The snapshot ./.migratr/snapshots/laptop.smugglr-before.
      move the snapshot over ./laptop.db, and run again. That undoes the migration and every other change \
      made to ./laptop.db since. If the migration was meant to do it, set safe to false under [migratr] \
      instead, and delete the snapshot once the change is where it should be.\n";
-const NOT_BACK: &str = "The last migration changed rows of a table it does not name, and the snapshot \
-     from before it is not back yet, so nothing changed.\n";
+const NOT_BACK: &str = "The last migration changed rows of a table it does not name, or was cut off \
+     before that was checked, so nothing changed.";
 
-#[when("she writes a migration that drops the albums, and the tracks go with them")]
+/// What a sync and a stash add, which do not look at the rows.
+const WHICH: &str = " smugglr sync with --migratr says which, and goes on by itself when no such row \
+     changed.";
+const CUT_OFF: &str = "The snapshot from before the last migration was still set aside. No row \
+     differs from it in a table that migration does not name, so this run goes on.\n";
+
+/// The migration never ends, so smugglr is killed in the middle of it.
+#[when("her run of a migration is killed in the middle, and she writes another in its place")]
+fn she_is_cut_off(world: &World) -> Result<(), String> {
+    let name = "20261110000000_label.json";
+    let endless = "CREATE TABLE never AS WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 \
+         FROM n) SELECT max(i) FROM n";
+    let raw = json!({"up": [{"op": "raw_sql", "up": endless}]});
+    write(world, name, &raw.to_string())?;
+    let source = world.source.get().ok_or("no source named")?;
+    let mut run = Command::new(env!("CARGO_BIN_EXE_smugglr"))
+        .args(["sync", &source, &place_address(world)?, "--migratr"])
+        .env("XDG_CONFIG_HOME", world.xdg()?)
+        .envs(world.env.get().unwrap_or_default())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let aside = aside(world)?;
+    let since = Instant::now();
+    while !Path::new(&aside).exists() && since.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ended = run.try_wait().map_err(|err| err.to_string())?;
+    let _ = run.kill();
+    run.wait().map_err(|err| err.to_string())?;
+    if ended.is_some() || !Path::new(&aside).exists() {
+        return Err(format!("{ended:?}, and no snapshot was set aside"));
+    }
+    write(world, name, &add_column("credit", "label"))
+}
+
+#[then("it says no row was lost and what the laptop would run, and nothing has changed")]
+fn it_was_cut_off(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let (code, said) = printed(world)?;
+    let would = "--dryrun: the local database would run:\n";
+    let label = "\nALTER TABLE \"credit\" ADD COLUMN \"label\" TEXT\n";
+    if code == Some(0)
+        && said.starts_with(&format!("{CUT_OFF}{would}"))
+        && said.contains(label)
+        && Path::new(&aside(world)?).exists()
+    {
+        carrying.unchanged()
+    } else {
+        Err(format!("smugglr exited {code:?}, printing {said}"))
+    }
+}
+
+/// As a run killed just after the laptop ran it leaves the two.
+#[when("the laptop has run it, with nothing checked")]
+fn the_laptop_has_run_it(world: &World, carrying: &Carrying) -> Result<(), String> {
+    migratr(world, &carrying.laptop()?, true).map(drop)
+}
+
+#[then("it checks that one, and stops for her to check it too")]
+fn it_checks_that_one(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let ran = "snapshot: ./.migratr/snapshots/laptop.smugglr.db\nThe local database ran \
+         [20261110000000]. Check it, then run the command again to carry it to there.\n";
+    said(world, 4, &format!("{CUT_OFF}{ran}"))?;
+    carrying.unchanged()
+}
+
+#[when("she writes a migration that fails on the laptop")]
+fn one_that_fails_here(world: &World) -> Result<(), String> {
+    write(
+        world,
+        FAILS_HERE,
+        r#"{"up": [{"op": "create_index", "name": "one_each", "table": "album", "columns": ["artist_id"], "unique": true}]}"#,
+    )
+}
+
+const FAILS_HERE: &str = "20261111000000_one_each.json";
+
+#[then("it says what failed, nothing has changed, and she can still sync")]
+fn she_can_still_sync(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let (code, said) = printed(world)?;
+    if code != Some(3) || !said.contains("UNIQUE constraint failed: album.artist_id") {
+        return Err(format!("smugglr exited {code:?}, printing {said}"));
+    }
+    carrying.unchanged()?;
+    world.sync_ok()
+}
+
+#[when("she writes one that drops the albums in its place, and the tracks go with them")]
 fn she_drops_the_albums(world: &World) -> Result<(), String> {
+    std::fs::remove_file(migrations(world)?.join(FAILS_HERE)).map_err(|err| err.to_string())?;
     write(world, "20261202000000_no_albums.json", NO_ALBUMS)
 }
 
@@ -392,7 +485,7 @@ fn she_edits_a_credit(carrying: &Carrying) -> Result<(), String> {
 )]
 fn it_waits_for_the_snapshot(world: &World, carrying: &Carrying) -> Result<(), String> {
     let differ = "Rows that differ from the snapshot now, by table: album 3, credit 1, track 3.\n";
-    said(world, 3, &format!("{NOT_BACK}{PUT_BACK}{differ}"))?;
+    said(world, 3, &format!("{NOT_BACK}\n{PUT_BACK}{differ}"))?;
     carrying.unchanged()
 }
 
@@ -433,7 +526,7 @@ fn each_waits(world: &World, carrying: &Carrying) -> Result<(), String> {
         let (code, said) = printed(world)?;
         if code != Some(3)
             || !answer.stdout.is_empty()
-            || !said.starts_with(&format!("{NOT_BACK}{PUT_BACK}"))
+            || !said.starts_with(&format!("{NOT_BACK}{WHICH}\n{PUT_BACK}"))
         {
             return Err(format!("smugglr exited {code:?}, printing {said}"));
         }
@@ -529,7 +622,8 @@ fn it_could_not_be_checked(world: &World, carrying: &Carrying) -> Result<(), Str
 
 #[then("both sides hold every track")]
 fn both_hold_every_track(world: &World, carrying: &Carrying) -> Result<(), String> {
-    as_the_laptop(world, carrying, (4, "7", 1))?;
+    let count = ledger(&carrying.laptop()?)?.len();
+    as_the_laptop(world, carrying, (count, "7", 1))?;
     let held = [tracks(&carrying.laptop()?)?, tracks(&carrying.there()?)?];
     if held == [3, 3] {
         Ok(())
@@ -553,7 +647,7 @@ fn nothing_is_checked(world: &World, carrying: &Carrying) -> Result<(), String> 
          to there.\n",
     )?;
     let held = ledger(&carrying.laptop()?)?.len();
-    if held == 5 {
+    if held == 6 {
         carrying.place_unchanged()
     } else {
         Err(format!("the laptop's ledger holds {held}"))
