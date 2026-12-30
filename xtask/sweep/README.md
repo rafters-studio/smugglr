@@ -21,4 +21,6 @@ That is about 25 minutes. Run it when a change touches how a node decides, settl
 
 `big.py <binary> <rows> <work dir>` times one large stash and prints peak memory on both nodes. 100,000 rows of a 60 MB database took 22 s and about 950 MB each side.
 
+Each run starts once every node has heard every other: a change is owed only to the peers its maker has heard, so a row made before that can be missing with nothing wrong.
+
 Not covered: echoes, because they go by broadcast and the proxy carries unicast; and anything over loopback's speed and timing.

@@ -96,6 +96,7 @@ class Node:
         self.db = os.path.join(self.dir, "n.db")
         c = sqlite3.connect(self.db)
         c.execute("CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT, updated_at TEXT)")
+        c.execute("CREATE TABLE met (id TEXT PRIMARY KEY)")
         c.executemany("INSERT INTO notes VALUES (?,?,?)",
                       [(f"r{k:03}", "base", "2026-01-01T00:00:00.000") for k in range(30)])
         c.commit()
@@ -140,6 +141,29 @@ for n in nodes[:4] if late else nodes:
     n.start()
 time.sleep(4)
 
+
+def meet(running):
+    """Waits until each has heard every other: what a node makes is owed only to those it has heard."""
+    waited = time.time() + 120
+    turn = 0
+    while time.time() < waited:
+        heard = []
+        for n in running:
+            n.write("INSERT INTO met VALUES (?)", (f"{n.i}-{turn}",))
+            c = sqlite3.connect(n.db, timeout=10)
+            heard.append({r[0].split("-")[0] for r in c.execute("SELECT id FROM met")})
+            c.close()
+        if all(len(h) == len(running) for h in heard):
+            return
+        turn += 1
+        time.sleep(0.5)
+    names = {str(n.i) for n in running}
+    lacking = [f"{n.name} has no row of n{i}" for n, h in zip(running, heard) for i in sorted(names - h)]
+    sys.exit("not all met in 120 s: " + ", ".join(lacking))
+
+
+meet([n for n in nodes if n.p])
+
 clock = {"n": 0}
 deleted, inserted = set(), 0
 
@@ -174,7 +198,7 @@ def work(awake, count):
 
 sleepers = {"one": [4], "two": [3, 4], "later": [3, 4], "three": [2, 3, 4], "toomuch": [4], "inside": [4], "restart": [4]}[layout]
 if late:
-    # One is away, so nothing is settled yet and all of it is owed to the one that joins.
+    # One is away, so nothing is settled yet and all that comes is owed to the one that joins.
     nodes[3].stop()
     c = sqlite3.connect(nodes[0].db, timeout=10)
     c.executemany("INSERT INTO notes VALUES (?,?,?)", [(f"b{k:04}", "backlog", stamp()) for k in range(1500)])
@@ -288,7 +312,8 @@ if silent and os.environ.get("KEEP"):
             for f in glob.glob(base + "/*/outbox/acks.jsonl"):
                 for l in open(f):
                     v = json.loads(l)
-                    acks.add((v["c"], v["n"]))
+                    if "c" in v:
+                        acks.add((v["c"], v["n"]))
             for f in glob.glob(base + "/*/outbox/0*.jsonl"):
                 for l in open(f):
                     v = json.loads(l)
