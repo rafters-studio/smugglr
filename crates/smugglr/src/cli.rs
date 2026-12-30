@@ -62,8 +62,11 @@ The first place named is the source, the second the target.
                            reaches a place. --migratr takes neither --watch nor
                            --table.
                            safe under [migratr], true by default, is the first
-                           sync, the snapshot, its verification and the
-                           comparison before a rebuild; false skips them.
+                           sync, the snapshot, its verification, a check that
+                           the migration changed no row of a table it does not
+                           name, and the comparison before a rebuild; false
+                           skips them. Raw SQL names no table, so a migration
+                           with it is not checked, and the run says so.
                            A rebuild does not lock the target: the app must not
                            write during a rebuild.
                            The snapshot, kept until the final sync is in step,
@@ -301,6 +304,14 @@ fn sync_run(command: &Sync) -> ExitCode {
         drop((source, target));
         return carry_command(&request, command.json);
     }
+    let safe = settings.safe != Some(false);
+    if let Some(why) = [&command.places[0], &command.places[1]]
+        .into_iter()
+        .find_map(|place| migratr::held_back(place, safe))
+    {
+        eprintln!("{why}");
+        return ExitCode::from(STOPPED);
+    }
     match sync(source.as_mut(), target.as_mut(), &options) {
         Ok(record) => {
             print_record(&record, command.json);
@@ -393,6 +404,17 @@ mod tests {
     fn help_points_to_why_keys_the_database_hands_out_make_a_mess() {
         assert!(HELP.contains("INTEGER PRIMARY KEY syncs"));
         assert!(HELP.contains("docs/integer-keys.md"));
+    }
+
+    #[test]
+    fn no_help_calls_a_copy_better() {
+        for help in [HELP, crate::mesh::HELP, crate::multi::HELP] {
+            let mut words = help.split(|c: char| !c.is_alphanumeric());
+            assert!(
+                !words.any(|word| word.eq_ignore_ascii_case("wins")),
+                "{help}"
+            );
+        }
     }
 
     #[test]

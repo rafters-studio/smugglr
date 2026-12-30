@@ -60,6 +60,14 @@ mod tests {
         assert_ne!(row_hash(&["'ab'", "'c'"]), row_hash(&["'a'", "'bc'"]));
     }
 
+    /// Computed once and written here: another algorithm, length prefix or
+    /// length of hash fails, and every device's memory with it.
+    #[test]
+    fn a_known_row_hashes_to_its_known_value() {
+        let known = 0x6198_887a_4dfe_d517_2bf2_a92c_7661_e7e4_u128;
+        assert_eq!(row_hash(&["1", "'smugglr'"]), known.to_be_bytes());
+    }
+
     #[test]
     fn a_column_fed_in_pieces_hashes_as_a_whole() {
         let mut hasher = RowHasher::new();

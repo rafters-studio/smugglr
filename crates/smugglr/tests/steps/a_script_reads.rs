@@ -630,10 +630,11 @@ fn it_watches(world: &World, script: &Script) -> Result<(), String> {
         shop(world, "script", "one.db")?,
         shop(world, "script", "two.db")?,
     );
+    // Before smugglr starts, so no run starts earlier than this says.
+    let started = Instant::now();
     let mut child = smugglr(world, &["sync", &one, &two, "--json", "--watch", "1"])?;
     let mut stdout = child.stdout.take().ok_or("no stdout")?;
     let (send, records) = std::sync::mpsc::channel();
-    let started = Instant::now();
     std::thread::spawn(move || {
         // Each record as it is printed, whole.
         let (mut held, mut bytes) = (Vec::new(), [0; 4096]);
@@ -689,9 +690,12 @@ fn it_watches(world: &World, script: &Script) -> Result<(), String> {
 )]
 fn it_reads_each_run(world: &World, script: &Script) -> Result<(), String> {
     let watched = script.watched.get().ok_or("nothing was watched")?;
-    // A run that has nothing to do takes no time, so each comes a second
-    // after the one before; two of one run would come together.
-    let apart = watched.windows(2).all(|two| two[1].0 - two[0].0 > 0.5);
+    // Runs start a second apart at the least, so the second one's record is
+    // never there within a second, nor the third's within two. How far apart
+    // two records are says nothing: a slow run may end just before a quick one.
+    let every_second = (0_u32..)
+        .zip(&watched)
+        .all(|(run, (at, _))| *at >= f64::from(run));
     let mut runs: Vec<&Value> = watched
         .iter()
         .map(|(_, record)| &record["status"])
@@ -702,7 +706,7 @@ fn it_reads_each_run(world: &World, script: &Script) -> Result<(), String> {
         .filter(|(_, record)| record["tables"]["album"] == rows("moved", 1, 0))
         .count();
     let there = ids(world, "two.db", "album")?.contains(&"Text(\"stronger\")".to_owned());
-    if apart && runs == ["done", "stopped", "done"] && carried == 1 && there {
+    if every_second && runs == ["done", "stopped", "done"] && carried == 1 && there {
         Ok(())
     } else {
         Err(format!("the script read {watched:#?}"))

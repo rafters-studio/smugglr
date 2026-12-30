@@ -10,13 +10,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
-use rstest_bdd_macros::{given, then};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value as Json, json};
-use smugglr_place::{HttpSql, Place};
 
-use crate::setup::{NOTES, World, rows_of};
+use crate::setup::World;
 
 /// The largest integer a JSON number carries exactly.
 const JSON_SAFE: i64 = (1 << 53) - 1;
@@ -30,7 +28,7 @@ fn serve(path: &str) -> Result<String, String> {
 /// The largest answer each service gave, by its address.
 static LARGEST: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
-fn largest(address: &str) -> usize {
+pub(crate) fn largest(address: &str) -> usize {
     LARGEST
         .lock()
         .map_or(0, |largest| largest.get(address).copied().unwrap_or(0))
@@ -38,7 +36,7 @@ fn largest(address: &str) -> usize {
 
 /// Serves the SQLite file at `path` as [`serve`] does; an answer of more
 /// than `most` bytes is refused with HTTP-SQL's `payload_too_large`.
-fn serve_within(path: &str, most: usize) -> Result<String, String> {
+pub(crate) fn serve_within(path: &str, most: usize) -> Result<String, String> {
     Server::start(path, most).map(|(url, _)| url)
 }
 
@@ -302,78 +300,4 @@ pub(crate) fn service(world: &World, name: &str, sql: &str) -> Result<String, St
     let path = world.place(name, sql)?;
     world.service.set(path.clone());
     serve(&path)
-}
-
-/// Notes whose rows take about 300 kB of JSON.
-const MANY_NOTES: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
-     WHERE i < 3000) INSERT INTO notes SELECT 'n' || i, 'note ' || i, i FROM n";
-
-/// The most bytes an answer carries in these scenarios.
-const FEW: usize = 20_000;
-
-#[given("a local file and a service whose answers are smaller than its table of notes")]
-fn service_of_small_answers(world: &World) -> Result<(), String> {
-    let path = world.place("service.db", &format!("{NOTES}; {MANY_NOTES}"))?;
-    world.source.set(serve_within(&path, FEW)?);
-    world.service.set(path);
-    world.target.set(world.place("field.db", NOTES)?);
-    Ok(())
-}
-
-#[given(
-    "a service, and a config that sets max_answer for its address below what its table of notes needs"
-)]
-fn max_answer_for_a_service(world: &World) -> Result<(), String> {
-    let address = service(world, "service.db", &format!("{NOTES}; {MANY_NOTES}"))?;
-    let config = world.config()?;
-    std::fs::create_dir_all(&config).map_err(|err| err.to_string())?;
-    std::fs::write(
-        config.join("config.toml"),
-        format!("[places.\"{address}\"]\nmax_answer = \"20 kB\"\n"),
-    )
-    .map_err(|err| err.to_string())?;
-    world.source.set(address);
-    world.target.set(world.place("field.db", NOTES)?);
-    Ok(())
-}
-
-#[then("the file holds every row of notes")]
-fn file_holds_every_note(world: &World) -> Result<(), String> {
-    let all = "SELECT * FROM notes ORDER BY id";
-    let held = rows_of(&world.target.get().ok_or("no file")?, all)?;
-    let want = rows_of(&world.service.get().ok_or("no service")?, all)?;
-    if held.len() == 3000 && held == want {
-        Ok(())
-    } else {
-        Err(format!("the file holds {} notes", held.len()))
-    }
-}
-
-#[then("each row's hash is the same as when the table is read in one answer")]
-fn hashes_as_in_one_answer(world: &World) -> Result<(), String> {
-    let hashes = |address: &str| -> Result<_, String> {
-        let mut place = HttpSql::open(address);
-        let tables = place.tables().map_err(|err| err.to_string())?;
-        let mut hashes = place.hashes(&tables[0]).map_err(|err| err.to_string())?;
-        hashes.sort();
-        Ok(hashes)
-    };
-    let limited = world.source.get().ok_or("no service")?;
-    let whole = serve(&world.service.get().ok_or("no service")?)?;
-    if hashes(&limited)? != hashes(&whole)? {
-        return Err("the hashes differ".to_owned());
-    }
-    if largest(&limited) <= FEW && largest(&whole) > FEW {
-        Ok(())
-    } else {
-        Err("the table was not read in pages, or fits one answer".to_owned())
-    }
-}
-
-#[then("no answer the service gave is larger than max_answer")]
-fn no_answer_is_larger(world: &World) -> Result<(), String> {
-    match largest(&world.source.get().ok_or("no service")?) {
-        1..=FEW => Ok(()),
-        bytes => Err(format!("the service gave an answer of {bytes} bytes")),
-    }
 }
