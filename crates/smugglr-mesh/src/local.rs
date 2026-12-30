@@ -469,11 +469,14 @@ impl Local {
             format: settings.steering.format(&table.name),
         };
         let now = Moment::read(&now.to_string(), None);
+        // One read before the machine's clock was set back may be later than
+        // now, and rows stamped until then would be missed.
         let mut top = self
             .tops
             .as_ref()
             .and_then(|tops| tops.get(&table.name))
-            .copied();
+            .copied()
+            .filter(|top| Some(*top) <= now);
         let mut seen = Seen::default();
         if let Some(from) = top.map(|top| top.earlier(LATE)) {
             let mut hashes = Hashes::new();
@@ -1481,11 +1484,21 @@ mod tests {
         place: &mut Counted,
         budget: u64,
     ) -> Result<(String, String), Error> {
+        look_2jz_at(node, place, budget, NOON)
+    }
+
+    /// [`look_2jz`] when the machine's clock says `now`.
+    fn look_2jz_at(
+        node: &mut Node,
+        place: &mut Counted,
+        budget: u64,
+        now: u64,
+    ) -> Result<(String, String), Error> {
         node.settings.two_jz_gte = true;
         place.asked.clear();
         let look = node
             .local
-            .changes(place, &node.settings, &SIGN, NOON, budget, |_| 1)?;
+            .changes(place, &node.settings, &SIGN, now, budget, |_| 1)?;
         node.local.keep(&look)?;
         let mut keys: Vec<String> = look.found.iter().map(|e| e.change.key.concat()).collect();
         keys.sort();
@@ -1541,6 +1554,28 @@ mod tests {
         let mut place = counted(&node)?;
         node.local = Local::open(&mut place, &node.settings, "node", NOON)?;
         assert_eq!(look_2jz(&mut node, &mut place, 9)?, said("'1'", "whole"));
+        Ok(())
+    }
+
+    #[test]
+    fn on_2jz_gte_a_clock_set_back_hides_no_row() -> Tried {
+        let mut node = Node::new()?;
+        let mut place = counted(&node)?;
+        let other = Connection::open(&node.path)?;
+        let add = "INSERT INTO notes VALUES (?1, '', ?2)";
+        other.execute(add, ["2", "2026-12-29 13:00:00"])?;
+        let fast = NOON + 3_600;
+        look_2jz_at(&mut node, &mut place, 9, fast)?;
+        // Set right, an hour back: the next look reads the table whole, and
+        // the one after it from ten minutes before what that one read.
+        for (id, at, asked) in [
+            ("3", "2026-12-29 12:00:00", "whole"),
+            ("4", "2026-12-29 12:00:00", "2026-12-29T11:50:00.000Z"),
+        ] {
+            other.execute(add, [id, at])?;
+            let found = look_2jz(&mut node, &mut place, 9)?;
+            assert_eq!(found, (format!("'{id}'"), asked.to_owned()));
+        }
         Ok(())
     }
 

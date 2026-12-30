@@ -539,9 +539,9 @@ A node finds its own changes by reading its database when something was written 
 
 On 2jz-gte these are not found until the node starts again:
 
-- a row removed with `DELETE`. Mark rows as deleted in a column named in `steering`, or use `s50`;
+- a row removed with `DELETE`. Mark a row deleted in a column of its own and move its steering value with it, or use `s50`. `--sync-mode last` in a mesh takes one steering column;
 - a row changed without its steering value moving;
-- a row stamped more than ten minutes before the furthest value read, such as one an import, a restore or a trigger writes with an old date.
+- a row stamped more than ten minutes before the furthest value read, such as one an import, a restore or a trigger writes with an old date, or `smugglr sync` brings from another place. On a node whose database is also synced with another place, use `s50`. A date without a zone is read as UTC, so programs that write local time are hours behind those that write UTC.
 
 A table that a [direct sync](#engine) on 2jz-gte reads whole is read whole here too, each time something was written to the database, and the node names it once:
 
