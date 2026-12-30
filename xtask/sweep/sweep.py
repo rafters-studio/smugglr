@@ -7,7 +7,7 @@ end every key that differs must be named in the record of a node; anything else
 is silent. Also counts false stops and rows that came back.
 
 Usage: sweep.py <binary> <layout> <seed> <base-port> <out-dir>
-Layouts: one, two, later, three (sleepers past the sunset), toomuch, inside.
+Layouts: one, two, later, three (sleepers past the sunset), toomuch, inside, restart.
 ENGINE in the environment names the engine, s50 when not set.
 Prints one JSON line."""
 import json
@@ -27,6 +27,10 @@ rng = random.Random(seed)
 NODES = 5
 SUNSET = int(os.environ.get("SUNSET", "12"))
 LOSS = 0.10
+# In every other run of restart the sleeper is first heard in the middle of the writes. That
+# takes about as long as the sunset, past which a change is dead, so these runs have a longer one.
+late = layout == "restart" and seed % 2 == 0
+GRAVEYARD = SUNSET * 20 if late else SUNSET
 ENGINE = os.environ.get("ENGINE", "s50")
 root = os.path.join(out, f"{layout}-{seed}")
 shutil.rmtree(root, ignore_errors=True)
@@ -86,12 +90,13 @@ class Node:
         peers = [f"127.0.0.1:{proxy_of[(i, j)]}" for j in range(NODES) if j != i]
         extra = "mesh_wire = 1500\n" if layout == "toomuch" else ""
         open(os.path.join(self.dir, "config", "smugglr", "config.toml"), "w").write(
-            f"port = {port_of[i]}\npeers = {json.dumps(peers)}\ngraveyard = {SUNSET}\n"
+            f"port = {port_of[i]}\npeers = {json.dumps(peers)}\ngraveyard = {GRAVEYARD}\n"
             f'steering = "updated_at"\nengine = "{ENGINE}"\n{extra}'
         )
         self.db = os.path.join(self.dir, "n.db")
         c = sqlite3.connect(self.db)
         c.execute("CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT, updated_at TEXT)")
+        c.execute("CREATE TABLE met (id TEXT PRIMARY KEY)")
         c.executemany("INSERT INTO notes VALUES (?,?,?)",
                       [(f"r{k:03}", "base", "2026-01-01T00:00:00.000") for k in range(30)])
         c.commit()
@@ -132,9 +137,32 @@ key = os.path.join(root, "mesh.key")
 subprocess.run([binary, "mesh", "keygen", "--key-file", key], check=True, stdout=subprocess.DEVNULL)
 os.chmod(key, 0o600)
 nodes = [Node(i) for i in range(NODES)]
-for n in nodes:
+for n in nodes[:4] if late else nodes:
     n.start()
 time.sleep(4)
+
+
+def meet(running):
+    """Waits until each has heard every other: what a node makes is owed only to those it has heard."""
+    waited = time.time() + 120
+    turn = 0
+    while time.time() < waited:
+        heard = []
+        for n in running:
+            n.write("INSERT INTO met VALUES (?)", (f"{n.i}-{turn}",))
+            c = sqlite3.connect(n.db, timeout=10)
+            heard.append({r[0].split("-")[0] for r in c.execute("SELECT id FROM met")})
+            c.close()
+        if all(len(h) == len(running) for h in heard):
+            return
+        turn += 1
+        time.sleep(0.5)
+    names = {str(n.i) for n in running}
+    lacking = [f"{n.name} has no row of n{i}" for n, h in zip(running, heard) for i in sorted(names - h)]
+    sys.exit("not all met in 120 s: " + ", ".join(lacking))
+
+
+meet([n for n in nodes if n.p])
 
 clock = {"n": 0}
 deleted, inserted = set(), 0
@@ -168,10 +196,30 @@ def work(awake, count):
         time.sleep(0.05)
 
 
-sleepers = {"one": [4], "two": [3, 4], "later": [3, 4], "three": [2, 3, 4], "toomuch": [4], "inside": [4]}[layout]
-work(nodes, 20)
-time.sleep(2)
-asleep = SUNSET // 2 if layout in ("inside", "toomuch") else SUNSET + 6
+sleepers = {"one": [4], "two": [3, 4], "later": [3, 4], "three": [2, 3, 4], "toomuch": [4], "inside": [4], "restart": [4]}[layout]
+if late:
+    # One is away, so nothing is settled yet and all that comes is owed to the one that joins.
+    nodes[3].stop()
+    c = sqlite3.connect(nodes[0].db, timeout=10)
+    c.executemany("INSERT INTO notes VALUES (?,?,?)", [(f"b{k:04}", "backlog", stamp()) for k in range(1500)])
+    c.commit()
+    c.close()
+    work(nodes[:3], 20)
+    nodes[4].start()
+    joining = time.time() + 20
+    while len(nodes[4].rows()) < 60 and time.time() < joining:
+        time.sleep(0.01)
+    nodes[4].stop()
+    nodes[3].start()
+    # It takes all that was written, which only the one asleep then lacks.
+    joining = time.time() + 60
+    while time.time() < joining and nodes[3].rows() != nodes[0].rows():
+        time.sleep(0.2)
+    time.sleep(2)
+else:
+    work(nodes, 20)
+    time.sleep(2)
+asleep = SUNSET // 2 if layout in ("inside", "toomuch", "restart") else SUNSET + 6
 if layout == "later":
     nodes[3].stop()
     work([n for n in nodes if n.i != 3], 15)
@@ -181,19 +229,29 @@ else:
     for i in sleepers:
         nodes[i].stop()
 awake = [n for n in nodes if n.p]
+# One that was away while the late one was up has not heard it, and owes it nothing yet.
+writing = [n for n in awake if not (late and n.i == 3)]
 started = time.time()
 if layout == "toomuch":
     # More than the wire's line, so the peers answer too much.
     for k in range(60):
         awake[0].write("INSERT INTO notes VALUES (?,?,?)", (f"m{k}", "x" * 40, stamp()))
+if layout == "restart":
+    # Every other node is started again while one sleeps, and hears only those awake.
+    for n in awake:
+        work([m for m in writing if m is not n], 2)
+        n.stop()
+        n.start()
+        time.sleep(1.5)
+        work([n] if n in writing else writing, 3)
 while time.time() - started < asleep:
-    work(awake, 5)
+    work(writing, 5)
     time.sleep(0.5)
 for i in sleepers:
     nodes[i].start()
     if layout == "later":
         time.sleep(3)
-    work(awake, 3)
+    work(writing, 3)
 
 # Quiet, then wait for the mesh to settle or give up.
 deadline = time.time() + max(60, SUNSET * 2)
@@ -254,7 +312,8 @@ if silent and os.environ.get("KEEP"):
             for f in glob.glob(base + "/*/outbox/acks.jsonl"):
                 for l in open(f):
                     v = json.loads(l)
-                    acks.add((v["c"], v["n"]))
+                    if "c" in v:
+                        acks.add((v["c"], v["n"]))
             for f in glob.glob(base + "/*/outbox/0*.jsonl"):
                 for l in open(f):
                     v = json.loads(l)

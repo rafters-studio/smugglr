@@ -68,6 +68,19 @@ run said "done" and exited 0.
   begun with an earlier release before you upgrade: its snapshot has the old
   name, so the second run stops for want of one.
 
+- A `smugglr mesh` node that is started again still owes its changes to a
+  machine that is asleep (#772). From 0.6.1 to 0.6.7 it forgot the peers it had
+  heard, so in a mesh of three or more, what it wrote before the sleeping one
+  woke never reached that one, and no node said so. Two machines were not
+  affected. A node now keeps its peers, with their last addresses, in smugglr's
+  own files, until `smugglr mesh remove` takes one off. The first start of the
+  new version has no such record yet: start it with every machine awake. If a
+  node was started again while a machine slept, compare the databases, or bring
+  the one that slept up to date with stash and retrieve.
+- A peer whose address the system refuses no longer keeps a `smugglr mesh` node
+  from sending to the others (#772). The node took the refusal for a full send
+  buffer, said so in its log, and sent nothing more that moment.
+
 ### Added
 
 - The README says what happens to a value over 2 MB, and what `max_value` does
