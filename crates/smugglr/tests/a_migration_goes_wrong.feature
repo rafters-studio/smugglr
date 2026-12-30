@@ -38,10 +38,10 @@ Feature: that migration goes wrong, and no row is lost
     And she asks what it would do
     Then it says it would stop, and nothing has changed
     When she syncs and says the laptop's copy stays
-    And she writes a migration
+    And she writes a migration that rebuilds a table and its children
     And she carries
     And she carries
-    Then no snapshot was taken, and both hold the laptop's shop
+    Then the tables were rebuilt with no snapshot, and both hold the laptop's shop
     When she writes a migration that fails there, on a row the laptop does not hold
     And she carries
     And she carries
@@ -56,14 +56,32 @@ Feature: that migration goes wrong, and no row is lost
     And she carries
     And she carries
     Then both hold the laptop's shop
-    When she writes a migration that takes a column from a table others reference
+    When migratr runs another on the laptop itself, and she writes one more
     And she carries
-    And a price changes there while she checks
+    And she carries
+    Then it stops, for the snapshot is from after the first, and nothing has changed
+    When she carries once with safe off
+    Then both hold the laptop's shop
+    When she writes a migration that rebuilds a table and leaves its columns as they were
+    And she carries
+    And its file is changed once the laptop has run it
+    And she carries
+    Then it stops and names the file it lacks, and nothing has changed
+    When the file is as it was, and a price changes there while she checks
     And she carries
     Then it stops and names the row, and nothing has changed
+    When that price is as it was, and an album is added there
+    And she carries
+    Then it stops and names the album added, and nothing has changed
+    When that album goes again, and another is deleted there
+    And she carries
+    Then it stops and names the album deleted, and nothing has changed
     When somebody runs a migration there that the laptop has not
     And she carries
     Then it stops and names the version, and nothing has changed
+    When what ran there has the version of one of hers, and other contents
+    And she carries
+    Then it stops and names that version, and nothing has changed
 
     Examples:
       | place         |

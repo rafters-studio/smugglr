@@ -46,7 +46,11 @@ const OPEN: &str = r#"{"up": [
         {"name": "artist_id", "type": "TEXT",
          "references": {"table": "artist", "column": "id", "on_delete": "CASCADE"}},
         {"name": "paid", "type": "REAL"}]}]}"#;
-const TITLES: &str = r#"{"up": [{"op": "create_index", "name": "by_title", "table": "album", "columns": ["title"]}]}"#;
+/// An index and a trigger, which a rebuild has to bring back.
+const TITLES: &str = r#"{"up": [
+    {"op": "create_index", "name": "by_title", "table": "album", "columns": ["title"]},
+    {"op": "raw_sql", "up": "CREATE TRIGGER free AFTER UPDATE ON album WHEN NEW.price < 0 BEGIN DELETE FROM sale; END",
+        "down": "DROP TRIGGER free"}]}"#;
 
 /// The shop's tables as somebody wrote them by hand.
 pub(crate) const BY_HAND: &str = "CREATE TABLE artist (id TEXT PRIMARY KEY, name TEXT NOT NULL, code TEXT UNIQUE);
@@ -56,7 +60,8 @@ pub(crate) const BY_HAND: &str = "CREATE TABLE artist (id TEXT PRIMARY KEY, name
         role TEXT);
     CREATE TABLE sale (id INTEGER PRIMARY KEY, artist_id TEXT REFERENCES artist (id) ON DELETE CASCADE,
         paid REAL);
-    CREATE INDEX by_title ON album (title);";
+    CREATE INDEX by_title ON album (title);
+    CREATE TRIGGER free AFTER UPDATE ON album WHEN NEW.price < 0 BEGIN DELETE FROM sale; END;";
 
 /// No album has a barcode, so a rebuild that only takes its UNIQUE away leaves
 /// every row's hash as it was.
@@ -74,11 +79,11 @@ pub(crate) const VISITS: &str =
 const D1S_OWN: &str = "CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID;";
 
 /// A migration that leaves `album` with its columns as they were.
-const BARCODE_ANEW: &str = r#"{"up": [
+pub(crate) const BARCODE_ANEW: &str = r#"{"up": [
     {"op": "drop_column", "table": "album", "column": {"name": "barcode", "type": "INTEGER", "unique": true}},
     {"op": "add_column", "table": "album", "column": {"name": "barcode", "type": "INTEGER"}}]}"#;
 /// One that every other table references.
-const NO_CODE: &str = r#"{"up": [{"op": "drop_column", "table": "artist",
+pub(crate) const NO_CODE: &str = r#"{"up": [{"op": "drop_column", "table": "artist",
     "column": {"name": "code", "type": "TEXT", "unique": true}}]}"#;
 
 const TABLES: [&str; 4] = ["artist", "album", "credit", "sale"];
@@ -567,6 +572,13 @@ fn it_shows_the_places(world: &World, carrying: &Carrying) -> Result<(), String>
     carrying.unchanged()
 }
 
+/// The indexes, triggers and views of the file at `path`, as (name, table).
+fn beside(path: &str) -> Result<Vec<Vec<String>>, String> {
+    let sql = "SELECT name, tbl_name FROM sqlite_schema WHERE type != 'table' AND sql IS NOT NULL \
+         ORDER BY name";
+    rows_of(path, sql)
+}
+
 /// Both sides hold what the laptop held before smugglr last ran, `sales` of
 /// them sales, their ledgers are the same, and the snapshot is gone.
 pub(crate) fn as_the_laptop(
@@ -583,6 +595,12 @@ pub(crate) fn as_the_laptop(
         return Err(format!("the sales are {:?}", want[3]));
     }
     both_hold(carrying, &want)?;
+    let (here, there) = (beside(&laptop)?, beside(&carrying.there()?)?);
+    if here != there {
+        return Err(format!(
+            "the laptop has {here:?}, and there it is {there:?}"
+        ));
+    }
     same_ledger(carrying, count, visits)?;
     if snapshot_path(world)?.exists() {
         return Err("the snapshot is still there".to_owned());
@@ -638,10 +656,33 @@ fn it_shows_the_drops(world: &World, carrying: &Carrying) -> Result<(), String> 
             r#"CREATE TABLE "sale" ("id" INTEGER, "artist_id" TEXT REFERENCES "artist" ("id") ON DELETE CASCADE, "paid" REAL, PRIMARY KEY ("id"))"#,
             r#"CREATE TABLE "album" ("id" TEXT, "artist_id" TEXT REFERENCES "artist" ("id") ON DELETE CASCADE, "title" TEXT, "price" REAL, "cover" BLOB, "pressed" INTEGER, "barcode" INTEGER, PRIMARY KEY ("id"))"#,
             r#"CREATE INDEX "by_title" ON "album" ("title")"#,
+            "CREATE TRIGGER free AFTER UPDATE ON album WHEN NEW.price < 0 BEGIN DELETE FROM sale; END",
         ],
         &["20261202000000"],
     )?;
     carrying.unchanged()
+}
+
+#[when("another table there has taken the name of an index")]
+fn the_name_is_taken(carrying: &Carrying) -> Result<(), String> {
+    let sql = "DROP INDEX by_title; CREATE INDEX by_title ON visit (n)";
+    sql_on(&carrying.there()?, sql)
+}
+
+#[then("it says the name is taken, and no table there was dropped")]
+fn it_says_the_name(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let (code, said) = printed(world)?;
+    if code == Some(4) && said.contains("index by_title already exists") {
+        carrying.unchanged()
+    } else {
+        Err(format!("smugglr exited {code:?}, printing {said}"))
+    }
+}
+
+#[when("the name is free again")]
+fn the_name_is_free(carrying: &Carrying) -> Result<(), String> {
+    let sql = "DROP INDEX by_title; CREATE INDEX by_title ON album (title)";
+    sql_on(&carrying.there()?, sql)
 }
 
 /// smugglr rebuilt `names` there, and ended in step with `lines`.

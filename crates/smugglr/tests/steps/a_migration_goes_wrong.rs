@@ -10,9 +10,9 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::a_migration_carried::{
-    ADD_TAG, BY_HAND, Carrying, FIRST, TAG, VISITS, a_laptop, as_the_laptop, configure, exec,
-    exec_there, ledger, migrations, migratr, place_address, printed, record, said, said_json, shop,
-    snapshot_path, tables, write,
+    ADD_TAG, BARCODE_ANEW, BY_HAND, Carrying, FIRST, NO_CODE, TAG, VISITS, a_laptop, as_the_laptop,
+    configure, exec, exec_there, ledger, migrations, migratr, place_address, printed, record, said,
+    said_json, shop, snapshot_path, tables, write,
 };
 use crate::setup::{World, rows_of, sql_on};
 use crate::week_of_selling::waits;
@@ -213,20 +213,19 @@ fn it_would_stop(world: &World, carrying: &Carrying) -> Result<(), String> {
     carrying.unchanged()
 }
 
-#[when("she writes a migration")]
-fn she_writes_a_migration(world: &World) -> Result<(), String> {
-    write(
-        world,
-        "20261103000000_genre.json",
-        &add_column("album", "genre"),
-    )
+#[when("she writes a migration that rebuilds a table and its children")]
+fn she_rebuilds_the_artists(world: &World) -> Result<(), String> {
+    write(world, "20261103000000_no_code.json", NO_CODE)
 }
 
-#[then("no snapshot was taken, and both hold the laptop's shop")]
+/// The sale has an INTEGER PRIMARY KEY, and is a child of the table rebuilt.
+#[then("the tables were rebuilt with no snapshot, and both hold the laptop's shop")]
 fn no_snapshot_was_taken(world: &World, carrying: &Carrying) -> Result<(), String> {
     // One left behind would stop the next migration, at the row added there.
     let record = record(carrying, "done", "", &tables(&[]));
-    said(world, 0, &format!("in step\n{record}"))?;
+    let first = "Rebuilding album, artist, credit, sale on there: the app must not write to it until \
+         this run is done.\n";
+    said(world, 0, &format!("{first}in step\n{record}"))?;
     both_hold_the_laptops(world, carrying)
 }
 
@@ -277,12 +276,27 @@ fn migratr_runs_it(world: &World, carrying: &Carrying) -> Result<(), String> {
 
 #[then("it stops for want of a snapshot, and nothing has changed")]
 fn it_wants_a_snapshot(world: &World, carrying: &Carrying) -> Result<(), String> {
+    no_snapshot_before(world, carrying, "20261105000000")
+}
+
+/// The snapshot smugglr took for the later one already holds the first.
+#[then("it stops, for the snapshot is from after the first, and nothing has changed")]
+fn it_wants_an_older_snapshot(world: &World, carrying: &Carrying) -> Result<(), String> {
+    if !snapshot_path(world)?.exists() {
+        return Err("there is no snapshot".to_owned());
+    }
+    no_snapshot_before(world, carrying, "20261106000000")
+}
+
+fn no_snapshot_before(world: &World, carrying: &Carrying, version: &str) -> Result<(), String> {
     said(
         world,
         3,
-        "Migration 20261105000000 ran on the local database with no verified snapshot from before it, \
+        &format!(
+            "Migration {version} ran on the local database with no verified snapshot from before it, \
          so nothing changed on the place. Either migratr down and run smugglr again, or set safe to \
-         false under [migratr].\n",
+         false under [migratr].\n"
+        ),
     )?;
     carrying.unchanged()
 }
@@ -290,6 +304,85 @@ fn it_wants_a_snapshot(world: &World, carrying: &Carrying) -> Result<(), String>
 #[when("migratr takes it down again")]
 fn migratr_takes_it_down(world: &World, carrying: &Carrying) -> Result<(), String> {
     migratr(world, &carrying.laptop()?, false).map(drop)
+}
+
+/// The first changes no shape, so the places are in step for the second.
+#[when("migratr runs another on the laptop itself, and she writes one more")]
+fn migratr_runs_another(world: &World, carrying: &Carrying) -> Result<(), String> {
+    let caps = json!({"up": [{"op": "raw_sql", "up": "UPDATE credit SET role = lower(role)"}]});
+    write(world, "20261106000000_lower.json", &caps.to_string())?;
+    migratr(world, &carrying.laptop()?, true)?;
+    write(
+        world,
+        "20261107000000_sleeve.json",
+        &add_column("album", "sleeve"),
+    )
+}
+
+#[when("she carries once with safe off")]
+fn she_carries_without_safe(world: &World, carrying: &Carrying) -> Result<(), String> {
+    configure(world, "", false)?;
+    carrying.run(world, &["--migratr"])?;
+    configure(world, "", true)
+}
+
+const ANEW: &str = "20261201000000_barcode_anew.json";
+
+#[when("its file is changed once the laptop has run it")]
+fn its_file_is_changed(world: &World) -> Result<(), String> {
+    write(
+        world,
+        ANEW,
+        &BARCODE_ANEW.replace("INTEGER\"}}]", "TEXT\"}}]"),
+    )
+}
+
+#[then("it stops and names the file it lacks, and nothing has changed")]
+fn it_names_the_file(world: &World, carrying: &Carrying) -> Result<(), String> {
+    said(
+        world,
+        3,
+        "migration 20261201000000 in the local ledger has no file with its checksum in \
+         ./migrations. Nothing changed.\n",
+    )?;
+    carrying.unchanged()
+}
+
+#[when("the file is as it was, and a price changes there while she checks")]
+fn the_file_is_as_it_was(world: &World, carrying: &Carrying) -> Result<(), String> {
+    write(world, ANEW, BARCODE_ANEW)?;
+    price(&carrying.there()?, "23")
+}
+
+#[when("that price is as it was, and an album is added there")]
+fn an_album_is_added(carrying: &Carrying) -> Result<(), String> {
+    let [was, _] = prices(carrying)?;
+    let was = was.trim_start_matches("Real(").trim_end_matches(')');
+    price(&carrying.there()?, was)?;
+    sql_on(
+        &carrying.there()?,
+        "INSERT INTO album (id, title) VALUES ('debut', 'Debut')",
+    )
+}
+
+#[then("it stops and names the album added, and nothing has changed")]
+fn it_names_the_added(world: &World, carrying: &Carrying) -> Result<(), String> {
+    said(world, 3, &MOVED.replace("pastel", "debut"))?;
+    carrying.unchanged()
+}
+
+#[when("that album goes again, and another is deleted there")]
+fn an_album_is_deleted(carrying: &Carrying) -> Result<(), String> {
+    sql_on(
+        &carrying.there()?,
+        "DELETE FROM album WHERE id IN ('debut', 'post')",
+    )
+}
+
+#[then("it stops and names the album deleted, and nothing has changed")]
+fn it_names_the_deleted(world: &World, carrying: &Carrying) -> Result<(), String> {
+    said(world, 3, &MOVED.replace("pastel", "post"))?;
+    carrying.unchanged()
 }
 
 #[when("somebody runs a migration there that the laptop has not")]
@@ -301,14 +394,34 @@ fn somebody_else_migrates(carrying: &Carrying) -> Result<(), String> {
     )
 }
 
+#[when("what ran there has the version of one of hers, and other contents")]
+fn another_under_her_version(carrying: &Carrying) -> Result<(), String> {
+    sql_on(
+        &carrying.there()?,
+        "UPDATE _migratr_migrations SET version = 20261201000000, name = 'barcode_anew' \
+         WHERE version = 20270101000000",
+    )
+}
+
 #[then("it stops and names the version, and nothing has changed")]
 fn it_names_the_version(world: &World, carrying: &Carrying) -> Result<(), String> {
+    not_hers(world, carrying, "20270101000000")
+}
+
+#[then("it stops and names that version, and nothing has changed")]
+fn it_names_that_version(world: &World, carrying: &Carrying) -> Result<(), String> {
+    not_hers(world, carrying, "20261201000000")
+}
+
+fn not_hers(world: &World, carrying: &Carrying, version: &str) -> Result<(), String> {
     said(
         world,
         3,
-        "migration 20270101000000 is in the ledger of there and has not run on the local database \
+        &format!(
+            "migration {version} is in the ledger of there and has not run on the local database \
          with the same checksum. Only one thing fixes it: migratr up on the local database, with \
-         that migration's file. Nothing changed.\n",
+         that migration's file. Nothing changed.\n"
+        ),
     )?;
     carrying.unchanged()
 }
