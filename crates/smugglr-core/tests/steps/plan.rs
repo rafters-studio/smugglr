@@ -1,18 +1,16 @@
 //! Steps for the plan and the record: two places simulated in memory, synced
 //! by the same `plan` the CLI runs, each write applied with the other side's
 //! copy, and the record made from the plans by the same `record::table`.
-//! Tables are set aside by the same `Ignore` the CLI runs, and under
-//! `--sync-mode last` steering values are read and tables lacking a steering
+//! Under `--sync-mode last` steering values are read and tables lacking a steering
 //! column refused by the same `Steering` and `plan_steered`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::fixture;
 use rstest_bdd::Slot;
 use rstest_bdd_macros::{ScenarioState, given, then, when};
 use serde_json::Value;
 use smugglr_core::change::Op;
-use smugglr_core::ignore::Ignore;
 use smugglr_core::plan::{
     Hashes, Plan, Side, Steered, SyncMode, changed_in_both, not_read_back, plan_steered,
 };
@@ -37,10 +35,6 @@ pub(crate) struct Pair {
     watched: Slot<(String, Vec<String>)>,
     /// The target keeps each written row with its text upper-cased.
     alters: Slot<bool>,
-    /// Both places as they were before the last run.
-    pub(crate) before: Slot<(Tables, Tables)>,
-    /// The config's ignore list.
-    pub(crate) ignore: Slot<Vec<String>>,
     /// Tables whose database hands out their keys.
     self_keyed: Slot<Vec<String>>,
     /// Each table's column names; a table not here has [`COLUMNS`].
@@ -147,13 +141,9 @@ pub(crate) fn run(pair: &Pair, mode: SyncMode) -> Result<(), String> {
     let mut target = pair.target.take().ok_or("no target")?;
     let mut memory = pair.memory.take().unwrap_or_default();
     let alters = pair.alters.get().unwrap_or(false);
-    pair.before.set((source.clone(), target.clone()));
     let mut tables = BTreeMap::new();
     let empty = Rows::new();
-    let ignore = Ignore::new(pair.ignore.get().unwrap_or_default());
-    let (names, mut ignored) = ignore.split(source.keys().cloned().collect(), String::as_str);
-    let (_, ignored_there) = ignore.split(target.keys().cloned().collect(), String::as_str);
-    ignored.extend(ignored_there);
+    let names: Vec<String> = source.keys().cloned().collect();
     let self_keyed = pair.self_keyed.get().unwrap_or_default();
     if let Some(refusal) = refusal(pair, mode, &names, &self_keyed) {
         pair.refused.set(refusal);
@@ -226,7 +216,7 @@ pub(crate) fn run(pair: &Pair, mode: SyncMode) -> Result<(), String> {
     }
     // These steps simulate the plan and the record, not a first sync's
     // weigh; that runs end to end in the smugglr crate.
-    let mut record = Record::new(tables, ignored, false, None);
+    let mut record = Record::new(tables, BTreeSet::new(), false, None);
     record.self_keyed = self_keyed
         .iter()
         .filter(|name| !record::self_keyed_stops(mode) && record.tables.contains_key(*name))
@@ -268,16 +258,6 @@ pub(crate) fn change(
 
 pub(crate) fn watch(pair: &Pair, table: &str, id: &str) {
     pair.watched.set((table.to_owned(), key(id)));
-}
-
-#[when("the agent runs smugglr sync on them")]
-fn agent_syncs(pair: &Pair) -> Result<(), String> {
-    run(pair, SyncMode::Stop)
-}
-
-#[when("the agent runs smugglr sync on them with --json")]
-fn agent_syncs_json(pair: &Pair) -> Result<(), String> {
-    run(pair, SyncMode::Stop)
 }
 
 /// The watched row in the source and in the target.

@@ -11,15 +11,6 @@ fn agent_syncs(world: &World) -> Result<(), String> {
 
 const LINE_ITEMS: &str = "CREATE TABLE line_items (id TEXT PRIMARY KEY, qty INTEGER)";
 
-#[given("two places")]
-fn two_places(world: &World) -> Result<(), String> {
-    world
-        .source
-        .set(world.place("source.db", &format!("{NOTES}; {THREE_NOTES}"))?);
-    world.target.set(world.place("target.db", NOTES)?);
-    Ok(())
-}
-
 #[given("the smugglr CLI")]
 fn the_cli(world: &World) -> Result<(), String> {
     world.folder().map(|_| ())
