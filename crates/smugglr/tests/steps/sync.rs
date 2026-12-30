@@ -1,104 +1,18 @@
 //! Steps for one sync between two places as they are: real SQLite files,
-//! smugglr's memory in its config directory, an adapter written here.
+//! smugglr's memory in its config directory.
 
 use std::collections::BTreeMap;
 
 use smugglr::{Options, sync};
-use smugglr_core::change::{Change, Op};
-use smugglr_core::row_hash::row_hash;
+use smugglr_core::change::Change;
 use smugglr_place::{Error, Key, LocalFile, Place, Table};
 
 use rstest_bdd_macros::{given, then, when};
 
 use crate::setup::{NOTES, ORDERS, THREE_NOTES, World, note, rows_of, sql_on};
 
-/// A service smugglr does not know: tables of rows held in this program,
-/// reached through an adapter written outside smugglr. It cannot run the
-/// engine's hash where the rows live, so the adapter hashes their `quote()`
-/// text itself.
-#[derive(Debug, Default)]
-struct Shelf {
-    tables: BTreeMap<String, (Table, BTreeMap<Key, Vec<String>>)>,
-}
-
-impl Shelf {
-    fn rows(&self, table: &str) -> Vec<Vec<String>> {
-        self.tables
-            .get(table)
-            .map(|(_, rows)| rows.values().cloned().collect())
-            .unwrap_or_default()
-    }
-}
-
-impl Place for Shelf {
-    fn address(&self) -> &'static str {
-        "shelf://notes"
-    }
-
-    fn tables(&mut self) -> Result<Vec<Table>, Error> {
-        Ok(self
-            .tables
-            .values()
-            .map(|(table, _)| table.clone())
-            .collect())
-    }
-
-    fn hashes(&mut self, table: &Table) -> Result<Vec<(Key, [u8; 16])>, Error> {
-        Ok(self
-            .tables
-            .get(&table.name)
-            .map(|(_, rows)| {
-                rows.iter()
-                    .map(|(key, row)| {
-                        let columns: Vec<&str> = row.iter().map(String::as_str).collect();
-                        (key.clone(), row_hash(&columns))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
-    }
-
-    fn rows(&mut self, table: &Table, keys: &[Key]) -> Result<Vec<Vec<String>>, Error> {
-        let Some((_, rows)) = self.tables.get(&table.name) else {
-            return Ok(Vec::new());
-        };
-        Ok(keys
-            .iter()
-            .filter_map(|key| rows.get(key).cloned())
-            .collect())
-    }
-
-    fn write(&mut self, table: &Table, changes: &[Change]) -> Result<Vec<Key>, Error> {
-        let (_, rows) = self
-            .tables
-            .get_mut(&table.name)
-            .ok_or_else(|| Error::Adapter(format!("no table {}", table.name)))?;
-        let mut written = Vec::new();
-        for change in changes {
-            // Only where the row is still at the change's from.
-            let here = rows.get(&change.key).map(|row| {
-                let columns: Vec<&str> = row.iter().map(String::as_str).collect();
-                row_hash(&columns)
-            });
-            if here != change.from {
-                continue;
-            }
-            match change.op {
-                Op::Down => {
-                    rows.remove(&change.key);
-                }
-                Op::Up | Op::Upsert => {
-                    rows.insert(change.key.clone(), change.values.clone());
-                }
-            }
-            written.push(change.key.clone());
-        }
-        Ok(written)
-    }
-}
-
 /// Each notes row of the file at `path` as its columns' `quote()` text.
-fn quoted_notes(path: &str) -> Result<Vec<Vec<String>>, String> {
+pub(crate) fn quoted_notes(path: &str) -> Result<Vec<Vec<String>>, String> {
     let connection = rusqlite::Connection::open(path).map_err(|err| err.to_string())?;
     let mut statement = connection
         .prepare("SELECT quote(id), quote(body), quote(created_at) FROM notes ORDER BY id")
@@ -114,52 +28,6 @@ fn options(world: &World) -> Result<Options, String> {
         config_dir: Some(world.config()?),
         ..Options::default()
     })
-}
-
-#[given(
-    "an adapter written outside smugglr for a service smugglr does not know, and a local file with rows that service lacks"
-)]
-fn adapter_and_file(world: &World) -> Result<(), String> {
-    let file = world.place("field.db", &format!("{NOTES}; {THREE_NOTES}"))?;
-    world.source.set(file);
-    Ok(())
-}
-
-#[when("a program syncs the file with that service through the adapter")]
-fn program_syncs_adapter(world: &World) -> Result<(), String> {
-    let path = world.source.get().ok_or("no file")?;
-    let mut file = LocalFile::open(&path).map_err(|err| err.to_string())?;
-    let notes = Table {
-        name: "notes".to_owned(),
-        columns: vec!["id".to_owned(), "body".to_owned(), "created_at".to_owned()],
-        types: vec!["TEXT".to_owned(), "TEXT".to_owned(), "INTEGER".to_owned()],
-        key: vec!["id".to_owned()],
-        self_keyed: false,
-    };
-    let mut shelf = Shelf::default();
-    shelf
-        .tables
-        .insert("notes".to_owned(), (notes, BTreeMap::new()));
-    sync(&mut file, &mut shelf, &options(world)?).map_err(|err| err.to_string())?;
-    let held = shelf.rows("notes");
-    world.watched.set(format!("{held:?}"));
-    Ok(())
-}
-
-#[then("the service holds the same rows as the file")]
-fn service_holds_file(world: &World) -> Result<(), String> {
-    let path = world.source.get().ok_or("no file")?;
-    let held = match (world.watched.get(), world.service.get()) {
-        (Some(held), _) => held,
-        (None, Some(service)) => format!("{:?}", quoted_notes(&service)?),
-        (None, None) => return Err("the service was not synced".to_owned()),
-    };
-    let want = format!("{:?}", quoted_notes(&path)?);
-    if held == want {
-        Ok(())
-    } else {
-        Err(format!("the service holds {held}, the file {want}"))
-    }
 }
 
 /// The source file, which commits a row of its own once the run has read

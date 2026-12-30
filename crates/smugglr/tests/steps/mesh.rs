@@ -216,13 +216,8 @@ impl Front {
         Ok(index)
     }
 
-    /// Whether the scenario runs mesh nodes.
-    pub(crate) fn runs_mesh_nodes(&self) -> bool {
-        self.nodes.get().is_some()
-    }
-
     /// Waits for the woken node to hold what changed while it slept.
-    pub(crate) fn sleeper_holds_what_changed(&self) -> Result<(), String> {
+    fn sleeper_holds_what_changed(&self) -> Result<(), String> {
         self.holds(2, "s0", "while asleep")?;
         self.holds(2, "s1", "while asleep")
     }
@@ -2114,4 +2109,9 @@ fn a_change_over_a_receivers_part_cap_releases_its_maker() -> Result<(), String>
             now - released
         )),
     }
+}
+
+#[then("it holds the same rows as the others")]
+fn it_holds_the_same(front: &Front) -> Result<(), String> {
+    front.sleeper_holds_what_changed()
 }

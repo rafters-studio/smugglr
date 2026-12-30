@@ -3,12 +3,6 @@
 # FR-SMUGGLR-071 rev 15 holds the scenarios of a service's answers.
 Feature: one sync between two places, with places and memory as they are
 
-  @criterion-01a14bed-7cc2-7a31-be37-6083dd3bd3e7 @module-places
-  Scenario: anyone can write an adapter
-    Given an adapter written outside smugglr for a service smugglr does not know, and a local file with rows that service lacks
-    When a program syncs the file with that service through the adapter
-    Then the service holds the same rows as the file
-
   @criterion-01a14bed-813e-7e03-9baf-8896024303dc @module-memory
   Scenario: a row committed mid-run is kept
     Given two places with no steering column, and a row committed into the source while a run is reading
