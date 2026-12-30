@@ -285,16 +285,21 @@ fn say_if_past_sunset(settings: &Settings, ran: &str, place: &str) -> Result<boo
     Ok(true)
 }
 
-/// The node's outbox, owing nothing to a node taken off the mesh: each
-/// segment keeps the targets it was written with.
+/// The node's outbox, owing nothing to a node taken off the mesh, and what it
+/// holds to each of `peers`: each segment keeps the targets it was written
+/// with.
 fn open_outbox(
     settings: &Settings,
     folder: &str,
     removed: &BTreeSet<String>,
+    peers: &BTreeSet<String>,
 ) -> Result<Outbox, Error> {
     let mut outbox = Outbox::open(settings.store.clone(), &format!("{folder}/outbox"), now())?;
     for node in removed {
         outbox.remove_target(node);
+    }
+    for peer in peers {
+        outbox.heard(peer);
     }
     Ok(outbox)
 }
@@ -315,6 +320,22 @@ fn removed_nodes(settings: &Settings, file: &str) -> Result<BTreeSet<String>, Er
         .read(file)?
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default())
+}
+
+/// The peers the node had heard when it last ran, each with its last address,
+/// less those a person has taken off the mesh.
+fn known_peers(
+    settings: &Settings,
+    file: &str,
+    removed: &BTreeSet<String>,
+) -> Result<HashMap<String, SocketAddr>, Error> {
+    let mut known: HashMap<String, SocketAddr> = settings
+        .store
+        .read(file)?
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    known.retain(|peer, _| !removed.contains(peer) && *peer != settings.node);
+    Ok(known)
 }
 
 /// What a node is doing about stashes.
@@ -467,8 +488,13 @@ struct Node<'a> {
     sending: Sending,
     /// The changes it assembles from their parts.
     receiving: Receiving,
-    /// The nodes it has heard.
+    /// The nodes it has heard, now or before it was started again, less those
+    /// taken off the mesh: each is owed its changes, asleep or not.
     peers: BTreeSet<String>,
+    /// Where it keeps them, with their addresses, and whether they have
+    /// changed since.
+    peers_file: String,
+    peers_unsaved: bool,
     /// How each peer has been acknowledging this node's changes.
     timing: HashMap<String, Timing>,
     /// Datagrams sent lately, and of them resends.
@@ -570,7 +596,10 @@ impl<'a> Node<'a> {
         let removed_file = format!("{folder}/removed.json");
         let removed = removed_nodes(settings, &removed_file)?;
         let local = Local::open(place, settings, &folder, now())?;
-        let outbox = open_outbox(settings, &folder, &removed)?;
+        let peers_file = format!("{folder}/peers.json");
+        let addresses = known_peers(settings, &peers_file, &removed)?;
+        let peers = addresses.keys().cloned().collect();
+        let outbox = open_outbox(settings, &folder, &removed, &peers)?;
         Ok(Self {
             settings,
             socket,
@@ -581,12 +610,14 @@ impl<'a> Node<'a> {
             outbox,
             sending: Sending::default(),
             receiving: Receiving::new(limit(place, settings).0),
-            peers: BTreeSet::new(),
+            peers,
+            peers_file,
+            peers_unsaved: false,
             timing: HashMap::new(),
             sent: std::cell::Cell::new(0),
             resent: std::cell::Cell::new(0),
             counted: Instant::now(),
-            addresses: HashMap::new(),
+            addresses,
             heard_at: HashMap::new(),
             start: OsRng.next_u64(),
             joining_until: Instant::now() + JOIN,
@@ -672,6 +703,13 @@ impl Node<'_> {
             self.arrived_joining.append(&mut batch);
             self.say_wazzup();
             return Ok(());
+        }
+        // Before a change is owed or let go: a peer not kept here would never
+        // be owed what is written after the node is next started.
+        if self.peers_unsaved {
+            let peers = serde_json::json!(self.addresses).to_string();
+            self.settings.store.replace(&self.peers_file, &peers)?;
+            self.peers_unsaved = false;
         }
         batch.append(&mut self.arrived_joining);
         if self.stashes.on_its_way() {
@@ -1525,6 +1563,8 @@ impl Node<'_> {
         }
         self.outbox.remove_target(node);
         self.peers.remove(node);
+        self.addresses.remove(node);
+        self.peers_unsaved = true;
         self.silent.remove(node);
         self.save_removed();
         println!("smugglr mesh: {node} is taken off the mesh; nothing more is owed to it");
@@ -1600,9 +1640,14 @@ impl Node<'_> {
             self.removed.remove(sender);
             self.save_removed();
         }
-        self.heard_at.insert(sender.to_owned(), Instant::now());
+        let first = self
+            .heard_at
+            .insert(sender.to_owned(), Instant::now())
+            .is_none();
         let moved = self.addresses.insert(sender.to_owned(), from) != Some(from);
-        if moved && matches!(message, Message::Announce { .. } | Message::Wazzup { .. }) {
+        self.peers_unsaved |= moved;
+        if (first || moved) && matches!(message, Message::Announce { .. } | Message::Wazzup { .. })
+        {
             // A peer heard for the first time, or at a new address, hears
             // this node back, so each knows the other.
             let _ = self.send(
@@ -2634,6 +2679,50 @@ mod tests {
         assert!(node.outbox.bytes() > settings.backpressure / 2);
         node.look(&mut place)?;
         assert!(node.outbox.unsent() > 900, "{}", node.outbox.unsent());
+        Ok(())
+    }
+
+    /// One turn of `node`, past the wait for its name.
+    fn turn(node: &mut Node, place: &mut LocalFile) -> Tried {
+        node.joining_until = Instant::now();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        Ok(node.turn(place, &rx)?)
+    }
+
+    /// #772: it forgot who slept while it was started again, and never owed
+    /// them what it wrote next.
+    #[test]
+    fn a_node_started_again_owes_its_changes_to_a_peer_not_heard_since() -> Tried {
+        let (mut place, settings, _) = made("started-again", 6_000_000)?;
+        let named = || Arc::new(Mutex::new(Vec::new()));
+        let mut node = Node::new(&mut place, &settings, named())?;
+        assert!(node.peers.is_empty(), "nobody is known at first");
+        let awake = Peer::heard(&mut node, "a")?;
+        node.outbox.add(&[change(1)], &node.peers)?;
+        let asleep = Peer::heard(&mut node, "b")?;
+        turn(&mut node, &mut place)?;
+        asleep.got(1)?;
+        drop(node);
+
+        let mut node = Node::new(&mut place, &settings, named())?;
+        node.outbox.add(&[change(2)], &node.peers)?;
+        node.send_due()?;
+        // At its own address: a network may refuse a broadcast.
+        assert_eq!(asleep.got(2)?, [(1, false), (2, false)]);
+        awake.acks(&mut node, 1..=2)?;
+        node.outbox.prune(0)?;
+        assert!(node.outbox.owes(&[1; 32], "b") && node.outbox.owes(&[2; 32], "b"));
+
+        // Taken off the mesh, it stays off when the node starts again.
+        let remove = Message::Remove {
+            sender: "smugglr mesh remove".to_owned(),
+            node: "b".to_owned(),
+        };
+        node.hear(remove, awake.1.local_addr()?, &mut Vec::new());
+        turn(&mut node, &mut place)?;
+        drop(node);
+        let node = Node::new(&mut place, &settings, named())?;
+        assert_eq!(node.peers, BTreeSet::from(["a".to_owned()]));
         Ok(())
     }
 }

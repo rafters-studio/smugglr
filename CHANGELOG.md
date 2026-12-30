@@ -34,6 +34,16 @@ run said "done" and exited 0.
   refuses as overloaded is asked again after 10 seconds, three times, and then
   the run stops with D1's own words.
 
+- A `smugglr mesh` node that is started again still owes its changes to a
+  machine that is asleep (#772). From 0.6.1 to 0.6.7 it forgot the peers it had
+  heard, so in a mesh of three or more, what it wrote before the sleeping one
+  woke never reached that one, and no node said so. Two machines were not
+  affected. A node now keeps its peers, with their last addresses, in smugglr's
+  own files, until `smugglr mesh remove` takes one off. The first start of the
+  new version has no such record yet: start it with every machine awake. If a
+  node was started again while a machine slept, compare the databases, or bring
+  the one that slept up to date with stash and retrieve.
+
 ### Added
 
 - The README says what happens to a value over 2 MB, and what `max_value` does
