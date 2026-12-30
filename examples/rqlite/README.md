@@ -20,8 +20,10 @@ smugglr sync shop.db rqlite://db.example.com:4001
 run, and smugglr neither prints it nor saves it. A cluster that asks for none
 needs none set. A node without TLS is `rqlite://127.0.0.1:4001?tls=0`.
 
-Any node of the cluster will do: each read is answered by the leader, with
-every write made before it.
+Pick one node, or one host name for the cluster, and use it every time: each
+read is answered by the leader, with every write made before it, whichever node
+you name. smugglr knows a database by its address, so under another one the next
+run is a first sync, which sees no deletes and brings deleted rows back.
 
 ## Test it
 

@@ -130,7 +130,7 @@ smugglr sync: done
 | `d1://<database-name>` | a Cloudflare D1 database | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
 | `libsql://<host>` | a libSQL database: Turso, Bunny Database or a server of your own | `LIBSQL_AUTH_TOKEN` |
 | `libsql://<host>:<port>?tls=0` | a libSQL server without TLS | `LIBSQL_AUTH_TOKEN`, when it is set |
-| `rqlite://<host>:<port>` | an rqlite database, at any of its nodes | `RQLITE_AUTH`, as `name:password`, when it is set |
+| `rqlite://<host>:<port>` | an rqlite database, by one of its nodes, the same one every time | `RQLITE_AUTH`, as `name:password`, when it is set |
 | `rqlite://<host>:<port>?tls=0` | an rqlite node without TLS | the same |
 
 The D1 token needs D1 edit permission. A missing variable is refused by name, exit 2.
@@ -144,6 +144,8 @@ auth_var = "TURSO_TOKEN"
 [places."libsql://shop-ada.lite.bunnydb.net"]
 auth_var = "BUNNY_TOKEN"
 ```
+
+smugglr remembers a database by its address. Another node of the same rqlite cluster is another address, so the next run there is a first sync, which sees no deletes and brings deleted rows back. A server with TLS needs a certificate from a public authority; one signed by your own is refused.
 
 `examples/libsql` is a shop kept in step with a libSQL database, and `examples/rqlite` the same shop with rqlite.
 
