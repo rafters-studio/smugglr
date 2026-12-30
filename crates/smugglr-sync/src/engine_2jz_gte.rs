@@ -290,7 +290,7 @@ fn read(
             top: Some(cursor),
             ..Seen::default()
         };
-        let mut past = |place: &mut dyn Place| -> Result<Hashes, Error> {
+        let past = |place: &mut dyn Place, seen: &mut Seen| -> Result<Hashes, Error> {
             let mut hashes = Hashes::new();
             for (key, hash, values) in place.hashes_from(table, columns, cursor)? {
                 if seen.take(table, steering, &values) >= Some(cursor) {
@@ -299,7 +299,14 @@ fn read(
             }
             Ok(hashes)
         };
-        let (mut here, mut there) = (past(source)?, past(target)?);
+        let (mut here, mut there) = (past(source, &mut seen)?, past(target, &mut seen)?);
+        if source.read_in_pages() || target.read_in_pages() {
+            // A row edited behind the read is missing beside one edited after
+            // it, so the rows are read again and the first read's top kept.
+            let top = seen.top;
+            (here, there) = (past(source, &mut seen)?, past(target, &mut seen)?);
+            seen.top = top;
+        }
         if !seen.cursorless {
             let absent = |from: &Hashes, of: &Hashes| -> Vec<Key> {
                 from.keys()

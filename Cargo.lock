@@ -1669,6 +1669,7 @@ name = "smugglr-sync"
 version = "0.6.7"
 dependencies = [
  "rusqlite",
+ "serde_json",
  "smugglr-core",
  "smugglr-memory",
  "smugglr-place",

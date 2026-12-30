@@ -9,6 +9,7 @@ use migratr::{Executor, RusqliteExecutor, load_dir, up};
 use rstest_bdd_macros::{given, then, when};
 use rusqlite::Connection;
 use serde_json::Value;
+use smugglr::config::MaxAnswer;
 use smugglr::migratr::{Request, carry};
 use smugglr_core::plan::SyncMode;
 use smugglr_sync::Options;
@@ -229,6 +230,7 @@ fn run_in_process(world: &World) -> Result<(), String> {
             sync_mode: SyncMode::Stop,
             ..Options::default()
         },
+        max_answer: MaxAnswer::default(),
     };
     let differing = |local: &mut RusqliteExecutor, name: &str| {
         let taken = local.snapshot(name)?;

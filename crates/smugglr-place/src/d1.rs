@@ -40,7 +40,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value as Json, json};
 
-use crate::http_sql::Transport;
+use crate::http_sql::{TOO_LARGE, Transport};
 use crate::queries::d1::{Kind, MAX_PARAMS, returning, typed_params, writes};
 use crate::{Error, HttpSql};
 use smugglr_core::hex::{base64, unbase64};
@@ -172,12 +172,15 @@ impl D1 {
             .and_then(|errors| errors.first())
             .cloned()
             .unwrap_or_default();
-        Ok(Err((
-            format!("d1_{}", error["code"]),
-            error["message"]
-                .as_str()
-                .map_or_else(|| format!("{status}: {text}"), str::to_owned),
-        )))
+        let message = error["message"]
+            .as_str()
+            .map_or_else(|| format!("{status}: {text}"), str::to_owned);
+        let code = if message.contains(OVER_ANSWER_LIMIT) {
+            TOO_LARGE.to_owned()
+        } else {
+            format!("d1_{}", error["code"])
+        };
+        Ok(Err((code, message)))
     }
 
     /// The database's id: the one database in the account with its name,
@@ -270,7 +273,7 @@ impl D1 {
 
 /// An HTTP-SQL statement as D1 takes it: every parameter as text, and the
 /// statement turning each back into its kind.
-fn translate(statement: &Json) -> Result<(String, Vec<Json>), String> {
+pub(crate) fn translate(statement: &Json) -> Result<(String, Vec<Json>), String> {
     let sql = statement["sql"].as_str().ok_or("a statement without sql")?;
     let params = match statement.get("params") {
         None | Some(Json::Null) => &[][..],
@@ -397,9 +400,13 @@ fn blob(value: Json) -> Result<Json, String> {
 /// local file (FR-SMUGGLR-071 rev 11).
 const VALUE_LIMIT: u64 = 950_000;
 
-/// D1's table limit: the most bytes one result carries from D1, 50 MB
-/// (FR-SMUGGLR-085, research 01a1b330).
-const TABLE_LIMIT: u64 = 50_000_000;
+/// D1's answer limit: 50 MB, enforced since 2026-11-04
+/// (<https://developers.cloudflare.com/changelog/post/2026-10-30-query-result-size-limit/>).
+const ANSWER_LIMIT: u64 = 50_000_000;
+
+/// What D1 says of an answer over it, under the code it gives every refused
+/// statement, 7500.
+const OVER_ANSWER_LIMIT: &str = "exceeded the maximum response size limit";
 
 impl Transport for D1 {
     fn send(&self, request: &Json) -> Result<(bool, Json), String> {
@@ -428,8 +435,8 @@ impl Transport for D1 {
         VALUE_LIMIT
     }
 
-    fn table_limit(&self) -> Option<u64> {
-        Some(TABLE_LIMIT)
+    fn answer_limit(&self) -> Option<u64> {
+        Some(ANSWER_LIMIT)
     }
 
     fn identity(&self) -> Result<Option<String>, String> {

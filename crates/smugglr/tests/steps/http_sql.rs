@@ -5,13 +5,16 @@
 //! or a batch, `atomic`, tagged `bigint` parameters, and the success and
 //! error envelopes, emitting integers beyond 2^53 as tagged `bigint`.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
 
 use rstest_bdd_macros::{given, then, when};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value as Json, json};
+use smugglr_place::{HttpSql, Place};
 
 use crate::setup::{NOTES, THREE_NOTES, World, rows_of};
 
@@ -21,29 +24,46 @@ const JSON_SAFE: i64 = (1 << 53) - 1;
 /// Serves the SQLite file at `path` over HTTP-SQL on this machine until the
 /// test process ends, and returns its address.
 fn serve(path: &str) -> Result<String, String> {
-    serve_until(path, false)
+    serve_until(path, false, usize::MAX)
+}
+
+/// The largest answer each service gave, by its address.
+static LARGEST: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+fn largest(address: &str) -> usize {
+    LARGEST
+        .lock()
+        .map_or(0, |largest| largest.get(address).copied().unwrap_or(0))
 }
 
 /// Serves the SQLite file at `path` as [`serve`] does; when `drops`, once it
 /// has answered one atomic batch (a write) it drops every later connection
-/// unanswered, as a service whose connection is lost.
-fn serve_until(path: &str, drops: bool) -> Result<String, String> {
+/// unanswered, as a service whose connection is lost. An answer of more than
+/// `most` bytes is refused with HTTP-SQL's `payload_too_large`.
+fn serve_until(path: &str, drops: bool, most: usize) -> Result<String, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
     let address = listener.local_addr().map_err(|err| err.to_string())?;
-    let path = path.to_owned();
+    let url = format!("http://{address}/");
+    let (path, at) = (path.to_owned(), url.clone());
     std::thread::spawn(move || {
         let mut written = false;
         for stream in listener.incoming().flatten() {
-            let wrote = answer(stream, &path, drops && written);
+            let wrote = answer(stream, &path, &at, drops && written, most);
             written |= wrote.unwrap_or(false);
         }
     });
-    Ok(format!("http://{address}/"))
+    Ok(url)
 }
 
 /// Reads one request and, unless `dropped`, answers it. Returns whether it
 /// answered an atomic batch.
-fn answer(mut stream: TcpStream, path: &str, dropped: bool) -> std::io::Result<bool> {
+fn answer(
+    mut stream: TcpStream,
+    path: &str,
+    at: &str,
+    dropped: bool,
+    most: usize,
+) -> std::io::Result<bool> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut length = 0;
     loop {
@@ -74,7 +94,18 @@ fn answer(mut stream: TcpStream, path: &str, dropped: bool) -> std::io::Result<b
             json!({"error": {"code": "sql_error", "message": message}}),
         ),
     };
-    let envelope = envelope.to_string();
+    let (mut status, mut envelope) = (status, envelope.to_string());
+    if envelope.len() > most {
+        status = "413 Content Too Large";
+        envelope = json!({"error": {
+            "code": "payload_too_large", "message": format!("the answer is over {most} bytes"),
+        }})
+        .to_string();
+    }
+    if let Ok(mut largest) = LARGEST.lock() {
+        let held = largest.entry(at.to_owned()).or_default();
+        *held = envelope.len().max(*held);
+    }
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: application/http-sql+json\r\n\
@@ -195,7 +226,7 @@ fn dropping_target(world: &World) -> Result<(), String> {
     let path = world.place("service.db", NOTES)?;
     world.service.set(path.clone());
     // The write lands; the read-back after it finds the connection gone.
-    world.target.set(serve_until(&path, true)?);
+    world.target.set(serve_until(&path, true, usize::MAX)?);
     Ok(())
 }
 
@@ -272,5 +303,79 @@ fn file_row_holds(world: &World, integer: i64) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("the file holds {held:?}, not {integer}"))
+    }
+}
+
+/// Notes whose rows take about 300 kB of JSON.
+const MANY_NOTES: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+     WHERE i < 3000) INSERT INTO notes SELECT 'n' || i, 'note ' || i, i FROM n";
+
+/// The most bytes an answer carries in these scenarios.
+const FEW: usize = 20_000;
+
+#[given("a local file and a service whose answers are smaller than its table of notes")]
+fn service_of_small_answers(world: &World) -> Result<(), String> {
+    let path = world.place("service.db", &format!("{NOTES}; {MANY_NOTES}"))?;
+    world.source.set(serve_until(&path, false, FEW)?);
+    world.service.set(path);
+    world.target.set(world.place("field.db", NOTES)?);
+    Ok(())
+}
+
+#[given(
+    "a service, and a config that sets max_answer for its address below what its table of notes needs"
+)]
+fn max_answer_for_a_service(world: &World) -> Result<(), String> {
+    let address = service(world, "service.db", &format!("{NOTES}; {MANY_NOTES}"))?;
+    let config = world.config()?;
+    std::fs::create_dir_all(&config).map_err(|err| err.to_string())?;
+    std::fs::write(
+        config.join("config.toml"),
+        format!("[places.\"{address}\"]\nmax_answer = \"20 kB\"\n"),
+    )
+    .map_err(|err| err.to_string())?;
+    world.source.set(address);
+    world.target.set(world.place("field.db", NOTES)?);
+    Ok(())
+}
+
+#[then("the file holds every row of notes")]
+fn file_holds_every_note(world: &World) -> Result<(), String> {
+    let all = "SELECT * FROM notes ORDER BY id";
+    let held = rows_of(&world.target.get().ok_or("no file")?, all)?;
+    let want = rows_of(&world.service.get().ok_or("no service")?, all)?;
+    if held.len() == 3000 && held == want {
+        Ok(())
+    } else {
+        Err(format!("the file holds {} notes", held.len()))
+    }
+}
+
+#[then("each row's hash is the same as when the table is read in one answer")]
+fn hashes_as_in_one_answer(world: &World) -> Result<(), String> {
+    let hashes = |address: &str| -> Result<_, String> {
+        let mut place = HttpSql::open(address);
+        let tables = place.tables().map_err(|err| err.to_string())?;
+        let mut hashes = place.hashes(&tables[0]).map_err(|err| err.to_string())?;
+        hashes.sort();
+        Ok(hashes)
+    };
+    let limited = world.source.get().ok_or("no service")?;
+    let whole = serve(&world.service.get().ok_or("no service")?)?;
+    if hashes(&limited)? != hashes(&whole)? {
+        return Err("the hashes differ".to_owned());
+    }
+    if largest(&limited) <= FEW && largest(&whole) > FEW {
+        Ok(())
+    } else {
+        Err("the table was not read in pages, or fits one answer".to_owned())
+    }
+}
+
+#[then("no answer the service gave is larger than max_answer")]
+fn no_answer_is_larger(world: &World) -> Result<(), String> {
+    match largest(&world.source.get().ok_or("no service")?) {
+        1..=FEW => Ok(()),
+        bytes => Err(format!("the service gave an answer of {bytes} bytes")),
     }
 }

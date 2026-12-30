@@ -71,13 +71,6 @@ impl Reader {
         }
     }
 
-    fn table_limit(&self) -> Option<u64> {
-        match self {
-            Self::File(..) => None,
-            Self::Hosted(place) => place.table_limit(),
-        }
-    }
-
     /// The one integer `sql` selects.
     fn number(&mut self, sql: &str) -> Result<u64, String> {
         let rows = self.rows(sql)?;
@@ -145,7 +138,6 @@ struct Report {
     /// Each trigger, index and view, with its table: (kind, name, table).
     objects: Vec<(String, String, String)>,
     ignored: Vec<String>,
-    limit: Option<u64>,
     shape: Shape,
 }
 
@@ -319,7 +311,6 @@ fn report(reader: &mut Reader, ignore: &Ignore) -> Result<Report, String> {
         self_references,
         objects,
         ignored: names.into_iter().filter(|t| ignore.ignores(t)).collect(),
-        limit: reader.table_limit(),
         shape,
     })
 }
@@ -328,22 +319,6 @@ fn report(reader: &mut Reader, ignore: &Ignore) -> Result<Report, String> {
 fn blocking(source: &Report, target: &Report) -> Vec<Json> {
     let mut found = Vec::new();
     for place in [source, target] {
-        if let Some(limit) = place.limit {
-            for table in place.tables.iter().filter(|t| t.bytes > limit) {
-                found.push(json!({
-                    "kind": "over limit",
-                    "place": place.address,
-                    "table": table.name,
-                    "bytes_estimate": table.bytes,
-                    "limit": limit,
-                    "why": format!(
-                        "the table {} in {} holds about {} bytes, over the {limit} bytes one \
-                         result can carry from it",
-                        table.name, place.address, table.bytes
-                    ),
-                }));
-            }
-        }
         if !place.cycle.is_empty() {
             found.push(json!({
                 "kind": "cycle",
@@ -464,7 +439,6 @@ impl Report {
             "views": named("view"),
             "indexes": named("index"),
             "ignored": self.ignored,
-            "table_limit": self.limit,
         })
     }
 }
@@ -561,14 +535,6 @@ mod tests {
     fn a_shape_difference_blocks() -> Result<(), String> {
         let wider = place(&format!("{NOTES} ALTER TABLE notes ADD COLUMN n INTEGER;"))?;
         assert_eq!(kinds(&place(NOTES)?, &wider), ["shape"]);
-        Ok(())
-    }
-
-    #[test]
-    fn a_table_over_the_place_limit_blocks() -> Result<(), String> {
-        let mut limited = place(NOTES)?;
-        limited.limit = Some(1);
-        assert_eq!(kinds(&place(NOTES)?, &limited), ["over limit"]);
         Ok(())
     }
 
