@@ -27,6 +27,14 @@ run said "done" and exited 0.
   through others, are held and named, and the run is not done, as when a table
   is left out of a run. Delete the row, or raise `max_value` and point the row
   at a parent both places hold, and the next run makes them.
+- A `smugglr mesh` node that has just started no longer undoes a delete or an
+  edit made here just before the start or while it was down (#790). From 0.6.1
+  to 0.6.7, a late copy of a change the node had taken before the stop could
+  reach it before it first looked at its rows. A copy of the insert brought a
+  deleted row back, and under `--sync-mode last` a copy could replace a newer
+  edit whose steering value was not further on. The delete or the edit was then
+  sent to nobody and named nowhere. A change to such a row now waits until the
+  node has looked.
 - A `smugglr mesh` node no longer reads its whole database when nothing has
   changed in it (#758). Since the first mesh release, 0.6.1, a node read and
   hashed every row again and again, waiting only twice as long as the last

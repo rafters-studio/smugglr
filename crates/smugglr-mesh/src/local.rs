@@ -134,6 +134,8 @@ pub(crate) struct Local {
     dropped: Vec<Envelope>,
     /// What the place stood at before the last complete look.
     looked: Option<(i64, u64)>,
+    /// A change waits for the next look ([`Local::unnoticed`]).
+    until_look: bool,
     /// The furthest steering values read as of the last complete look on
     /// 2jz-gte; `None` until there is one.
     tops: Option<Tops>,
@@ -167,6 +169,7 @@ impl Local {
             oversized: HashSet::new(),
             dropped: Vec::new(),
             looked: None,
+            until_look: false,
             tops: None,
             whole_at: 0,
             narrow: false,
@@ -802,6 +805,16 @@ impl Local {
     ) -> Result<Applied, Error> {
         let refs: Vec<&Envelope> = envelopes.iter().collect();
         let here = self.here(place, settings, &refs)?;
+        let later = (!replayed).then(|| self.until_looked(envelopes, &here));
+        let later = later.flatten();
+        let mut applied = Applied::default();
+        let envelopes = match &later {
+            Some((waiting, others)) => {
+                applied.waiting.clone_from(waiting);
+                others
+            }
+            None => envelopes,
+        };
         let here = |change: &Change| {
             here.get(&(change.table.clone(), change.key.clone()))
                 .cloned()
@@ -812,7 +825,6 @@ impl Local {
         } else {
             receive(envelopes, sign, settings.sync_mode, now, here)
         };
-        let mut applied = Applied::default();
         let (mut moves, mut tombstones): (Vec<Envelope>, Vec<Envelope>) = (Vec::new(), Vec::new());
         let mut dropped = Vec::new();
         let mut applying = Vec::new();
@@ -893,6 +905,38 @@ impl Local {
             self.remember_tombstone(envelope);
         }
         Ok(applied)
+    }
+
+    /// The changes among `envelopes` to rows changed `here` that the node has
+    /// not noticed, and the others; `None` when there are none. Decided now, a
+    /// late copy could take the place of such a change, and nobody would hear
+    /// of it (#790), so they wait for the next look, which reads every row.
+    fn until_looked(
+        &mut self,
+        envelopes: &[Envelope],
+        here: &HashMap<Row, Here>,
+    ) -> Option<(Vec<Envelope>, Vec<Envelope>)> {
+        if !here.iter().any(|(row, here)| self.unnoticed(row, here)) {
+            return None;
+        }
+        (self.looked, self.tops, self.until_look) = (None, None, true);
+        Some(envelopes.iter().cloned().partition(|envelope| {
+            let row = (envelope.change.table.clone(), envelope.change.key.clone());
+            here.get(&row)
+                .is_some_and(|here| self.unnoticed(&row, here))
+        }))
+    }
+
+    /// Whether `row`, which is as `here` says, was changed here since the node
+    /// last noted it, but for a row it refused to send.
+    fn unnoticed(&self, row: &Row, here: &Here) -> bool {
+        let noted = self.baseline.get(&row.0).and_then(|rows| rows.get(&row.1));
+        noted.copied() != here.hash && !self.oversized.contains(&(row.clone(), here.hash))
+    }
+
+    /// Whether a change has waited for the look just made; asked once.
+    pub(crate) fn waited_for_look(&mut self) -> bool {
+        std::mem::take(&mut self.until_look)
     }
 
     /// Writes `envelopes`, all to the table `name`, in one transaction, each
@@ -1088,7 +1132,7 @@ fn short(hash: Option<[u8; 16]>) -> String {
 }
 
 /// A table's shape stamp.
-fn stamp(table: &Table) -> Stamp {
+pub(crate) fn stamp(table: &Table) -> Stamp {
     let columns: Vec<Column> = table
         .columns
         .iter()
@@ -1312,6 +1356,29 @@ mod tests {
         assert_eq!(applied.waiting.len(), 1);
         assert_eq!(moves.len(), 0);
         assert_eq!(node.body()?, "mine");
+        Ok(())
+    }
+
+    /// A change to a row edited here and not yet noticed waits for the look,
+    /// and is not named (#790). One to a row too large to send, which stays
+    /// other than noted, does not wait for ever.
+    #[test]
+    fn a_change_waits_unnamed_for_the_look_but_not_over_a_row_too_large_to_send() -> Tried {
+        let mut node = Node::new()?;
+        node.settings.max_value = 20;
+        let f = hash(&row("f", "2026-01-01"));
+        let theirs = node.signed(Some(f), row("theirs", "2026-01-03"));
+
+        node.write_outside("mine, and too large to be sent", "2026-01-02")?;
+        let applied = node.take(std::slice::from_ref(&theirs))?;
+        assert_eq!(applied.waiting, std::slice::from_ref(&theirs));
+        assert!(node.local.held.is_empty(), "it is not named");
+        assert!(node.local.waited_for_look());
+
+        node.local
+            .changes(&mut node.place, &node.settings, &SIGN, NOW, 9, |_| 1)?;
+        node.take(std::slice::from_ref(&theirs))?;
+        assert!(!node.local.waited_for_look(), "it is decided");
         Ok(())
     }
 

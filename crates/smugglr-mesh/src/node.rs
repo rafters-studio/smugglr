@@ -801,6 +801,9 @@ impl Node<'_> {
             self.local.keep(&found)?;
             self.scanned = Some(Instant::now());
             self.scan_took = started.elapsed();
+            if self.local.waited_for_look() {
+                self.apply(place, Vec::new())?;
+            }
         }
         Ok(())
     }
@@ -2634,6 +2637,99 @@ mod tests {
         assert!(node.outbox.bytes() > settings.backpressure / 2);
         node.look(&mut place)?;
         assert!(node.outbox.unsent() > 900, "{}", node.outbox.unsent());
+        Ok(())
+    }
+
+    /// A signed change of note 1 from `from` to `to`, made on another node.
+    fn theirs(node: &Node, from: Option<&str>, to: Option<&str>) -> Envelope {
+        let row = |body: &str| vec!["1".to_owned(), format!("'{body}'")];
+        let hash = |body: &str| {
+            let row = row(body);
+            smugglr_core::row_hash::row_hash(&[&row[0], &row[1]])
+        };
+        let (from, to, values) = (from.map(hash), to.map(hash), to.map(row));
+        let mut envelope = change(1);
+        envelope.node = "a".to_owned();
+        envelope.key_id = smugglr_multi::key_id(&node.sign[0]);
+        envelope.stamp = node
+            .local
+            .table("notes")
+            .map_or(Stamp([0; 16]), crate::local::stamp);
+        envelope.change.op = smugglr_core::change::op(from, to);
+        (envelope.change.from, envelope.change.to) = (from, to);
+        envelope.change.values = values.unwrap_or_default();
+        envelope.sign(&node.sign[0]);
+        envelope
+    }
+
+    /// `node` hears `envelopes` from their maker, and applies what joins.
+    fn hears(node: &mut Node, place: &mut LocalFile, envelopes: &[&Envelope]) -> Tried {
+        let mut batch = Vec::new();
+        for envelope in envelopes {
+            let message = Message::Change {
+                sender: "a".to_owned(),
+                envelope: Box::new((*envelope).clone()),
+                resend: true,
+            };
+            node.hear(message, "127.0.0.1:9".parse()?, &mut batch);
+        }
+        if !batch.is_empty() {
+            node.apply(place, batch)?;
+        }
+        Ok(())
+    }
+
+    /// The bodies of the rows a node holds, and the changes it owes.
+    type HeldAndOwed = (Vec<String>, Vec<(Op, Vec<String>)>);
+
+    /// What a late copy finds: a note another node added and then edited, that
+    /// the app here changed with `sql` since, and a node started again, which
+    /// has not looked and no longer knows what it has heard. The rows and the
+    /// changes owed after `late`, one of the two, arrives and the node looks.
+    fn after_a_late_copy(name: &str, sql: &str, late: usize) -> Tried<HeldAndOwed> {
+        let (mut place, mut settings, path) = made(name, 6_000_000)?;
+        // The body says which copy is further on.
+        settings.sync_mode = SyncMode::Last;
+        settings.steering.all = Some("body".to_owned());
+        let named = || Arc::new(Mutex::new(Vec::new()));
+        let mut node = Node::new(&mut place, &settings, named())?;
+        let copies = [
+            theirs(&node, None, Some("2026-01-01")),
+            theirs(&node, Some("2026-01-01"), Some("2026-01-03")),
+        ];
+        hears(&mut node, &mut place, &[&copies[0], &copies[1]])?;
+        let app = rusqlite::Connection::open(&path)?;
+        app.execute_batch(sql)?;
+        drop(node);
+        let mut node = Node::new(&mut place, &settings, named())?;
+        hears(&mut node, &mut place, &[&copies[late]])?;
+        node.look(&mut place)?;
+        assert_eq!(node.waiting.len(), 0, "decided right after the look");
+        let held = app
+            .prepare("SELECT body FROM notes")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let owed = node.outbox.owed_changes(None)?;
+        let owed = owed.into_iter().map(|e| (e.change.op, e.change.values));
+        Ok((held, owed.collect()))
+    }
+
+    /// The five steps of #790.
+    #[test]
+    fn a_late_insert_does_not_bring_back_a_row_deleted_and_not_yet_noticed() -> Tried {
+        let (held, owed) = after_a_late_copy("late-insert", "DELETE FROM notes", 0)?;
+        assert_eq!(held, Vec::<String>::new());
+        assert_eq!(owed, [(Op::Down, Vec::new())]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_copy_does_not_take_the_place_of_an_edit_not_yet_noticed() -> Tried {
+        let edit = "UPDATE notes SET body = '2026-01-02'";
+        let (held, owed) = after_a_late_copy("late-edit", edit, 1)?;
+        assert_eq!(held, ["2026-01-02"]);
+        let row = vec!["1".to_owned(), "'2026-01-02'".to_owned()];
+        assert_eq!(owed, [(Op::Upsert, row)]);
         Ok(())
     }
 }
