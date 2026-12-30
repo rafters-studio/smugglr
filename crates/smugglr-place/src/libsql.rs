@@ -24,9 +24,10 @@ pub const AUTH_TOKEN: &str = "LIBSQL_AUTH_TOKEN";
 /// The most bytes a libSQL server answers with, by default.
 const ANSWER_LIMIT: u64 = 10_000_000;
 
-/// The largest value whose `quote()` text fits one answer: half of it, for a
-/// blob's hex, less 5% headroom, as for D1.
-const VALUE_LIMIT: u64 = 4_750_000;
+/// The largest value whose `quote()` text a libSQL server makes: half of the
+/// 5,000,000 bytes it allows a value or a sorted row, for a blob's hex, less
+/// 5% headroom, as for D1.
+const VALUE_LIMIT: u64 = 2_375_000;
 
 /// What a libSQL address may be. The one refused is never printed, since it
 /// may carry a token.
@@ -63,7 +64,9 @@ impl Libsql {
     /// variable, when a server with TLS has no token.
     pub fn open(address: &str, var: &str) -> Result<HttpSql, Error> {
         let url = url(address).ok_or_else(|| Error::Adapter(ADDRESS.to_owned()))?;
-        let token = std::env::var(var).ok().filter(|token| !token.is_empty());
+        // A token read from a file often brings the end of its line.
+        let token = std::env::var(var).map(|token| token.trim().to_owned());
+        let token = token.ok().filter(|token| !token.is_empty());
         if token.is_none() && url.starts_with("https") {
             return Err(Error::Missing {
                 address: address.to_owned(),
@@ -218,7 +221,7 @@ fn steps(statements: &[Json], atomic: bool) -> Result<Vec<Json>, String> {
 /// What libSQL refused, as HTTP-SQL's error envelope.
 fn refused(error: &Json) -> (bool, Json) {
     let code = match error["code"].as_str() {
-        Some("RESPONSE_TOO_LARGE") => TOO_LARGE,
+        Some("RESPONSE_TOO_LARGE" | "SQLITE_TOOBIG") => TOO_LARGE,
         Some(code) => code,
         None => "error",
     };

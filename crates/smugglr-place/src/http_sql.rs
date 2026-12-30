@@ -516,9 +516,8 @@ impl HttpSql {
 
     /// The error for a row that fits no answer, which stops the run.
     fn too_large(&self, table: &Table, key: &[String]) -> Error {
-        let limit = self.answer_limit().unwrap_or(ASSUMED_LIMIT);
         self.failed(format_args!(
-            "the row {} of {} does not fit one answer, at most {limit} bytes, so the run stops",
+            "the row {} of {} does not fit one answer of the service, so the run stops",
             key.join(", "),
             table.name
         ))

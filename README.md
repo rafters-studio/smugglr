@@ -183,7 +183,7 @@ smugglr sync: too much
   Move it with: smugglr stash ./laptop/shop.db <dir> --key-file <path> --node <name> --whole, then smugglr retrieve ./server/shop.db <dir> --key-file <path> --node <name>
 ```
 
-A value over 2 MB is not carried: the record names its row as refused, and every other row moves. `max_value`, written as `max_wire` is, raises that, up to the smaller limit of the two places: 475 MB for a local file, 4.75 MB for libSQL and 950 kB for D1, where a larger value is refused whatever `max_value` says. Here `n2` holds 3 MB, and with `max_value = "4 MB"` the next run carries it:
+A value over 2 MB is not carried: the record names its row as refused, and every other row moves. `max_value`, written as `max_wire` is, raises that, up to the smaller limit of the two places: 475 MB for a local file, 2.375 MB for libSQL and 950 kB for D1, where a larger value is refused whatever `max_value` says. Here `n2` holds 3 MB, and with `max_value = "4 MB"` the next run carries it:
 
 ```
 $ smugglr sync ./laptop/shop.db ./server/shop.db | sed "s#$PWD#.#g"
