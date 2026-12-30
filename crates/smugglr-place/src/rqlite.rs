@@ -69,9 +69,12 @@ impl Rqlite {
             .http_status_as_error(false)
             .build()
             .into();
+        // A password read from a file often brings the end of its line; a
+        // space may be its own.
+        let auth = std::env::var(var).map(|auth| auth.trim_end_matches(['\r', '\n']).to_owned());
         let service = Self {
             server,
-            auth: std::env::var(var).ok().filter(|auth| !auth.is_empty()),
+            auth: auth.ok().filter(|auth| !auth.is_empty()),
             var: var.to_owned(),
             agent,
         };
