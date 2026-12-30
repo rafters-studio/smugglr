@@ -15,6 +15,12 @@ run said "done" and exited 0.
 
 ### Fixed
 
+- `smugglr sync --migratr` uses migratr 0.3.1 (#783). In 0.6.4 to 0.6.7 a
+  migration that rebuilt a table could delete rows, or empty their references,
+  in the tables two or more levels below it, and the run said "done". That is
+  so for a foreign key with `ON DELETE CASCADE`, or `SET NULL`. Updating does
+  not bring lost rows back; migratr's changelog for 0.3.1 says how to tell
+  whether a migration did it.
 - A row refused for its value is no longer taken by a cascade (#755). In the
   place that has the row, the deletes of the tables it references, directly or
   through others, are held and named, and the run is not done, as when a table
