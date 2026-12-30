@@ -64,7 +64,8 @@ fn answer(
     dropped: bool,
     most: usize,
 ) -> std::io::Result<bool> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // Never a second handle (`try_clone`), as in the D1 stand-in's `answer`.
+    let mut reader = BufReader::new(&stream);
     let mut length = 0;
     loop {
         let mut line = String::new();
