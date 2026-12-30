@@ -35,6 +35,10 @@ broadcasts and listens on the UDP port the config's port setting names,
 31415 when not set; on a network that carries no broadcast, the config's
 peers setting names hosts to announce to (peers = [\"desktop.local\"]),
 looked up again at each announcement, so a host can change address.
+With engine = \"2jz-gte\" in the config, a node reads every row when it
+starts, and after that only the rows whose steering column is near the
+furthest it has read or past it. A row removed with DELETE is then not
+found until the node starts again.
 Changes not yet acknowledged wait in an outbox of at most the config's
 backpressure setting, 6 MB when not set.
   --key-file <path>        the shared key: one base64 key per line, newest
@@ -194,6 +198,7 @@ fn parse(args: &[String]) -> Result<(String, Services, Settings, Option<String>)
             graveyard: config.graveyard.unwrap_or(GRAVEYARD),
             sync_mode,
             steering: config.steering,
+            two_jz_gte: config.engine == Some(smugglr_sync::Engine::TwoJzGte),
             ignore: config.ignore,
             k: K,
             backpressure: config.backpressure.unwrap_or(BACKPRESSURE),

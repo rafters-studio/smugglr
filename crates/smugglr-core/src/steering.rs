@@ -11,11 +11,14 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use jiff::SignedDuration;
 use jiff::civil::{Date, DateTime, Time, date};
 use jiff::fmt::strtime::BrokenDownTime;
 use jiff::tz::Offset;
+
+use crate::record::{NO_STEERING_VALUE, unread};
 
 /// The steering columns the config names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,6 +44,19 @@ impl Steering {
             .get(table)
             .or(self.all.as_ref())
             .map(String::as_str)
+    }
+
+    /// The steering columns the config names for `table`, comma separated,
+    /// that are among its columns `of`: what the 2jz-gte engine reads.
+    #[must_use]
+    pub fn columns(&self, table: &str, of: &[String]) -> Vec<String> {
+        self.column(table)
+            .into_iter()
+            .flat_map(|named| named.split(','))
+            .map(str::trim)
+            .filter(|column| of.iter().any(|c| c == column))
+            .map(str::to_owned)
+            .collect()
     }
 
     /// How the text of `table`'s steering column writes a date, if the config
@@ -266,6 +282,13 @@ impl Moment {
         i64::try_from(since.div_euclid(nanos)).unwrap_or_default()
     }
 
+    /// The moment `by` earlier; the same one when there is no date that far
+    /// back.
+    #[must_use]
+    pub fn earlier(self, by: Duration) -> Self {
+        Self(self.0.checked_sub(by).unwrap_or(self.0))
+    }
+
     /// The day before the moment's, in UTC, `YYYY-MM-DD`: no zone writes the
     /// moment, or a later one, with an earlier date.
     #[must_use]
@@ -431,6 +454,57 @@ pub fn furthest<'a>(
     }
     best.filter(|_| ordered)
         .map_or(Furthest::Nowhere, Furthest::At)
+}
+
+/// A table's steering columns, and how their text writes a date.
+#[derive(Debug, Clone, Copy)]
+pub struct Columns<'a> {
+    /// Their names.
+    pub names: &'a [String],
+    /// How their text writes a date, when the config says.
+    pub format: Option<&'a Format>,
+}
+
+/// What the steering values of the rows read say of where the 2jz-gte engine
+/// may read the table from.
+#[derive(Debug, Default)]
+pub struct Seen {
+    /// The furthest moment.
+    pub top: Option<Moment>,
+    /// A row has no moment a cursor can stand at, so the table keeps none.
+    pub cursorless: bool,
+    /// Why, when the row has no steering value or one that cannot be read.
+    pub why: Option<String>,
+}
+
+impl Seen {
+    /// Takes one row's steering `values`, of a table whose primary key's
+    /// columns are `key`, and returns its moment.
+    pub fn take(&mut self, key: &[String], steering: Columns, values: &[String]) -> Option<Moment> {
+        let at = match furthest(values.iter().map(String::as_str), steering.format) {
+            Furthest::At(value) => Moment::read(value, steering.format),
+            Furthest::Nowhere => {
+                self.why.get_or_insert_with(|| NO_STEERING_VALUE.to_owned());
+                None
+            }
+            Furthest::Unreadable(i) => {
+                // Said over a missing value: it is the one a person can set
+                // right in the config.
+                let column = steering.names.get(i).map_or("", String::as_str);
+                self.why = Some(unread(column, steering.format));
+                None
+            }
+        };
+        // A UUIDv7 in the key is as it was when its row was made.
+        let keyed = steering
+            .names
+            .iter()
+            .zip(values)
+            .any(|(name, value)| key.contains(name) && is_uuid7(value));
+        self.cursorless |= keyed || at.is_none();
+        self.top = self.top.max(at);
+        at
+    }
 }
 
 #[cfg(test)]

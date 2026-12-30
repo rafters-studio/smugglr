@@ -271,7 +271,7 @@ smugglr sync: done
 
 ### Engine
 
-`engine` chooses what `smugglr sync` compares with: `s50`, the default, or `2jz-gte`. s50 reads every row of both places on every run and keeps a hash for each. 2jz-gte keeps one cursor per table, `last_sync` in this config file: the furthest steering value either place held. With it, a run asks each place only for the rows from the day before it, and works from those at or past it. Steering may name several columns, comma-separated. 2jz-gte runs only when the config names it:
+`engine` chooses what `smugglr sync` compares with, and what [`smugglr mesh`](#engine-in-a-mesh) reads: `s50`, the default, or `2jz-gte`. s50 reads every row of both places on every run and keeps a hash for each. 2jz-gte keeps one cursor per table, `last_sync` in this config file: the furthest steering value either place held. With it, a run asks each place only for the rows from the day before it, and works from those at or past it. Steering may name several columns, comma-separated. 2jz-gte runs only when the config names it:
 
 ```toml
 engine = "2jz-gte"
@@ -347,7 +347,7 @@ n4
 
 A row marked deleted in a column of its own, named in `steering`, travels as an edit.
 
-An adapter written outside smugglr without `Place::select` cannot be synced on 2jz-gte (#703), and the browser and the mesh do not use it.
+An adapter written outside smugglr without `Place::select` cannot be synced on 2jz-gte (#703), and the browser does not use it.
 
 An engine smugglr does not know is a usage error, exit 2, before a place is opened:
 
@@ -531,6 +531,23 @@ n1|back again
 | `peers` | none | addresses to announce to, `host` or `host:port` |
 | `backpressure` | 6 MB | the most the outbox of unacknowledged changes holds; at the line the node takes no new changes in until acknowledgements bring it down |
 | `graveyard` | 12 hours | seconds a change is carried; sets each change's sunset |
+| `engine` | `s50` | `2jz-gte` reads only the rows that may be new, and does not find a `DELETE` until the node starts again |
+
+### Engine in a mesh
+
+A node finds its own changes by reading its database when something was written to it. On `s50`, the default, it reads every row. With `engine = "2jz-gte"` and a `steering` column in the config, a node reads every row when it starts, and after that asks each table only for the rows at or past the furthest steering value it has read, less ten minutes. The ten minutes are for a peer whose clock runs ahead and for a program that commits a row some time after it stamped it. A value later than now does not move where it reads from. Use it on a large database that is written to often, and index the steering column.
+
+On 2jz-gte these are not found until the node starts again:
+
+- a row removed with `DELETE`. Mark rows as deleted in a column named in `steering`, or use `s50`;
+- a row changed without its steering value moving;
+- a row stamped more than ten minutes before the furthest value read, such as one an import, a restore or a trigger writes with an old date.
+
+A table that a [direct sync](#engine) on 2jz-gte reads whole is read whole here too, each time something was written to the database, and the node names it once:
+
+```
+smugglr mesh: reads notes whole: a row has no steering value
+```
 
 Designed and tested for up to 50 nodes. Clocks should agree to within one twelfth of the sunset.
 
