@@ -37,8 +37,9 @@ peers setting names hosts to announce to (peers = [\"desktop.local\"]),
 looked up again at each announcement, so a host can change address.
 With engine = \"2jz-gte\" in the config, a node reads every row when it
 starts, and after that only the rows whose steering column is near the
-furthest it has read or past it. A row removed with DELETE is then not
-found until the node starts again.
+furthest it has read or past it. A table with more or
+fewer rows than it knows of is read whole, so a DELETE is found at once, and
+every row is read again after ten minutes when something was written.
 Changes not yet acknowledged wait in an outbox of at most the config's
 backpressure setting, 6 MB when not set.
   --key-file <path>        the shared key: one base64 key per line, newest

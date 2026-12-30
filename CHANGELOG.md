@@ -60,11 +60,11 @@ run said "done" and exited 0.
   ignored it (#762). A node on it reads every row when it starts, and after
   that only the rows whose steering value is at or past the furthest it has
   read, less ten minutes, so a large database that is written to often no
-  longer costs a read of every row after each write. A row removed with
-  `DELETE`, or changed without its steering value moving, is not found until
-  the node starts again: if your config names 2jz-gte for `smugglr sync` and
-  your mesh carries deletes, name `s50` in the config the mesh reads. With no
-  engine named, or `s50`, a node does as before.
+  longer costs a read of every row after each write. When something was
+  written it reads every row again once ten minutes have passed since it last
+  did: a row changed without its steering value moving is found then and not
+  at once. A row removed with `DELETE` is found at once, by counting rows. With no engine named, or `s50`, a
+  node does as before.
 - `smugglr exec` reads the config when it is given a service, so a config
   smugglr cannot read stops it, exit 2 (#751).
 - `--discover` no longer calls a D1 table over 50 MB blocking, and its JSON no

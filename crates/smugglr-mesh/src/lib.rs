@@ -129,7 +129,8 @@ pub struct Settings {
     pub steering: Steering,
     /// The config names the 2jz-gte engine: once it has started, the node
     /// reads only the rows whose steering value is near the furthest it has
-    /// read or past it, and finds no delete. If not, it reads every row.
+    /// read or past it, a table whose count of rows is not what it knows, and
+    /// every row again after ten minutes. If not, it reads every row.
     pub two_jz_gte: bool,
     /// The tables to ignore, beside those smugglr always ignores.
     pub ignore: Vec<String>,

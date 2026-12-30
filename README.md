@@ -531,17 +531,19 @@ n1|back again
 | `peers` | none | addresses to announce to, `host` or `host:port` |
 | `backpressure` | 6 MB | the most the outbox of unacknowledged changes holds; at the line the node takes no new changes in until acknowledgements bring it down |
 | `graveyard` | 12 hours | seconds a change is carried; sets each change's sunset |
-| `engine` | `s50` | `2jz-gte` reads only the rows that may be new, and does not find a `DELETE` until the node starts again |
+| `engine` | `s50` | `2jz-gte` reads only the rows that may be new, and every row again after ten minutes |
 
 ### Engine in a mesh
 
 A node finds its own changes by reading its database when something was written to it. On `s50`, the default, it reads every row. With `engine = "2jz-gte"` and a `steering` column in the config, a node reads every row when it starts, and after that asks each table only for the rows at or past the furthest steering value it has read, less ten minutes. The ten minutes are for a peer whose clock runs ahead and for a program that commits a row some time after it stamped it. A value later than now does not move where it reads from. Use it on a large database that is written to often, and index the steering column.
 
-On 2jz-gte these are not found until the node starts again:
+A row removed with `DELETE` is found at once: the node counts the rows, and reads the table whole when there are more or fewer than it knows of. When something was written, it also reads every row again once ten minutes have passed since it last did. These are found then and not at once:
 
-- a row removed with `DELETE`. Mark a row deleted in a column of its own and move its steering value with it, or use `s50`. `--sync-mode last` in a mesh takes one steering column;
 - a row changed without its steering value moving;
-- a row stamped more than ten minutes before the furthest value read, such as one an import, a restore or a trigger writes with an old date, or `smugglr sync` brings from another place. On a node whose database is also synced with another place, use `s50`. A date without a zone is read as UTC, so programs that write local time are hours behind those that write UTC.
+- a row removed at the same time as one is added with such an old date, or one too large to send;
+- a row edited with a date more than ten minutes before the furthest value read, such as one an import, a restore or a trigger writes with an old date, or `smugglr sync` brings from another place. A date without a zone is read as UTC, so programs that write local time are hours behind those that write UTC.
+
+`--sync-mode last` in a mesh takes one steering column.
 
 A table that a [direct sync](#engine) on 2jz-gte reads whole is read whole here too, each time something was written to the database, and the node names it once:
 

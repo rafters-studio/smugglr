@@ -26,7 +26,7 @@ use smugglr_core::row_hash::row_hash;
 use smugglr_core::shape::{Column, Stamp};
 use smugglr_core::steering::{Columns, Moment, Seen};
 use smugglr_memory::Store;
-use smugglr_place::{Key, Place, Table};
+use smugglr_place::{Key, Place, Table, ident};
 
 use crate::wire::{Line, RowNow};
 use crate::{Error, Settings};
@@ -50,6 +50,8 @@ pub(crate) struct Changes {
     /// On 2jz-gte, the furthest steering value read in each table; `None`
     /// for a look that left rows over or read nothing.
     tops: Option<Tops>,
+    /// On 2jz-gte, when this look was made, if it read every row.
+    whole_at: Option<u64>,
 }
 
 /// The furthest steering value, not later than now, read in each table that
@@ -60,6 +62,11 @@ type Tops = BTreeMap<String, Moment>;
 /// another machine's clock may run ahead, and a program may commit a row some
 /// time after it stamped it (FR-SMUGGLR-078 rev 37).
 const LATE: Duration = Duration::from_secs(600);
+
+/// How long after every row was read 2jz-gte reads every row again, in
+/// seconds, when something was written since: a row changed without its
+/// steering value moving waits no longer than this.
+const WHOLE: u64 = 600;
 
 /// The value limit of the node whose database is `place` (FR-SMUGGLR-071):
 /// the place's own, lowered by the `max_value` setting, and the place's
@@ -130,6 +137,10 @@ pub(crate) struct Local {
     /// The furthest steering values read as of the last complete look on
     /// 2jz-gte; `None` until there is one.
     tops: Option<Tops>,
+    /// When every row was last read on 2jz-gte.
+    whole_at: u64,
+    /// Whether a look since then read fewer.
+    narrow: bool,
     /// The tables the record has named as read whole, each named once.
     whole: HashSet<String>,
 }
@@ -157,6 +168,8 @@ impl Local {
             dropped: Vec::new(),
             looked: None,
             tops: None,
+            whole_at: 0,
+            narrow: false,
             whole: HashSet::new(),
         };
         local.read_tables(place, settings)?;
@@ -322,6 +335,8 @@ impl Local {
         self.looked = look.version;
         if look.tops.is_some() {
             self.tops.clone_from(&look.tops);
+            self.whole_at = look.whole_at.unwrap_or(self.whole_at);
+            self.narrow = look.whole_at.is_none();
         }
         Ok(())
     }
@@ -344,8 +359,10 @@ impl Local {
     /// hold.
     /// A place that stands where it did before the last complete look has
     /// nothing new, and its tables are not read (#758).
-    /// On 2jz-gte a row that is gone is looked for only until the first look
-    /// is complete (FR-SMUGGLR-078 rev 37).
+    /// On 2jz-gte a look reads the rows that may be new, and once [`WHOLE`]
+    /// has passed since every row was read, every row again. A table that has
+    /// more or fewer rows than the node knows of is read whole at once, which
+    /// finds a row that is gone (FR-SMUGGLR-078 rev 38).
     pub(crate) fn changes(
         &mut self,
         place: &mut dyn Place,
@@ -358,7 +375,11 @@ impl Local {
         // Asked before the tables are read, so what is committed while they
         // are read is found by the next look.
         let version = place.version()?;
-        if version.is_some() && version == self.looked {
+        let due = self.narrow && now.abs_diff(self.whole_at) >= WHOLE;
+        if due {
+            self.tops = None;
+        }
+        if !due && version.is_some() && version == self.looked {
             return Ok(Changes {
                 version,
                 ..Changes::default()
@@ -368,14 +389,14 @@ impl Local {
         let (mut found, mut spent) = (Vec::new(), 0_u64);
         let mut full = false;
         let mut tops = Tops::new();
-        let deletes = !settings.two_jz_gte || self.tops.is_none();
+        let start = self.tops.is_none();
         let tables: Vec<Table> = self.tables.values().cloned().collect();
         'tables: for table in &tables {
             let stamp = stamp(table);
-            let now_hashes = if settings.two_jz_gte {
+            let (now_hashes, whole) = if settings.two_jz_gte {
                 self.read(place, settings, table, now, &mut tops)?
             } else {
-                place.hashes(table)?.into_iter().collect()
+                (place.hashes(table)?.into_iter().collect(), true)
             };
             let empty = Hashes::new();
             let before = self.baseline.get(&table.name).unwrap_or(&empty);
@@ -387,7 +408,7 @@ impl Local {
             moved.extend(
                 before
                     .iter()
-                    .filter(|(key, _)| deletes && !now_hashes.contains_key(*key))
+                    .filter(|(key, _)| whole && !now_hashes.contains_key(*key))
                     .map(|(key, hash)| (key.clone(), Some(*hash))),
             );
             for chunk in moved.chunks(1_000) {
@@ -447,6 +468,7 @@ impl Local {
             full,
             version: version.filter(|_| !full),
             tops: (settings.two_jz_gte && !full).then_some(tops),
+            whole_at: start.then_some(now),
         })
     }
 
@@ -462,7 +484,7 @@ impl Local {
         table: &Table,
         now: u64,
         tops: &mut Tops,
-    ) -> Result<Hashes, Error> {
+    ) -> Result<(Hashes, bool), Error> {
         let names = settings.steering.columns(&table.name, &table.columns);
         let steering = Columns {
             names: &names,
@@ -487,9 +509,9 @@ impl Local {
                     hashes.insert(key, hash);
                 }
             }
-            if !seen.cursorless {
+            if !seen.cursorless && self.accounts_for(place, table, &hashes)? {
                 tops.extend(top.map(|top| (table.name.clone(), top)));
-                return Ok(hashes);
+                return Ok((hashes, false));
             }
         }
         (top, seen) = (None, Seen::default());
@@ -517,7 +539,34 @@ impl Local {
         {
             println!("smugglr mesh: reads {} whole: {why}", table.name);
         }
-        Ok(place.hashes(table)?.into_iter().collect())
+        let hashes: Hashes = place.hashes(table)?.into_iter().collect();
+        self.oversized
+            .retain(|((name, key), _)| *name != table.name || hashes.contains_key(key));
+        Ok((hashes, true))
+    }
+
+    /// Whether `table` has as many rows as the node knows of, those now in
+    /// `read` among them. If not, one is gone, or was written with a steering
+    /// value too old to be read.
+    fn accounts_for(
+        &self,
+        place: &mut dyn Place,
+        table: &Table,
+        read: &Hashes,
+    ) -> Result<bool, Error> {
+        let empty = Hashes::new();
+        let known = self.baseline.get(&table.name).unwrap_or(&empty);
+        // A row too large to send has no last hash.
+        let refused = self.oversized.iter().map(|(row, _)| row);
+        let refused = refused.filter(|(name, _)| *name == table.name);
+        let others: BTreeSet<&Key> = read
+            .keys()
+            .chain(refused.map(|(_, key)| key))
+            .filter(|key| !known.contains_key(*key))
+            .collect();
+        let sql = format!("SELECT quote(count(*)) FROM {}", ident(&table.name));
+        let rows = place.select(&sql, &[])?.concat().concat();
+        Ok(rows == (known.len() + others.len()).to_string())
     }
 
     /// The row each change's key holds here, as the decision path reads it.
@@ -1068,7 +1117,7 @@ mod tests {
     use smugglr_memory::Files;
     use smugglr_place::{Key, LocalFile, Place, Table};
 
-    use super::{Applied, Local, misread, stamp, stopped};
+    use super::{Applied, Local, WHOLE, misread, stamp, stopped};
     use crate::{BACKPRESSURE, Error, K, Settings};
 
     const SIGN: [u8; 32] = [7; 32];
@@ -1527,7 +1576,8 @@ mod tests {
         );
         assert_eq!(after(&mut node, "")?, said("", ""));
         // Stamped eight minutes before the furthest, eleven, and later than
-        // now, which moves nothing; and a row removed, which is not found.
+        // now, which moves nothing; and a row removed. The one too late and
+        // the one gone hide each other in the count until all is read.
         let sql = "INSERT INTO notes VALUES ('3', '', '2026-12-29 10:52:00'),
                      ('4', '', '2026-12-29 10:49:00'), ('5', '', '2099-01-01');
                    DELETE FROM notes WHERE id = '1'";
@@ -1544,16 +1594,28 @@ mod tests {
         let from = "2026-12-29T11:50:00.000Z";
         assert_eq!(
             after(&mut node, "INSERT INTO notes VALUES ('7', '', NULL)")?,
-            said("'4''7'", &format!("{from}, whole"))
+            said("'1''4''7'", &format!("{from}, whole"))
         );
         let sql = "UPDATE notes SET updated = '2026-12-29 11:59:00' WHERE id = '7'";
         assert_eq!(after(&mut node, sql)?, said("'7'", "whole"));
         let sql = "INSERT INTO notes VALUES ('8', '', '2026-12-29 11:58:00')";
         assert_eq!(after(&mut node, sql)?, said("'8'", from));
-        // Started again, the node finds the row removed.
-        let mut place = counted(&node)?;
-        node.local = Local::open(&mut place, &node.settings, "node", NOON)?;
-        assert_eq!(look_2jz(&mut node, &mut place, 9)?, said("'1'", "whole"));
+        // A row removed is found at once, by the count.
+        let sql = "DELETE FROM notes WHERE id = '3'";
+        assert_eq!(
+            after(&mut node, sql)?,
+            said("'3'", &format!("{from}, whole"))
+        );
+        // A row changed and its date not is found once ten minutes have
+        // passed, though nothing was written since; and then all is quiet.
+        let sql = "UPDATE notes SET body = 'new' WHERE id = '2'";
+        assert_eq!(after(&mut node, sql)?, said("", from));
+        assert_eq!(after(&mut node, "")?, said("", ""));
+        let later = NOON + WHOLE;
+        let found = look_2jz_at(&mut node, &mut place, 9, later)?;
+        assert_eq!(found, said("'2'", "whole"));
+        let found = look_2jz_at(&mut node, &mut place, 9, later + WHOLE)?;
+        assert_eq!(found, said("", ""));
         Ok(())
     }
 
@@ -1566,11 +1628,12 @@ mod tests {
         other.execute(add, ["2", "2026-12-29 13:00:00"])?;
         let fast = NOON + 3_600;
         look_2jz_at(&mut node, &mut place, 9, fast)?;
-        // Set right, an hour back: the next look reads the table whole, and
-        // the one after it from ten minutes before what that one read.
+        // Set right, an hour back: the table is read whole, and once more for
+        // the time since it last was, and then from what those read.
         for (id, at, asked) in [
             ("3", "2026-12-29 12:00:00", "whole"),
-            ("4", "2026-12-29 12:00:00", "2026-12-29T11:50:00.000Z"),
+            ("4", "2026-12-29 12:00:00", "whole"),
+            ("5", "2026-12-29 12:00:00", "2026-12-29T11:50:00.000Z"),
         ] {
             other.execute(add, [id, at])?;
             let found = look_2jz(&mut node, &mut place, 9)?;

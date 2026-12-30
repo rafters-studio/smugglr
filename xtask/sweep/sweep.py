@@ -8,8 +8,7 @@ is silent. Also counts false stops and rows that came back.
 
 Usage: sweep.py <binary> <layout> <seed> <base-port> <out-dir>
 Layouts: one, two, later, three (sleepers past the sunset), toomuch, inside.
-ENGINE in the environment names the engine, s50 when not set. On 2jz-gte, which
-finds no delete, an edit takes each delete's place.
+ENGINE in the environment names the engine, s50 when not set.
 Prints one JSON line."""
 import json
 import os
@@ -157,7 +156,7 @@ def work(awake, count):
             if roll < 0.4:
                 inserted += 1
                 n.write("INSERT INTO notes VALUES (?,?,?)", (f"i{n.i}-{inserted}", "new", stamp()))
-            elif (roll < 0.85 or ENGINE == "2jz-gte") and rows:
+            elif roll < 0.85 and rows:
                 k = rng.choice(sorted(rows))
                 n.write("UPDATE notes SET body=?, updated_at=? WHERE id=?", (f"e{n.i}", stamp(), k))
             elif rows:
