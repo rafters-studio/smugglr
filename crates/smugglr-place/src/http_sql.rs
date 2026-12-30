@@ -407,7 +407,7 @@ impl HttpSql {
         };
         let (mut before, mut others, mut given) = (count()?, false, 0);
         for _ in 0..READS {
-            let rows = self.pages_once(table, (cells, width), filter, &each)?;
+            let rows = self.pages_once(table, (cells, width), filter, before, &each)?;
             let after = count()?;
             given = rows.len() as u64;
             if before == after && given == before {
@@ -422,8 +422,8 @@ impl HttpSql {
                 .to_owned()
         } else {
             format!(
-                "it holds {before} rows and gave {given} each time, as when two rows share a key \
-                 that holds NULL"
+                "it holds {before} rows and gave {given}, as when two rows share a key that holds \
+                 NULL, or a text in its key holds the character NUL"
             )
         };
         Err(self.failed(format_args!(
@@ -436,12 +436,14 @@ impl HttpSql {
     ///
     /// A page is as many rows as take half of what one answer carries, by the
     /// bytes of the page before it, since how a service counts them is its
-    /// own. One refused as too large is read again smaller.
+    /// own. One refused as too large is read again smaller. They end once they
+    /// have given more rows than the `held` there were.
     fn pages_once<T>(
         &self,
         table: &Table,
         (cells, width): (&str, usize),
         filter: Option<&str>,
+        held: u64,
         each: impl Fn(Vec<String>) -> T,
     ) -> Result<Vec<T>, Error> {
         let most = (self.answer_limit().unwrap_or(ASSUMED_LIMIT) / 2).max(1);
@@ -474,17 +476,10 @@ impl HttpSql {
             count = (read * aim / bytes.max(1)).max(1);
             let end = rows.last().map(|row| row[..table.key.len()].to_vec());
             all.extend(rows.into_iter().map(&each));
-            if last {
+            // More rows than there were: others add them, or a key whose text
+            // quote() cuts short, at a NUL, has the pages go back.
+            if last || all.len() as u64 > held {
                 return Ok(all);
-            }
-            // A key whose text quote() cuts short, at a NUL, names no place
-            // to go on from.
-            if end == after {
-                return Err(self.failed(format_args!(
-                    "{} cannot be read past the key {}",
-                    table.name,
-                    end.unwrap_or_default().join(", ")
-                )));
             }
             after = end;
         }
@@ -1222,6 +1217,37 @@ mod tests {
             }
         }
         assert!(read > 2_500, "{read} read, {refused} refused");
+        Ok(())
+    }
+
+    /// `quote()` cuts a text at a NUL, so a page can end at a key that comes
+    /// before its own rows. The read ends, and says so.
+    #[test]
+    fn a_key_that_leads_back_ends_the_read() -> Result<(), Error> {
+        let sqlite = |source| Error::Sqlite {
+            address: "made".to_owned(),
+            source,
+        };
+        let connection = rusqlite::Connection::open_in_memory().map_err(sqlite)?;
+        connection
+            .execute_batch(
+                "CREATE TABLE t (a TEXT NOT NULL, b INTEGER NOT NULL, PRIMARY KEY (a, b));
+                 WITH RECURSIVE n(b) AS (SELECT 1 UNION ALL SELECT b + 1 FROM n WHERE b < 60)
+                 INSERT INTO t SELECT iif(b % 2, 'k', 'k' || char(0) || 'a'), b FROM n",
+            )
+            .map_err(sqlite)?;
+        let service = Paged {
+            connection: std::rc::Rc::new(connection),
+            d1: false,
+        };
+        let mut service = HttpSql::through("made", Box::new(service)).max_answer(Some(1_800));
+        let table = service.tables()?.remove(0);
+        let said = service.hashes(&table).map_err(|err| err.to_string());
+        assert!(
+            said.as_ref()
+                .is_err_and(|err| err.contains("could not be read whole")),
+            "{said:?}"
+        );
         Ok(())
     }
 
