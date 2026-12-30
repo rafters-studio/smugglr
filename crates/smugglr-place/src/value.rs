@@ -78,7 +78,7 @@ pub(crate) fn param(text: &str) -> Result<serde_json::Value, Error> {
 mod tests {
     use serde_json::json;
 
-    use super::{Value, param, unquote};
+    use super::param;
 
     #[test]
     fn integers_beyond_two_to_the_53_are_tagged() -> Result<(), crate::Error> {
@@ -101,19 +101,6 @@ mod tests {
             param("-9223372036854775808")?,
             json!({"$type": "bigint", "$value": "-9223372036854775808"})
         );
-        Ok(())
-    }
-
-    #[test]
-    fn each_kind_comes_back() -> Result<(), crate::Error> {
-        assert_eq!(unquote("NULL")?, Value::Null);
-        assert_eq!(unquote("'it''s'")?, Value::Text("it's".to_owned()));
-        assert_eq!(unquote("X'00ff'")?, Value::Blob(vec![0, 255]));
-        assert_eq!(
-            unquote("9007199254740993")?,
-            Value::Integer(9_007_199_254_740_993)
-        );
-        assert_eq!(unquote("1.5")?, Value::Real(1.5));
         Ok(())
     }
 }

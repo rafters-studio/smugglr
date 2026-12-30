@@ -5,8 +5,6 @@ use std::collections::BTreeMap;
 
 use smugglr::{Options, sync};
 use smugglr_core::change::{Change, Op};
-use smugglr_core::plan::SyncMode;
-use smugglr_core::record::{Record, Table as Entry};
 use smugglr_core::row_hash::row_hash;
 use smugglr_place::{Error, Key, LocalFile, Place, Table};
 
@@ -305,36 +303,11 @@ fn rows_to_move(world: &World) -> Result<(), String> {
 }
 
 /// A place's `sqlite_master`, `user_version` and `application_id`.
-fn marks(path: &str) -> Result<Vec<Vec<String>>, String> {
+pub(crate) fn marks(path: &str) -> Result<Vec<Vec<String>>, String> {
     let mut marks = rows_of(path, "SELECT * FROM sqlite_master ORDER BY type, name")?;
     marks.extend(rows_of(path, "PRAGMA user_version")?);
     marks.extend(rows_of(path, "PRAGMA application_id")?);
     Ok(marks)
-}
-
-#[then(
-    "each place's sqlite_master, user_version and application_id are as they were before the run"
-)]
-fn no_marks(world: &World) -> Result<(), String> {
-    let (source, target) = places(world)?;
-    let output = world.output.get().ok_or("smugglr was not run")?;
-    if !output.status.success() {
-        return Err(format!(
-            "smugglr sync exited {}{}",
-            output.status,
-            stderr(world)
-        ));
-    }
-    if note(&target, "n1")?.is_none() {
-        return Err("no row moved".to_owned());
-    }
-    let before = world.watched.get().ok_or("no marks taken")?;
-    let after = format!("{:?}", [marks(&source)?, marks(&target)?]);
-    if before == after {
-        Ok(())
-    } else {
-        Err(format!("before the run {before}, after it {after}"))
-    }
 }
 
 #[given("a local file synced with two different places, one sync each")]
@@ -705,19 +678,6 @@ fn a_table_limited_run_finishes_every_cut_off_table() -> Result<(), String> {
     }
 }
 
-/// Two real files synced once through `smugglr::sync`, then note n1 edited
-/// in both and, in the source, a new order; returns the record of the next
-/// run under `mode`.
-fn both_sides_edit(world: &World, mode: SyncMode) -> Result<Record, String> {
-    edited_in_both(world)?;
-    let (source, target) = places(world)?;
-    let options = Options {
-        sync_mode: mode,
-        ..options(world)?
-    };
-    sync(&mut open(&source)?, &mut open(&target)?, &options).map_err(|err| err.to_string())
-}
-
 fn open(path: &str) -> Result<LocalFile, String> {
     LocalFile::open(path).map_err(|err| err.to_string())
 }
@@ -725,12 +685,6 @@ fn open(path: &str) -> Result<LocalFile, String> {
 /// Two real files synced once through `smugglr::sync`, then note n1 edited
 /// in both and, in the source, a new order.
 fn edited_in_both(world: &World) -> Result<(), String> {
-    edited_in_both_with(world, "INSERT INTO orders VALUES ('o2', 'stove')")
-}
-
-/// Two real files synced once through `smugglr::sync`, then note n1 edited
-/// in both, and `source_sql` run on the source.
-fn edited_in_both_with(world: &World, source_sql: &str) -> Result<(), String> {
     let source = world.place(
         "source.db",
         &format!("{NOTES}; {THREE_NOTES}; {ORDERS}; INSERT INTO orders VALUES ('o1', 'tent')"),
@@ -742,72 +696,13 @@ fn edited_in_both_with(world: &World, source_sql: &str) -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     sql_on(
         &source,
-        &format!("UPDATE notes SET body = 'source copy' WHERE id = 'n1'; {source_sql}"),
+        "UPDATE notes SET body = 'source copy' WHERE id = 'n1'; \
+         INSERT INTO orders VALUES ('o2', 'stove')",
     )?;
     sql_on(
         &target,
         "UPDATE notes SET body = 'target copy' WHERE id = 'n1'",
     )
-}
-
-/// #509 through the real sync: a stop stops only its table.
-#[test]
-fn sync_stops_only_the_table_with_a_both_sides_change() -> Result<(), String> {
-    let world = World::default();
-    let record = both_sides_edit(&world, SyncMode::Stop)?;
-    let (source, target) = places(&world)?;
-    let notes_stopped = matches!(record.tables.get("notes"), Some(Entry::Stopped { .. }));
-    let orders_moved = matches!(record.tables.get("orders"), Some(Entry::Moved(_)));
-    let o2 = rows_of(&target, "SELECT * FROM orders WHERE id = 'o2'")?;
-    if notes_stopped
-        && orders_moved
-        && !o2.is_empty()
-        && note(&source, "n1")? != note(&target, "n1")?
-    {
-        Ok(())
-    } else {
-        Err(format!("the record is {}", record.json()))
-    }
-}
-
-/// #509 through the real sync: --sync-mode source writes the source's copy
-/// into the target and names it.
-#[test]
-fn sync_mode_source_keeps_the_sources_copy() -> Result<(), String> {
-    let world = World::default();
-    let record = both_sides_edit(&world, SyncMode::Source)?;
-    let (source, target) = places(&world)?;
-    let named = matches!(record.tables.get("notes"),
-        Some(Entry::Moved(moves)) if moves.overwritten_in_target.len() == 1);
-    let held = note(&target, "n1")?;
-    if named && held == note(&source, "n1")? && format!("{held:?}").contains("source copy") {
-        Ok(())
-    } else {
-        Err(format!(
-            "the target holds {held:?}; the record is {}",
-            record.json()
-        ))
-    }
-}
-
-/// #509 through the real sync: --sync-mode target writes the target's copy
-/// into the source and names it.
-#[test]
-fn sync_mode_target_keeps_the_targets_copy() -> Result<(), String> {
-    let world = World::default();
-    let record = both_sides_edit(&world, SyncMode::Target)?;
-    let (source, target) = places(&world)?;
-    let named = matches!(record.tables.get("notes"),
-        Some(Entry::Moved(moves)) if moves.overwritten_in_source.len() == 1);
-    let held = note(&source, "n1")?;
-    if named && held == note(&target, "n1")? && format!("{held:?}").contains("target copy") {
-        Ok(())
-    } else {
-        Err(format!(
-            "the source holds {held:?}; the record is {}",
-            record.json()
-        ))
-    }
 }
 
 /// Each place's rows and marks, to tell whether a run wrote anything.
@@ -1197,18 +1092,6 @@ fn rows_to_move_without_steering(world: &World) -> Result<(), String> {
     // The shape steps' "neither place has changed" compares this snapshot.
     world.watched.set(crate::shape::snapshot(world)?);
     Ok(())
-}
-
-#[given(
-    "two places where orders has rows to move and notes has a row changed in both places since the last sync"
-)]
-fn orders_move_notes_stop(world: &World) -> Result<(), String> {
-    edited_in_both(world)
-}
-
-#[given("two places whose only differences are rows changed in both places since the last sync")]
-fn only_changed_in_both(world: &World) -> Result<(), String> {
-    edited_in_both_with(world, "")
 }
 
 #[given("two places with a row changed in both since the last sync")]

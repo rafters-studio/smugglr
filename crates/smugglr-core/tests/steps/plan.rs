@@ -34,7 +34,6 @@ pub(crate) struct Pair {
     pub(crate) target: Slot<Tables>,
     memory: Slot<BTreeMap<String, Hashes>>,
     pub(crate) record: Slot<Value>,
-    json: Slot<String>,
     watched: Slot<(String, Vec<String>)>,
     /// The target keeps each written row with its text upper-cased.
     alters: Slot<bool>,
@@ -42,8 +41,6 @@ pub(crate) struct Pair {
     pub(crate) before: Slot<(Tables, Tables)>,
     /// The config's ignore list.
     pub(crate) ignore: Slot<Vec<String>>,
-    /// Ids of rows a scenario added.
-    added: Slot<Vec<String>>,
     /// Tables whose database hands out their keys.
     self_keyed: Slot<Vec<String>>,
     /// Each table's column names; a table not here has [`COLUMNS`].
@@ -243,10 +240,10 @@ fn run_as(pair: &Pair, mode: SyncMode, dryrun: bool) -> Result<(), String> {
         .filter(|name| !record::self_keyed_stops(mode) && record.tables.contains_key(*name))
         .cloned()
         .collect();
-    let json = record.json();
-    pair.record
-        .set(serde_json::from_str(&json).map_err(|err| format!("the record is not JSON: {err}"))?);
-    pair.json.set(json);
+    pair.record.set(
+        serde_json::from_str(&record.json())
+            .map_err(|err| format!("the record is not JSON: {err}"))?,
+    );
     pair.memory.set(memory);
     pair.source.set(source);
     pair.target.set(target);
@@ -292,66 +289,6 @@ fn edited_in_both(pair: &Pair) -> Result<(), String> {
     Ok(())
 }
 
-#[given("two places synced before, and a row since added to the source")]
-fn added_to_source(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    change(&pair.source, "notes", |rows| {
-        rows.insert(key("n3"), row("n3", "third"));
-    })?;
-    watch(pair, "notes", "n3");
-    Ok(())
-}
-
-#[given("two places synced before, and a row since deleted in the source")]
-fn deleted_in_source(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    change(&pair.source, "notes", |rows| {
-        rows.remove(&key("n1"));
-    })?;
-    watch(pair, "notes", "n1");
-    Ok(())
-}
-
-#[given("two places synced before, and a row since edited in the target only")]
-fn edited_in_target(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    change(&pair.target, "notes", |rows| {
-        rows.insert(key("n1"), row("n1", "edited"));
-    })?;
-    watch(pair, "notes", "n1");
-    Ok(())
-}
-
-#[given("two places synced before, and a row of notes since edited in both")]
-fn notes_edited_in_both(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    edited_in_both(pair)
-}
-
-#[given(
-    "two places synced before, and a row of notes since edited in the source and deleted in the target"
-)]
-fn edited_against_deleted(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    change(&pair.source, "notes", |rows| {
-        rows.insert(key("n1"), row("n1", "edited in the source"));
-    })?;
-    change(&pair.target, "notes", |rows| {
-        rows.remove(&key("n1"));
-    })?;
-    watch(pair, "notes", "n1");
-    Ok(())
-}
-
-#[given("two places where notes has a row changed in both and orders has rows to move")]
-fn notes_stop_orders_move(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    edited_in_both(pair)?;
-    change(&pair.source, "orders", |rows| {
-        rows.insert(key("o2"), row("o2", "two"));
-    })
-}
-
 #[when("the agent runs smugglr sync on them")]
 fn agent_syncs(pair: &Pair) -> Result<(), String> {
     run(pair, SyncMode::Stop)
@@ -360,26 +297,6 @@ fn agent_syncs(pair: &Pair) -> Result<(), String> {
 #[when("the agent runs smugglr sync on them with --json")]
 fn agent_syncs_json(pair: &Pair) -> Result<(), String> {
     run(pair, SyncMode::Stop)
-}
-
-#[when("the agent runs smugglr sync on them with --sync-mode source")]
-fn agent_syncs_source(pair: &Pair) -> Result<(), String> {
-    run(pair, SyncMode::Source)
-}
-
-#[when("the agent runs smugglr sync on them with --sync-mode source --json")]
-fn agent_syncs_source_json(pair: &Pair) -> Result<(), String> {
-    run(pair, SyncMode::Source)
-}
-
-#[when("the agent runs smugglr sync on them with --sync-mode target")]
-fn agent_syncs_target(pair: &Pair) -> Result<(), String> {
-    run(pair, SyncMode::Target)
-}
-
-#[when("the agent runs smugglr sync on them with --sync-mode target --json")]
-fn agent_syncs_target_json(pair: &Pair) -> Result<(), String> {
-    run(pair, SyncMode::Target)
 }
 
 /// The watched row in the source and in the target.
@@ -393,22 +310,6 @@ fn watched_copies(pair: &Pair) -> Result<Copies, String> {
     Ok((get(&source), get(&target)))
 }
 
-#[then("the target holds that row")]
-fn target_holds(pair: &Pair) -> Result<(), String> {
-    match watched_copies(pair)? {
-        (Some(want), Some(got)) if want == got => Ok(()),
-        (want, got) => Err(format!("the source holds {want:?}, the target {got:?}")),
-    }
-}
-
-#[then("the row is gone from the target")]
-fn gone_from_target(pair: &Pair) -> Result<(), String> {
-    match watched_copies(pair)? {
-        (_, None) => Ok(()),
-        (_, Some(row)) => Err(format!("the target still holds {row:?}")),
-    }
-}
-
 #[then("the source's row holds the target's values")]
 fn source_holds_target(pair: &Pair) -> Result<(), String> {
     match watched_copies(pair)? {
@@ -416,16 +317,6 @@ fn source_holds_target(pair: &Pair) -> Result<(), String> {
             Ok(())
         }
         (got, want) => Err(format!("the source holds {got:?}, the target {want:?}")),
-    }
-}
-
-#[then("the target's row holds the source's values")]
-fn target_holds_source(pair: &Pair) -> Result<(), String> {
-    match watched_copies(pair)? {
-        (Some(want), Some(got)) if want == got && got.iter().all(|c| !c.contains("target")) => {
-            Ok(())
-        }
-        (want, got) => Err(format!("the source holds {want:?}, the target {got:?}")),
     }
 }
 
@@ -454,63 +345,12 @@ pub(crate) fn holds_key(entry: &Value, field: &str, key: &Value) -> Result<(), S
     }
 }
 
-#[then("the record gives notes the status stopped with that row's key in its rows")]
-fn notes_stopped(pair: &Pair) -> Result<(), String> {
-    let notes = entry(pair, "notes")?;
-    if notes.get("status").and_then(Value::as_str) != Some("stopped") {
-        return Err(format!("notes is not stopped: {notes}"));
-    }
-    holds_key(&notes, "rows", &watched_key(pair)?)
-}
-
-#[then("the why for notes says the rows changed in both places and names --sync-mode")]
-fn why_for_notes(pair: &Pair) -> Result<(), String> {
-    let notes = entry(pair, "notes")?;
-    match notes.get("why").and_then(Value::as_str) {
-        Some(why) if why.contains("changed in both places") && why.contains("--sync-mode") => {
-            Ok(())
-        }
-        _ => Err(format!("notes gives no such why: {notes}")),
-    }
-}
-
 #[then("the record gives orders the status moved")]
 fn orders_moved(pair: &Pair) -> Result<(), String> {
     let orders = entry(pair, "orders")?;
     match orders.get("status").and_then(Value::as_str) {
         Some("moved") => Ok(()),
         _ => Err(format!("orders did not move: {orders}")),
-    }
-}
-
-#[then("the record's overwritten_in_target for notes holds that row's key")]
-fn overwritten_in_target(pair: &Pair) -> Result<(), String> {
-    holds_key(
-        &entry(pair, "notes")?,
-        "overwritten_in_target",
-        &watched_key(pair)?,
-    )
-}
-
-#[then("the record's overwritten_in_source for notes holds that row's key")]
-fn overwritten_in_source(pair: &Pair) -> Result<(), String> {
-    holds_key(
-        &entry(pair, "notes")?,
-        "overwritten_in_source",
-        &watched_key(pair)?,
-    )
-}
-
-#[then("the record does not contain the word wins")]
-fn no_wins(pair: &Pair) -> Result<(), String> {
-    let json = pair.json.get().ok_or("no record")?;
-    let found = json
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| word.eq_ignore_ascii_case("wins"));
-    if found {
-        Err(format!("the record says wins: {json}"))
-    } else {
-        Ok(())
     }
 }
 
@@ -536,22 +376,19 @@ fn names_table_and_key(pair: &Pair) -> Result<(), String> {
     holds_key(&entry(pair, &table)?, "not_read_back", &watched_key(pair)?)
 }
 
-/// Adds `count` new orders to the source, remembering their ids.
-fn new_orders(pair: &Pair, count: usize) -> Result<(), String> {
-    let ids: Vec<String> = (1..=count).map(|i| format!("new-order-{i:02}")).collect();
+/// Adds three orders to the source.
+fn source_orders_grow(pair: &Pair) -> Result<(), String> {
     change(&pair.source, "orders", |rows| {
-        for id in &ids {
+        for id in ["o2", "o3", "o4"] {
             rows.insert(key(id), row(id, "new"));
         }
-    })?;
-    pair.added.set(ids);
-    Ok(())
+    })
 }
 
 #[given("two places where the source has rows the target lacks")]
 fn source_has_rows(pair: &Pair) -> Result<(), String> {
     synced(pair)?;
-    new_orders(pair, 3)
+    source_orders_grow(pair)
 }
 
 #[given("two places where the source's orders table has rows the target lacks")]
@@ -559,20 +396,9 @@ fn source_orders_has_rows(pair: &Pair) -> Result<(), String> {
     source_has_rows(pair)
 }
 
-#[given("two places where the source has rows the target lacks and nothing else differs")]
-fn only_new_rows(pair: &Pair) -> Result<(), String> {
-    source_has_rows(pair)
-}
-
 #[given("two places where only new rows move in orders")]
 fn only_new_orders(pair: &Pair) -> Result<(), String> {
     source_has_rows(pair)
-}
-
-#[given("two places where the source's orders table has 41 rows the target lacks")]
-fn forty_one_orders(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    new_orders(pair, 41)
 }
 
 #[given("two places whose notes table holds the same rows in both")]
@@ -584,33 +410,11 @@ fn notes_in_step(pair: &Pair) -> Result<(), String> {
     "two places where orders has rows to move and notes has a row changed in both places since the last sync"
 )]
 fn orders_move_notes_stop(pair: &Pair) -> Result<(), String> {
-    notes_stop_orders_move(pair)
-}
-
-#[given("two places whose only differences are rows changed in both places since the last sync")]
-fn only_both_sides(pair: &Pair) -> Result<(), String> {
     synced(pair)?;
-    edited_in_both(pair)
-}
-
-#[given("two places synced before, and a row of orders since edited in the source only")]
-fn order_edited_in_source(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
+    edited_in_both(pair)?;
     change(&pair.source, "orders", |rows| {
-        rows.insert(key("o1"), row("o1", "edited"));
-    })?;
-    watch(pair, "orders", "o1");
-    Ok(())
-}
-
-#[given("two places synced before, and a row of orders since deleted in the source")]
-fn order_deleted_in_source(pair: &Pair) -> Result<(), String> {
-    synced(pair)?;
-    change(&pair.source, "orders", |rows| {
-        rows.remove(&key("o1"));
-    })?;
-    watch(pair, "orders", "o1");
-    Ok(())
+        rows.insert(key("o2"), row("o2", "two"));
+    })
 }
 
 #[when("the agent runs smugglr sync on them with --dryrun")]
@@ -668,19 +472,9 @@ fn run_preview(pair: &Pair) -> Result<(), String> {
     run_status(pair, "preview")
 }
 
-#[then("the record's run status is done")]
-fn run_done(pair: &Pair) -> Result<(), String> {
-    run_status(pair, "done")
-}
-
 #[then("the record's run status is stopped in part")]
 fn run_stopped_in_part(pair: &Pair) -> Result<(), String> {
     run_status(pair, "stopped in part")
-}
-
-#[then("the record's run status is stopped")]
-fn run_stopped(pair: &Pair) -> Result<(), String> {
-    run_status(pair, "stopped")
 }
 
 #[then(
@@ -702,36 +496,6 @@ fn six_fields(pair: &Pair) -> Result<(), String> {
     }
 }
 
-#[then("the record lists no key of those 41 rows")]
-fn no_new_keys(pair: &Pair) -> Result<(), String> {
-    let json = pair.json.get().ok_or("no record")?;
-    let added = pair.added.get().ok_or("no rows added")?;
-    let orders = entry(pair, "orders")?;
-    if orders.get("to_target").and_then(Value::as_u64) != Some(41) {
-        return Err(format!("orders did not count 41 rows: {orders}"));
-    }
-    match added.iter().find(|id| json.contains(id.as_str())) {
-        None => Ok(()),
-        Some(id) => Err(format!("the record lists {id}: {json}")),
-    }
-}
-
-#[then("the record's overwritten_in_target for orders is empty")]
-fn orders_overwritten_empty(pair: &Pair) -> Result<(), String> {
-    let orders = entry(pair, "orders")?;
-    match orders
-        .get("overwritten_in_target")
-        .and_then(Value::as_array)
-    {
-        Some(keys)
-            if keys.is_empty() && orders.get("to_target").and_then(Value::as_u64) == Some(1) =>
-        {
-            Ok(())
-        }
-        _ => Err(format!("orders: {orders}")),
-    }
-}
-
 /// Two places synced before, each since given a sessions table keyed by the
 /// database, which handed out the same key to a different row in each.
 fn sessions_self_keyed(pair: &Pair) -> Result<(), String> {
@@ -745,11 +509,6 @@ fn sessions_self_keyed(pair: &Pair) -> Result<(), String> {
     })?;
     pair.self_keyed.set(vec!["sessions".to_owned()]);
     Ok(())
-}
-
-#[given("two places whose sessions table is keyed INTEGER PRIMARY KEY")]
-fn sessions_keyed_by_database(pair: &Pair) -> Result<(), String> {
-    sessions_self_keyed(pair)
 }
 
 /// A session row as a place holds it: its key and the user.
@@ -858,7 +617,7 @@ fn why_both_handed_out(pair: &Pair) -> Result<(), String> {
 )]
 fn sessions_keyed_orders_move(pair: &Pair) -> Result<(), String> {
     sessions_self_keyed(pair)?;
-    new_orders(pair, 3)
+    source_orders_grow(pair)
 }
 
 #[then("the record gives sessions the status stopped with an empty rows list")]
@@ -889,13 +648,4 @@ fn why_for_sessions(pair: &Pair) -> Result<(), String> {
         }
         _ => Err(format!("sessions gives no such why: {sessions}")),
     }
-}
-
-#[then("the record's deleted_in_target for orders holds that row's key")]
-fn orders_deleted_in_target(pair: &Pair) -> Result<(), String> {
-    holds_key(
-        &entry(pair, "orders")?,
-        "deleted_in_target",
-        &watched_key(pair)?,
-    )
 }

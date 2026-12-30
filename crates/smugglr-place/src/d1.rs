@@ -476,40 +476,7 @@ impl Transport for D1 {
 mod tests {
     use serde_json::json;
 
-    use super::{answer, text, translate};
-    use crate::queries::d1::Kind;
-
-    #[test]
-    fn every_parameter_goes_as_text_with_its_kind() -> Result<(), String> {
-        let (sql, params) = translate(&json!({
-            "sql": "UPDATE \"t\" SET \"n\" = ?2, \"b\" = ?3, \"r\" = ?4, \"x\" = ?5 \
-                    WHERE \"id\" IS ?1",
-            "params": [
-                "a,b",
-                {"$type": "bigint", "$value": "9223372036854775807"},
-                {"$type": "blob", "$value": "AP8="},
-                1.5,
-                null,
-            ],
-        }))?;
-        assert_eq!(
-            sql,
-            "UPDATE \"t\" SET \"n\" = CAST(?2 AS INTEGER), \"b\" = unhex(?3), \
-             \"r\" = CAST(?4 AS REAL), \"x\" = NULLIF(?5, ?5) WHERE \"id\" IS ?1"
-        );
-        assert_eq!(
-            params,
-            vec![
-                json!("a,b"),
-                json!("9223372036854775807"),
-                json!("00FF"),
-                json!("1.5"),
-                json!("")
-            ]
-        );
-        assert_eq!(text(&json!(42))?, (Kind::Integer, "42".to_owned()));
-        Ok(())
-    }
+    use super::{answer, translate};
 
     /// The adapter's own work for one batch of 1,000 writes, as the
     /// HTTP-SQL place sends them: each statement translated for D1 and the

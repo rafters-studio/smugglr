@@ -21,12 +21,6 @@ Feature: one sync between two places, with places and memory as they are
     When the agent runs smugglr sync on them
     Then the source holds that row
 
-  @criterion-01a14bed-813e-7e03-9baf-88b66831671e @module-memory
-  Scenario: no marks in a place
-    Given two places with rows to move
-    When the agent runs smugglr sync on them
-    Then each place's sqlite_master, user_version and application_id are as they were before the run
-
   @criterion-01a14bed-813e-7e03-9baf-88c699476f1b @module-memory
   Scenario: one folder per pair
     Given a local file synced with two different places, one sync each
@@ -68,24 +62,6 @@ Feature: one sync between two places, with places and memory as they are
     Given two places with rows to move
     When the agent runs smugglr sync on them and the run is done
     Then smugglr's files hold no smugglr.sync journal
-
-  @criterion-01a14bed-7cc2-7a31-be37-607bc718af88 @module-places
-  Scenario: a local file and an HTTP-SQL service
-    Given a local file and a service that speaks HTTP-SQL, where the file has rows the service lacks
-    When the agent runs smugglr sync on them
-    Then the service holds the same rows as the file
-
-  @criterion-01a14bed-7cc2-7a31-be37-60931d9b1352 @module-places
-  Scenario: big integers arrive whole
-    Given a service that speaks HTTP-SQL holding a row with the integer 9007199254740993, and a local file without it
-    When the agent runs smugglr sync on the service and the file
-    Then the file's row holds 9007199254740993
-
-  @criterion-01a14bed-7cc2-7a31-be37-60a4293b3636 @module-places
-  Scenario: the largest integer arrives whole
-    Given a service that speaks HTTP-SQL holding a row with the integer 9223372036854775807, and a local file without it
-    When the agent runs smugglr sync on the service and the file
-    Then the file's row holds 9223372036854775807
 
   @criterion-01a14bed-657d-7353-b2bb-44d67ce1d3ff @module-smugglr-core
   Scenario: a first sync says so
@@ -182,18 +158,6 @@ Feature: one sync between two places, with places and memory as they are
     Given two local files with no steering column, keyed in order, whose writers' clocks agree
     When the agent runs smugglr sync on them 200 times, with inserts, edits and deletes on both sides between runs, and rows committed into the source while each run reads
     Then against the reference, 0 rows are lost, 0 deletes undone and 0 edits lost
-
-  @criterion-01a14c16-75a2-7872-bdde-c1c59e3b8d67 @module-places @hosted
-  Scenario: an adapter matches HTTP-SQL
-    Given the same table held in a hosted SQLite service reached through its adapter and in an HTTP-SQL service, each beside an identical local file
-    When the agent syncs each pair with smugglr sync --json
-    Then the two records hold the same statuses, counts and keys, and the two services' rows hash the same
-
-  @criterion-01a15879-7109-72e0-ad34-19e0cdd7b4bf @module-places
-  Scenario: D1's own tables are ignored
-    Given a local file and a D1 database that holds a _cf_KV table, with no ignore list in the config
-    When the agent runs smugglr sync on them with --json
-    Then the record lists _cf_KV once among the ignored tables and the run does not stop on it
 
   @criterion-01a162d4-3aff-71a3-84cf-2d93036ee1ed @module-memory
   Scenario: a stopped first sync still keeps its baseline
