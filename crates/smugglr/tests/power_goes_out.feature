@@ -10,7 +10,13 @@ Feature: the power goes out halfway through a sync, and nothing is lost
   @criterion-01a14bed-8499-7e32-9e9a-839f719641bc
   @module-front-ends @module-memory @module-smugglr-core
   Scenario: the power goes out halfway
-    Given a shop on a laptop, in step with one on a server
+    Given a shop on a laptop, and a server with its tables and an artist of its own
+    When she syncs for the first time, and the power goes out halfway
+    Then each has the other's artists, and nothing that came after them
+    When she asks what a sync would do
+    Then it says the rest would move, and nothing has
+    When each deletes the artist only it had before, and she syncs once the power is back
+    Then both have the whole shop, without those two
     When she adds an artist, an album and an order and edits another, and the power goes out halfway through her sync
     Then the server has the artist, and nothing that came after it
     When the order is edited on the server too, she deletes the artist, and she syncs once the power is back
@@ -25,5 +31,13 @@ Feature: the power goes out halfway through a sync, and nothing is lost
     Then smugglr exits 4 and names the artist it wrote
     When she syncs while the server does not answer
     Then smugglr exits 3, and the server has what it had
+    When the server answers again, and she syncs
+    Then both have the laptop's shop, and nothing of the runs is left
+    When an artist is added on the server, and the power goes out as smugglr writes to the laptop
+    Then the laptop has nothing of it
+    When the server answers again, and she syncs
+    Then the artist is on both
+    When she deletes the artist, and the power goes out before the server does
+    Then the server has the artist still
     When the server answers again, and she syncs
     Then both have the laptop's shop, and nothing of the runs is left

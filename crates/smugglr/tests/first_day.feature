@@ -33,7 +33,10 @@ Feature: a shop's first day with a server
     When she makes all of its tables there but one
     And she syncs the shop
     Then it names the table the server lacks, and nothing has moved
-    When she makes that one, and another with its columns in another order and one too many
+    When she makes that one, and one the laptop has not
+    And she syncs the shop
+    Then it names the table the laptop lacks, and nothing has moved
+    When she drops it, and has one with its columns in another order, one of another type and one too many
     And she syncs the shop
     Then it names each column that differs, and nothing has moved
     When she asks what a sync would meet

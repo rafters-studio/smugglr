@@ -13,11 +13,14 @@ use crate::setup::{World, rows_of, sql_on};
 use crate::week_of_selling::{SCHEMA, SHOP, moved, waits};
 
 /// The laptop's tables beside the shop's: one of many rows, one whose
-/// database counts its keys, one of photos, and what hangs on the shop's.
+/// database counts its keys, one of photos, two whose names are close to
+/// those of tables ignored, and what hangs on the shop's.
 const MORE: &str = "CREATE TABLE visitor (id TEXT PRIMARY KEY);
      CREATE TABLE till (id INTEGER PRIMARY KEY AUTOINCREMENT, opened TEXT);
      CREATE TABLE photo (id TEXT PRIMARY KEY, shot BLOB);
      CREATE TABLE draft (id TEXT PRIMARY KEY, body TEXT);
+     CREATE TABLE drafts (id TEXT PRIMARY KEY, body TEXT);
+     CREATE TABLE app_sqlite_cache (id TEXT PRIMARY KEY, body TEXT);
      CREATE VIEW prices AS SELECT title, price FROM album;
      CREATE INDEX album_by_artist ON album (artist_id);
      CREATE TRIGGER priced AFTER UPDATE OF price ON album BEGIN SELECT 1; END;";
@@ -29,7 +32,9 @@ const ROWS: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM
      INSERT INTO till VALUES (1, 'monday');
      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 51)
          INSERT INTO photo SELECT 'p' || i, zeroblob(1000000) FROM n;
-     INSERT INTO draft VALUES ('d1', 'the laptop''s');";
+     INSERT INTO draft VALUES ('d1', 'the laptop''s');
+     INSERT INTO drafts VALUES ('all', 'kept');
+     INSERT INTO app_sqlite_cache VALUES ('one', 'kept');";
 
 /// What is ignored without a word, or by the config, on the laptop only.
 const IGNORED: &str = "CREATE TABLE _migratr_migrations (version INTEGER PRIMARY KEY, \
@@ -193,20 +198,38 @@ fn names_the_table(world: &World, day: &Day) -> Result<(), String> {
     )
 }
 
+#[when("she makes that one, and one the laptop has not")]
+fn one_too_many(world: &World) -> Result<(), String> {
+    let orders = table_of("orders")?;
+    sql_on(
+        &server(world)?,
+        &format!("{orders} CREATE TABLE shelf (id TEXT PRIMARY KEY);"),
+    )
+}
+
+#[then("it names the table the laptop lacks, and nothing has moved")]
+fn names_the_servers_table(world: &World, day: &Day) -> Result<(), String> {
+    shapes_stop(
+        world,
+        day,
+        "The table shelf is in the target but not in the source.",
+    )
+}
+
 // The one too many references a table that references its own: no order
-// writes the parents of both first.
-#[when("she makes that one, and another with its columns in another order and one too many")]
+// writes the parents of both first. The key's type is another, and the name
+// is in another place.
+#[when(
+    "she drops it, and has one with its columns in another order, one of another type and one too many"
+)]
 fn columns_differ(world: &World) -> Result<(), String> {
     sql_on(
         &server(world)?,
-        &format!(
-            "DROP VIEW prices; DROP TABLE album; DROP TABLE artist; {orders}
-             CREATE TABLE artist (name TEXT NOT NULL, id TEXT PRIMARY KEY,
-                 best TEXT REFERENCES album (id));
+                    "DROP VIEW prices; DROP TABLE album; DROP TABLE artist; DROP TABLE shelf;
+             CREATE TABLE artist (id BLOB PRIMARY KEY, best TEXT REFERENCES album (id),
+                 name TEXT NOT NULL);
              CREATE TABLE album (id TEXT PRIMARY KEY, artist_id TEXT NOT NULL REFERENCES artist (id),
                  title TEXT NOT NULL, price REAL NOT NULL, cover BLOB, barcode INTEGER, shelf);",
-            orders = table_of("orders")?
-        ),
     )
 }
 
@@ -245,14 +268,16 @@ fn of_the_laptop(world: &World) -> Result<String, String> {
         format!("source: file {}\n", full(&laptop(world)?)?),
         "  ledger: migratr at version 20260201000000, open_the_shop\n".to_owned(),
         of("album", 4, 220, 4),
+        of("app_sqlite_cache", 1, 11, 1),
         of("artist", 3, 45, 3),
         of("draft", 1, 19, 1),
+        of("drafts", 1, 11, 1),
         of("orders", 2, 103, 2),
         of("photo", 51, 102_000_399, 51),
         of("till", 1, 9, 1),
         // Each id is seven bytes, quoted.
         of("visitor", 1500, 10_500, 1000),
-        "  copy order: artist, orders, visitor, till, photo, draft, album\n  self-references: none\n  triggers: priced on album\n  \
+        "  copy order: artist, orders, visitor, till, photo, draft, drafts, app_sqlite_cache, album\n  self-references: none\n  triggers: priced on album\n  \
          views: prices\n  indexes: album_by_artist on album\n  \
          ignored: _migratr_migrations, cache_pages\n"
             .to_owned(),
@@ -285,7 +310,15 @@ fn what_is_in_the_way(world: &World, day: &Day) -> Result<(), String> {
 fn empty_tables() -> String {
     let mut lines = String::new();
     for table in [
-        "album", "artist", "draft", "orders", "photo", "till", "visitor",
+        "album",
+        "app_sqlite_cache",
+        "artist",
+        "draft",
+        "drafts",
+        "orders",
+        "photo",
+        "till",
+        "visitor",
     ] {
         let _ = writeln!(
             lines,
@@ -322,7 +355,7 @@ fn nothing_in_the_way(world: &World, day: &Day) -> Result<(), String> {
 fn it_is_too_much(world: &World, day: &Day) -> Result<(), String> {
     let output = world.output.get().ok_or("smugglr was not run")?;
     let printed = String::from_utf8_lossy(&output.stdout);
-    let weight = "  Too much for one sync: 1,555 rows, 102.0 MB in 4 tables.\n  Move it with: \
+    let weight = "  Too much for one sync: 1,557 rows, 102.0 MB in 6 tables.\n  Move it with: \
          smugglr stash ";
     let line = printed.lines().find(|line| line.contains("Move it with"));
     let how = line.unwrap_or_default();
@@ -354,12 +387,14 @@ fn first_sync(run: &str, status: &str) -> String {
     [
         format!("smugglr sync: {run}\n"),
         "  first sync: a row on one side only is copied as new; deletes are not seen\n  weight: \
-         1,504 rows, 10.6 kB in 3 tables\n  ignored: _migratr_migrations, cache_pages, draft, \
+         1,506 rows, 10.7 kB in 5 tables\n  ignored: _migratr_migrations, cache_pages, draft, \
          photo\n  hands out its own keys: till \
          (https://github.com/rafters-studio/smugglr/blob/main/docs/integer-keys.md)\n"
             .to_owned(),
         waits("album", "diamond"),
+        moved("app_sqlite_cache", [1, 0, 0, 0, 0, 0]),
         moved("artist", [1, 0, 0, 0, 0, 0]),
+        moved("drafts", [1, 0, 0, 0, 0, 0]),
         moved("orders", [2, 1, 0, 0, 0, 0]),
         "  till: in step\n".to_owned(),
         moved("visitor", [1500, 0, 0, 0, 0, 0]),
@@ -370,7 +405,11 @@ fn first_sync(run: &str, status: &str) -> String {
 
 #[when("she leaves her photos out, and asks for a dry run")]
 fn she_leaves_photos_out(world: &World, day: &Day) -> Result<(), String> {
-    config(world, "ignore = [\"cache_*\", \"photo\", \"draft\"]\n")?;
+    // The last is no table; the orders are not it.
+    config(
+        world,
+        "ignore = [\"cache_*\", \"photo\", \"draft\", \"orders_old\"]\n",
+    )?;
     sync(world, day, &["--dryrun"])
 }
 
@@ -394,7 +433,7 @@ fn left_alone(whole: &str) -> Vec<String> {
     let kept = [
         "_migratr",
         "cache_pages",
-        "draft",
+        "draft ",
         "photo",
         "sqlite_seq",
         "[",
@@ -409,7 +448,13 @@ fn left_alone(whole: &str) -> Vec<String> {
 #[then("each has the other's rows, a price that differs stops, and what is ignored is as it was")]
 fn each_has_the_others(world: &World, day: &Day) -> Result<(), String> {
     said(world, 4, &first_sync("stopped in part", "moved"))?;
-    for (table, rows) in [("artist", 3), ("orders", 3), ("visitor", 1500)] {
+    for (table, rows) in [
+        ("app_sqlite_cache", 1),
+        ("artist", 3),
+        ("drafts", 1),
+        ("orders", 3),
+        ("visitor", 1500),
+    ] {
         let [here, there] = of_each(world, table)?;
         if here != there || here.len() != rows {
             return Err(format!("the laptop's {table} is {here:?}, there {there:?}"));
@@ -487,9 +532,17 @@ fn a_first_sync_of_its_own(world: &World, day: &Day) -> Result<(), String> {
     world.target.set(server(world)?);
     sync(world, day, &[])?;
     let again = printed(world)?;
-    let in_step = ["album", "artist", "orders", "till", "visitor"]
-        .iter()
-        .all(|table| again.contains(&format!("  {table}: in step\n")));
+    let in_step = [
+        "album",
+        "app_sqlite_cache",
+        "artist",
+        "drafts",
+        "orders",
+        "till",
+        "visitor",
+    ]
+    .iter()
+    .all(|table| again.contains(&format!("  {table}: in step\n")));
     if in_step && !again.contains("first sync") {
         nothing_moved(world, day)
     } else {

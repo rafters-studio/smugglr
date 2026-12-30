@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use rstest::fixture;
 use rstest_bdd::Slot;
 use rstest_bdd_macros::{ScenarioState, given, then, when};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::http_sql::{Power, Server};
@@ -53,30 +54,38 @@ impl Night {
     fn cut(&self, world: &World, power: Power) -> Result<(), String> {
         self.power(power)?;
         let server = self.server.get().ok_or("no server")?;
-        let mut smugglr = Command::new(env!("CARGO_BIN_EXE_smugglr"))
-            .arg("sync")
-            .arg(world.source.get().ok_or("no laptop")?)
-            .arg(world.target.get().ok_or("no server")?)
-            .env("XDG_CONFIG_HOME", world.xdg()?)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| format!("failed to start smugglr: {err}"))?;
-        let started = Instant::now();
-        while !server.is_silent() && started.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let ended = smugglr.try_wait().map_err(|err| err.to_string())?;
-        smugglr.kill().map_err(|err| err.to_string())?;
-        let _ = smugglr.wait();
-        if let Some(status) = ended {
-            return Err(format!("smugglr exited {status} before the power went"));
-        }
-        if !server.is_silent() {
-            return Err("smugglr did not get as far as the power cut".to_owned());
-        }
+        cut_once(world, || Ok(server.is_silent()))?;
         self.power(Power::On)
     }
+}
+
+/// Starts a sync, and kills smugglr once it is `there`.
+fn cut_once(world: &World, there: impl Fn() -> Result<bool, String>) -> Result<(), String> {
+    let mut smugglr = Command::new(env!("CARGO_BIN_EXE_smugglr"))
+        .arg("sync")
+        .arg(world.source.get().ok_or("no laptop")?)
+        .arg(world.target.get().ok_or("no server")?)
+        .env("XDG_CONFIG_HOME", world.xdg()?)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("failed to start smugglr: {err}"))?;
+    let started = Instant::now();
+    let mut reached = there();
+    while reached == Ok(false) && started.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(5));
+        reached = there();
+    }
+    let ended = smugglr.try_wait().map_err(|err| err.to_string())?;
+    smugglr.kill().map_err(|err| err.to_string())?;
+    let _ = smugglr.wait();
+    if let Some(status) = ended {
+        return Err(format!("smugglr exited {status} before the power went"));
+    }
+    if !reached? {
+        return Err("smugglr did not get as far as the power cut".to_owned());
+    }
+    Ok(())
 }
 
 /// Fails unless the last sync exited `code` and printed `lines`.
@@ -94,17 +103,84 @@ fn said(world: &World, code: i32, lines: &[&str]) -> Result<(), String> {
     }
 }
 
-#[given("a shop on a laptop, in step with one on a server")]
-fn a_shop_in_step(world: &World, night: &Night) -> Result<(), String> {
-    let laptop = world.place("laptop.db", &format!("{SCHEMA} {SHOP}"))?;
-    let there = world.place("there.db", SCHEMA)?;
+#[given("a shop on a laptop, and a server with its tables and an artist of its own")]
+fn a_shop_and_a_server(world: &World, night: &Night) -> Result<(), String> {
+    let bill = "INSERT INTO artist VALUES ('bill', 'Bill Evans');";
+    let laptop = world.place("laptop.db", &format!("{SCHEMA} {SHOP} {bill}"))?;
+    let ella = "INSERT INTO artist VALUES ('ella', 'Ella Fitzgerald');";
+    let there = world.place("there.db", &format!("{SCHEMA} {ella}"))?;
     let (address, server) = Server::start(&there, usize::MAX)?;
     world.source.set(laptop.clone());
     world.target.set(address);
     night.laptop.set(laptop);
     night.there.set(there);
     night.server.set(server);
-    world.sync_ok()
+    Ok(())
+}
+
+// The artists go to the server and then to the laptop, before the orders.
+#[when("she syncs for the first time, and the power goes out halfway")]
+fn the_first_sync_is_cut(world: &World, night: &Night) -> Result<(), String> {
+    night.cut(world, Power::SilentAt(1))
+}
+
+/// Each has five artists; the laptop has its shop, the server no more.
+fn halfway(night: &Night) -> Result<(), String> {
+    let (here, there) = (night.laptop()?, night.there()?);
+    if here.artist == there.artist
+        && (here.artist.len(), here.album.len(), here.orders.len()) == (5, 4, 2)
+        && there.album.is_empty()
+        && there.orders.is_empty()
+    {
+        Ok(())
+    } else {
+        Err(format!("the laptop has {here:#?}, the server {there:#?}"))
+    }
+}
+
+#[then("each has the other's artists, and nothing that came after them")]
+fn each_has_the_artists(night: &Night) -> Result<(), String> {
+    halfway(night)
+}
+
+#[when("she asks what a sync would do")]
+fn she_asks(world: &World) -> Result<(), String> {
+    world.sync(&["--dryrun"]).map(|_| ())
+}
+
+#[then("it says the rest would move, and nothing has")]
+fn the_rest_would_move(world: &World, night: &Night) -> Result<(), String> {
+    let output = world.output.get().ok_or("smugglr was not run")?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let lines = [
+        moved("album", [4, 0, 0, 0, 0, 0]).replace(": moved", ": would move"),
+        "  artist: in step\n".to_owned(),
+        moved("orders", [2, 0, 0, 0, 0, 0]).replace(": moved", ": would move"),
+    ];
+    if output.status.code() == Some(0) && printed.ends_with(&lines.concat()) {
+        halfway(night)
+    } else {
+        Err(format!("smugglr printed {printed}"))
+    }
+}
+
+#[when("each deletes the artist only it had before, and she syncs once the power is back")]
+fn she_deletes_two(world: &World, night: &Night) -> Result<(), String> {
+    night.on_laptop("DELETE FROM artist WHERE id = 'bill'")?;
+    let there = night.there.get().ok_or("no server")?;
+    sql_on(&there, "DELETE FROM artist WHERE id = 'ella'")?;
+    world.sync(&[]).map(|_| ())
+}
+
+#[then("both have the whole shop, without those two")]
+fn the_whole_shop(world: &World, night: &Night) -> Result<(), String> {
+    both_the_same(world, night)?;
+    let here = night.laptop()?;
+    if (here.artist.len(), here.album.len(), here.orders.len()) == (3, 4, 2) {
+        Ok(())
+    } else {
+        Err(format!("both have {here:#?}"))
+    }
 }
 
 // The artists are written first, then the orders, then the albums.
@@ -300,4 +376,55 @@ fn it_exits_3(world: &World, night: &Night) -> Result<(), String> {
 fn the_server_is_back(world: &World, night: &Night) -> Result<(), String> {
     night.power(Power::On)?;
     world.sync(&[]).map(|_| ())
+}
+
+/// The laptop's file is held by another program, so smugglr waits at its
+/// write there, whose journal line it has made.
+#[when("an artist is added on the server, and the power goes out as smugglr writes to the laptop")]
+fn cut_at_the_laptop(world: &World, night: &Night) -> Result<(), String> {
+    let there = night.there.get().ok_or("no server")?;
+    sql_on(
+        &there,
+        "INSERT INTO artist VALUES ('ella', 'Ella Fitzgerald')",
+    )?;
+    let held = Connection::open(night.laptop.get().ok_or("no laptop")?);
+    let held = held.map_err(|err| err.to_string())?;
+    held.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|err| err.to_string())?;
+    let config = world.config()?;
+    cut_once(world, || {
+        Ok(files_under(&config)?
+            .iter()
+            .any(|(path, bytes)| path.ends_with("smugglr.sync") && !bytes.is_empty()))
+    })
+}
+
+#[then("the laptop has nothing of it")]
+fn not_on_the_laptop(night: &Night) -> Result<(), String> {
+    has_ella(&night.laptop()?, false)
+}
+
+fn has_ella(shop: &Shop, has: bool) -> Result<(), String> {
+    if value(&shop.artist, "ella", 0).is_some() == has {
+        Ok(())
+    } else {
+        Err(format!("the artists are {:?}", shop.artist))
+    }
+}
+
+#[then("the artist is on both")]
+fn on_both(night: &Night) -> Result<(), String> {
+    has_ella(&night.laptop()?, true)?;
+    has_ella(&night.there()?, true)
+}
+
+#[when("she deletes the artist, and the power goes out before the server does")]
+fn a_delete_is_cut(world: &World, night: &Night) -> Result<(), String> {
+    night.on_laptop("DELETE FROM artist WHERE id = 'ella'")?;
+    night.cut(world, Power::SilentAt(0))
+}
+
+#[then("the server has the artist still")]
+fn still_there(night: &Night) -> Result<(), String> {
+    has_ella(&night.there()?, true)
 }
