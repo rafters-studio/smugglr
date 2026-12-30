@@ -42,7 +42,11 @@ pub(crate) fn state(path: &str) -> Result<String, String> {
 #[given("a local database and a place in step")]
 fn in_step(world: &World) -> Result<(), String> {
     let notes = format!("{NOTES}; {THREE_NOTES}");
-    world.source.set(world.place("source.db", &notes)?);
+    // Ignored, and with no key: what it holds is nobody's to read.
+    let secret = "CREATE TABLE a_secret (word TEXT); INSERT INTO a_secret VALUES ('swordfish')";
+    world
+        .source
+        .set(world.place("source.db", &format!("{notes}; {secret}"))?);
     world.target.set(world.place("place.db", &notes)?);
     Ok(())
 }
@@ -67,6 +71,7 @@ fn run_with_a_differing_snapshot(world: &World) -> Result<(), String> {
         safe: true,
         options: Options {
             config_dir: Some(world.config()?),
+            ignore: vec!["a_secret".to_owned()],
             ..Options::default()
         },
         services: Services::default(),
@@ -74,7 +79,9 @@ fn run_with_a_differing_snapshot(world: &World) -> Result<(), String> {
     let differing = |local: &mut RusqliteExecutor, name: &str| {
         let taken = local.snapshot(name)?;
         if let Some(path) = &taken {
-            Connection::open(path)?.execute_batch("UPDATE notes SET body = 'other'")?;
+            Connection::open(path)?.execute_batch(
+                "UPDATE notes SET body = 'other'; UPDATE a_secret SET word = word || '!'",
+            )?;
         }
         Ok(taken)
     };
@@ -88,7 +95,8 @@ fn run_with_a_differing_snapshot(world: &World) -> Result<(), String> {
 #[then("the run stops saying the snapshot does not match")]
 fn says_no_match(world: &World) -> Result<(), String> {
     let said = world.records.get().ok_or("smugglr was not run")?.concat();
-    if said.contains("does not match") {
+    // The table and how many of its rows, and never a word of them.
+    if said.contains("does not match") && said.contains("(first in a_secret, in 2 of its rows)") {
         Ok(())
     } else {
         Err(said)

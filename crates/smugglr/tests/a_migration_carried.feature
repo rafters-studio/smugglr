@@ -38,7 +38,11 @@ Feature: a migration is carried to a hosted database
     And she edits an album and a credit while she checks, and there a visitor is counted
     And she asks what it would do
     Then it shows each table it would drop, children first, and nothing has changed
-    When she carries
+    When another table there has taken the name of an index
+    And she carries
+    Then it says the name is taken, and no table there was dropped
+    When the name is free again
+    And she carries
     Then the column is gone from both, and both sides hold every row and every child
 
     Examples:
