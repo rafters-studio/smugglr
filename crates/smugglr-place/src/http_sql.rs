@@ -8,7 +8,7 @@
 //! row as it was read: the statement names each column's `quote()` text, so
 //! a row that moved on since is not written. smugglr runs no server.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Value as Json, json};
 use smugglr_core::change::{Change, Op};
@@ -57,6 +57,10 @@ const FIRST_GUESS: u64 = 1_000;
 /// What an answer carries for each statement of a batch beside its rows, but
 /// for its columns' names: D1 says how it ran.
 const PER_STATEMENT: u64 = 512;
+
+/// The most parameters a statement that reads many keys binds: D1's limit,
+/// the lowest known.
+const MAX_PARAMS: usize = queries::d1::MAX_PARAMS;
 
 /// How often a table is read in pages for a read that gives as many rows as
 /// the table holds before and after it.
@@ -323,36 +327,99 @@ impl HttpSql {
         Ok(rows)
     }
 
-    /// [`HttpSql::read`] in one answer, or `None` when it is too large.
+    /// [`HttpSql::read`] in one request, or `None` when its answer is too
+    /// large; in at most two more for the keys no row was found to hold as
+    /// they are written.
+    ///
+    /// Many keys are asked for in one statement, which a service answers for
+    /// far less than one for each (#763). Its rows are told apart by their
+    /// keys' text, and a key may find a row that writes it otherwise, by its
+    /// column's affinity or collation. So where a statement gave rows and
+    /// some of its keys hold none, those are asked for again: rows that come
+    /// back now are held by keys written otherwise, and each key is asked
+    /// for alone.
     fn read_at_once(
         &self,
         table: &Table,
         keys: &[&Key],
     ) -> Result<Option<Vec<Option<Vec<String>>>>, Error> {
-        // A value over the place's limit is never quoted, so the service
-        // never fails the read; the engine refuses and names it.
-        let sql = self.asked(table, queries::row_within(table, self.value_limit()));
+        let many = (MAX_PARAMS / table.key.len().max(1)).max(1);
+        let mut rows = vec![None; keys.len()];
+        let mut left: Vec<usize> = (0..keys.len()).collect();
+        for together in [many, many, 1] {
+            // IN finds no key that holds NULL.
+            let (null, whole): (Vec<usize>, Vec<usize>) = left
+                .iter()
+                .partition(|&&i| keys[i].iter().any(|value| value == "NULL"));
+            let groups: Vec<&[usize]> = whole.chunks(together).chain(null.chunks(1)).collect();
+            let Some(answers) = self.read_groups(table, keys, &groups)? else {
+                return Ok(None);
+            };
+            left.clear();
+            for (group, mut found) in groups.into_iter().zip(answers) {
+                if let [alone] = *group {
+                    let as_written = found
+                        .iter()
+                        .position(|row| table.key_of(row) == *keys[alone]);
+                    if !found.is_empty() {
+                        rows[alone] = Some(found.swap_remove(as_written.unwrap_or(0)));
+                    }
+                    continue;
+                }
+                let gave = !found.is_empty();
+                let mut found: HashMap<Key, Vec<String>> = found
+                    .into_iter()
+                    .map(|row| (table.key_of(&row), row))
+                    .collect();
+                for &i in group {
+                    rows[i] = found.remove(keys[i]);
+                    if gave && rows[i].is_none() {
+                        left.push(i);
+                    }
+                }
+            }
+        }
+        Ok(Some(rows))
+    }
+
+    /// The rows each group of `keys` finds, a statement to a group, or `None`
+    /// when their answer is too large.
+    fn read_groups(
+        &self,
+        table: &Table,
+        keys: &[&Key],
+        groups: &[&[usize]],
+    ) -> Result<Option<Vec<Vec<Vec<String>>>>, Error> {
+        if groups.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let width = table.columns.len();
         let share = self
             .max_answer
-            .map(|limit| (limit / keys.len().max(1) as u64).saturating_sub(around(width)));
-        let sql = share.map_or_else(|| sql.clone(), |room| queries::within(&sql, width, room));
-        let statements = keys
+            .map(|limit| (limit / groups.len() as u64).saturating_sub(around(width)));
+        let statements = groups
             .iter()
-            .map(|key| Ok((sql.clone(), params(key)?)))
+            .map(|group| {
+                let keys: Vec<&Key> = group.iter().map(|&i| keys[i]).collect();
+                // A value over the place's limit is never quoted, so the
+                // service never fails the read; the engine refuses and names
+                // it.
+                let sql = self.asked(
+                    table,
+                    queries::rows_within(table, self.value_limit(), &keys),
+                );
+                let sql =
+                    share.map_or_else(|| sql.clone(), |room| queries::within(&sql, width, room));
+                let values = keys.into_iter().flatten().map(|value| param(value));
+                Ok((sql, values.collect::<Result<Vec<Json>, Error>>()?))
+            })
             .collect::<Result<Vec<Statement>, Error>>()?;
-        if statements.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
         let Some(response) = self.post_within(&batch_of(&statements, false))? else {
             return Ok(None);
         };
-        self.results(&response, keys.len())?
+        self.results(&response, groups.len())?
             .iter()
-            .map(|result| {
-                let rows = self.given(result, share)?;
-                Ok(rows.map(|rows| rows.into_iter().next()))
-            })
+            .map(|result| self.given(result, share))
             .collect()
     }
 
@@ -852,7 +919,7 @@ mod tests {
     use smugglr_core::change::{Change, Op};
     use smugglr_core::row_hash::row_hash;
 
-    use super::{Json, Transport, json, statement};
+    use super::{Json, Transport, json, params, queries, statement};
     use crate::{Error, HttpSql, Place, Table};
 
     /// An HTTP-SQL service over a `SQLite` database in memory that enforces
@@ -1073,6 +1140,11 @@ mod tests {
 
     impl Transport for Paged {
         fn send(&self, request: &Json) -> Result<(bool, Json), String> {
+            if let Some(batch) = request["batch"].as_array() {
+                let results = batch.iter().map(|each| Ok(self.send(each)?.1));
+                let results = results.collect::<Result<Vec<Json>, String>>()?;
+                return Ok((true, json!({ "results": results })));
+            }
             let words = |err: rusqlite::Error| format!("{err}: {request}");
             let (sql, params) = if self.d1 {
                 crate::d1::translate(request)?
@@ -1177,10 +1249,34 @@ mod tests {
         "X'0061'",
     ];
 
+    /// `keys` read many to a statement from `place` give what each gives
+    /// alone, asked of `plain` by [`queries::row_within`]: its row, the one
+    /// that writes the key as it is where several are alike, or none.
+    fn many_as_one(
+        place: &HttpSql,
+        plain: &HttpSql,
+        table: &Table,
+        keys: &[Vec<String>],
+    ) -> Result<(), Error> {
+        let sql = queries::row_within(table, plain.value_limit());
+        let many = place.read(table, &keys.iter().collect::<Vec<_>>())?;
+        assert_eq!(many.len(), keys.len());
+        for (key, found) in keys.iter().zip(many) {
+            let rows = plain.query(&sql, &params(key)?)?;
+            let rows = rows.iter().map(|row| plain.texts(row));
+            let rows = rows.collect::<Result<Vec<_>, Error>>()?;
+            let own = rows.iter().find(|row| table.key_of(row) == *key);
+            assert_eq!(found.as_ref(), own.or(rows.first()), "{key:?}");
+        }
+        Ok(())
+    }
+
     /// Tables of every kind of key SQLite allows, some thousand of them made
     /// by rule, each give the same rows in pages as in one answer, asked as
     /// HTTP-SQL and libSQL are and as D1 is. A table where two rows have one
     /// key, both holding NULL, may be refused instead, never given in part.
+    /// Their keys, and others beside them, give the same rows many to a
+    /// statement as one (#763).
     #[test]
     #[allow(clippy::too_many_lines)] // One rule, top to bottom.
     fn every_key_gives_the_same_rows_in_pages() -> Result<(), Error> {
@@ -1226,6 +1322,11 @@ mod tests {
                 let _ = connection.execute_batch(sql);
             }
             let connection = std::rc::Rc::new(connection);
+            let plain = Paged {
+                connection: std::rc::Rc::clone(&connection),
+                d1: false,
+            };
+            let plain = HttpSql::through("made", Box::new(plain));
             for d1 in [false, true] {
                 let service = |most| -> Result<HttpSql, Error> {
                     let service = Paged {
@@ -1240,6 +1341,12 @@ mod tests {
                 want.sort();
                 let keys: std::collections::BTreeSet<_> =
                     want.iter().map(|(key, _)| key.clone()).collect();
+                let mut asked: Vec<Vec<String>> = keys.iter().cloned().collect();
+                asked.extend((0..60).map(|_| {
+                    let value = |_| VALUES[next(VALUES.len())].to_owned();
+                    (0..columns).map(value).collect()
+                }));
+                many_as_one(&whole, &plain, &table, &asked)?;
                 match service(Some(1_800))?.hashes(&table) {
                     Ok(mut found) => {
                         found.sort();

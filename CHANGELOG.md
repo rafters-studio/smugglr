@@ -28,6 +28,11 @@ run said "done" and exited 0.
   about 25 hours. A node now asks SQLite whether anything was committed since
   it last looked, and reads the tables only then. When something did change,
   a look still reads every table.
+- A first sync of a large D1 table is no longer refused as overloading D1
+  (#763). The rows to copy were read with one statement for each; they are now
+  read up to 100 to a statement, on every service. A read that D1 still
+  refuses as overloaded is asked again after 10 seconds, three times, and then
+  the run stops with D1's own words.
 
 ### Added
 
