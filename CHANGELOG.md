@@ -38,7 +38,7 @@ run said "done" and exited 0.
 - `libsql://<host>` is a place in every command that takes one: Turso, Bunny
   Database, or a libSQL server of your own, which is
   `libsql://<host>:<port>?tls=0` when it has no TLS (#751). The token comes from
-  `LIBSQL_AUTH_TOKEN`, or from the variable `auth_token_var` names under
+  `LIBSQL_AUTH_TOKEN`, or from the variable `auth_var` names under
   `[places."<address>"]` in the config. `examples/libsql` keeps a shop in step
   with one.
 

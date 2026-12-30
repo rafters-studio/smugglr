@@ -137,10 +137,10 @@ A libSQL address takes nothing else after the host. One that does, such as `?aut
 
 ```toml
 [places."libsql://shop-ada.turso.io"]
-auth_token_var = "TURSO_TOKEN"
+auth_var = "TURSO_TOKEN"
 
 [places."libsql://shop-ada.lite.bunnydb.net"]
-auth_token_var = "BUNNY_TOKEN"
+auth_var = "BUNNY_TOKEN"
 ```
 
 `examples/libsql` is a shop kept in step with a libSQL database.

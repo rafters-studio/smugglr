@@ -20,7 +20,7 @@
 //! `max_answer`, the most one answer of a service may carry, written the same
 //! way, for every service or, under `[places."<address>"]`, for the one at
 //! that address, in place of the limit smugglr knows of the service; a table
-//! that takes more is read in pages (FR-SMUGGLR-071); and `auth_token_var`,
+//! that takes more is read in pages (FR-SMUGGLR-071); and `auth_var`,
 //! under `[places."<address>"]`, the name of the variable that holds that
 //! libSQL service's token (FR-SMUGGLR-071); and `[migratr]`, its `dir` of migrations and whether it is `safe` (FR-SMUGGLR-083). Other
 //! settings are left alone, `last_sync` among them: the 2jz-gte engine reads
@@ -158,7 +158,7 @@ struct TableFile {
 #[derive(Debug, Default, Deserialize)]
 struct PlaceFile {
     max_answer: Option<toml::Value>,
-    auth_token_var: Option<String>,
+    auth_var: Option<String>,
 }
 
 /// Why the config could not be read.
@@ -227,10 +227,10 @@ fn parse(text: &str) -> Result<Config, Problem> {
         let before = err.span().and_then(|at| text.get(..at.start));
         let at = before.map_or(0, |before| before.matches('\n').count());
         match text.lines().nth(at) {
-            Some(line) if line.contains("auth_token_var") || is_libsql(line) => {
+            Some(line) if line.contains("auth_var") || is_libsql(line) => {
                 Problem::Setting(format!(
                     "line {} cannot be read, and is not shown here in case it holds a token; a \
-                     place is [places.\"libsql://<host>\"], and auth_token_var a variable's name \
+                     place is [places.\"libsql://<host>\"], and auth_var a variable's name \
                      in quotes",
                     at + 1
                 ))
@@ -250,7 +250,7 @@ fn parse(text: &str) -> Result<Config, Problem> {
         if let Some(most) = size(&name, settings.max_answer)? {
             services.places.insert(address.clone(), most);
         }
-        if let Some(var) = settings.auth_token_var {
+        if let Some(var) = settings.auth_var {
             token_var(&address, &var)?;
             services.token_vars.insert(address, var);
         }
@@ -313,19 +313,19 @@ fn shown(address: &str) -> &str {
     }
 }
 
-/// Refuses an `auth_token_var` that cannot name a variable, without showing
+/// Refuses an `auth_var` that cannot name a variable, without showing
 /// it: it may be the token itself.
 fn token_var(address: &str, var: &str) -> Result<(), Problem> {
     let place = shown(address);
     if !is_libsql(address) {
         return Err(Problem::Setting(format!(
-            "auth_token_var for {place}: only a libsql:// place has one"
+            "auth_var for {place}: only a libsql:// place has one"
         )));
     }
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     if var.is_empty() || var.starts_with(|c: char| c.is_ascii_digit()) || !var.chars().all(word) {
         return Err(Problem::Setting(format!(
-            "auth_token_var for {place} is not a variable's name, such as SHOP_TOKEN, and is not \
+            "auth_var for {place} is not a variable's name, such as SHOP_TOKEN, and is not \
              shown here in case it is the token"
         )));
     }

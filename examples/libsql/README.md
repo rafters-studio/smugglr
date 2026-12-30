@@ -26,10 +26,10 @@ To sync two services with each other, name each one's variable in smugglr's
 
 ```toml
 [places."libsql://shop-ada.turso.io"]
-auth_token_var = "TURSO_TOKEN"
+auth_var = "TURSO_TOKEN"
 
 [places."libsql://shop-ada.lite.bunnydb.net"]
-auth_token_var = "BUNNY_TOKEN"
+auth_var = "BUNNY_TOKEN"
 ```
 
 ## Test it
