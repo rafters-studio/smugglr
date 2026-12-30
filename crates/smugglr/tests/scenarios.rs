@@ -8,6 +8,10 @@
     reason = "each scenario is given every story's state"
 )]
 
+#[path = "steps/a_migration_carried.rs"]
+mod a_migration_carried;
+#[path = "steps/a_migration_goes_wrong.rs"]
+mod a_migration_goes_wrong;
 #[path = "steps/a_script_reads.rs"]
 mod a_script_reads;
 #[path = "steps/cli.rs"]
@@ -18,8 +22,6 @@ mod d1;
 mod discover;
 #[path = "steps/engine_2jz_gte.rs"]
 mod engine_2jz_gte;
-#[path = "steps/exec.rs"]
-mod exec_steps;
 #[path = "steps/http_sql.rs"]
 mod http_sql;
 #[path = "steps/mesh.rs"]
@@ -43,8 +45,8 @@ mod whole;
 
 use std::process::{Command, Output};
 
+use a_migration_carried::{Carrying, carrying};
 use a_script_reads::{Script, script};
-use exec_steps::{Exec, exec};
 use mesh::{Front, front};
 use multi::{Devices, devices};
 use rstest::fixture;
@@ -96,8 +98,8 @@ scenarios!(
         soak: Soak,
         devices: Devices,
         front: Front,
-        exec: Exec,
         shops: Shops,
-        script: Script
+        script: Script,
+        carrying: Carrying
     ]
 );

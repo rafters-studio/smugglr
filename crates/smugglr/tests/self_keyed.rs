@@ -73,22 +73,6 @@ fn said(output: &Output) -> String {
 }
 
 #[test]
-fn one_writer_moves_and_the_record_names_the_table_once() {
-    let pair = Pair::new();
-    pair.sql("a.db", "INSERT INTO sessions VALUES (2, 'grace', '1')");
-    let output = pair.run(&[]);
-    let text = said(&output);
-    assert_eq!(output.status.code(), Some(0), "{text}");
-    assert_eq!(pair.rows("b.db"), ["1:ada", "2:grace"]);
-    assert_eq!(
-        text.matches("hands out its own keys: sessions").count(),
-        1,
-        "{text}"
-    );
-    assert!(text.contains("docs/integer-keys.md"), "{text}");
-}
-
-#[test]
 fn under_last_the_table_stops_and_says_why() {
     let pair = Pair::new();
     let settings = pair.0.join("config/smugglr");

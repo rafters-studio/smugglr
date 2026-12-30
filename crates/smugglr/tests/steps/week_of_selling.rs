@@ -143,7 +143,7 @@ fn moved(table: &str, counts: [usize; 6]) -> String {
 }
 
 /// What smugglr says of a table where both sides changed `row`.
-fn waits(table: &str, row: &str) -> String {
+pub(crate) fn waits(table: &str, row: &str) -> String {
     format!(
         "  {table}: stopped\n    rows: {row}\n    These rows changed in both places since the last \
          sync. smugglr stops rather than choose. Rerun with --sync-mode source or target to keep \

@@ -1,0 +1,114 @@
+# Generated from the legion requirement. Do not hand-edit this file.
+Feature: that migration goes wrong, and no row is lost
+
+  @criterion-01a1aa82-c6c1-7e6d-9040-51bfe720a1f5
+  @criterion-01a1aa82-c6c7-7d64-8a22-0b348417d281
+  @criterion-01a1aa82-c6cd-7adb-8ebe-0b0172f19f43
+  @criterion-01a1aa82-c6d9-7838-8db8-f38159a9c034
+  @criterion-01a1aa82-c6dc-709e-997b-442a0670b601
+  @criterion-01a1aa82-c6df-764f-9246-2b6852532b1d
+  @criterion-01a1aa9d-989f-7109-a1a2-4dbad1f69b00
+  @criterion-01a1ad0f-dcec-7a36-b78a-6092775a138a
+  @module-smugglr
+  Scenario Outline: each time it stops, says why, and she puts it right
+    Given a shop on a laptop that ran its migrations, and <place> with no rows and a column of its own
+    When she carries
+    Then it stops and names the column, and nothing has changed
+    When she drops the column there, writes a migration, and allows 10 bytes for a first sync
+    And she carries
+    Then it is too much for one sync, and nothing has changed
+    When she lifts the limit
+    And she carries
+    And she carries
+    Then the place has the shop, and has run the migration
+    When both change a price, an artist goes from the laptop, and she writes a migration
+    And she carries
+    Then it stops and names the price, and nothing has changed
+    When she syncs and says the laptop's copy stays
+    And she carries
+    And a price changes there while she checks
+    And she carries
+    Then it stops and names the row, and nothing has changed
+    When she changes the same price, and turns safe off
+    And she carries, reading the record as JSON
+    Then the place has run it, each side keeps its price, and the snapshot is the way back
+    When she carries and says the laptop's copy stays
+    Then both hold the laptop's shop, and the snapshot is gone
+    When both change a price again
+    And she asks what it would do
+    Then it says it would stop, and nothing has changed
+    When she syncs and says the laptop's copy stays
+    And she writes a migration
+    And she carries
+    And she carries
+    Then no snapshot was taken, and both hold the laptop's shop
+    When she writes a migration that fails there, on a row the laptop does not hold
+    And she carries
+    And she carries
+    Then it says what failed, and the place is as it was
+    When she removes the row there
+    And she carries
+    Then both hold the laptop's shop
+    When she turns safe on, and migratr runs a migration on the laptop itself
+    And she carries
+    Then it stops for want of a snapshot, and nothing has changed
+    When migratr takes it down again
+    And she carries
+    And she carries
+    Then both hold the laptop's shop
+    When she writes a migration that takes a column from a table others reference
+    And she carries
+    And a price changes there while she checks
+    And she carries
+    Then it stops and names the row, and nothing has changed
+    When somebody runs a migration there that the laptop has not
+    And she carries
+    Then it stops and names the version, and nothing has changed
+
+    Examples:
+      | place         |
+      | Cloudflare D1 |
+      | a file        |
+
+  @criterion-01a1aa82-c6d3-75d9-9c48-04cb0fae386f @module-smugglr
+  Scenario Outline: a rebuild that would lose rows is refused before anything is dropped
+    Given a parent table on a laptop and there, in step, and a rebuild of it with <trouble>
+    When she carries
+    And she carries
+    Then it stops and says <why>, and nothing there was dropped
+
+    Examples:
+      | trouble                              | why                                                                                       |
+      | raw SQL in the same migration        | Migration 20270101000000_rebuild holds raw SQL                                            |
+      | raw SQL in a later one               | Migration 20270201000000_later holds raw SQL                                              |
+      | a table that references itself       | A rebuild would drop parent, and its rows might not come back                             |
+      | two tables that reference each other | A rebuild would drop child, and its rows might not come back                              |
+      | an ignored table that references it  | A rebuild would drop kept_away, which the config's ignore list keeps smugglr from reading |
+
+  @criterion-01a1b3a8-87b2-7f13-9deb-9e5128bc05a9
+  @criterion-01a1b3a8-87b2-7f13-9deb-9e6e963fa706
+  @criterion-01a1b3a8-87b2-7f13-9deb-9e7e452f2b3a
+  @criterion-01a1b3a8-87b2-7f13-9deb-9e87841054a9
+  @criterion-01a1b8b3-911f-7873-b069-969235e698fa
+  @criterion-01a1b8b3-911f-7873-b069-96b94ad76f7b
+  @module-smugglr
+  Scenario Outline: smugglr exec runs only what the laptop ran, on the shape it expects
+    Given a stockroom on a laptop, and the same in <place>, its ledger from before the hashes
+    And migratr has run a migration on the laptop
+    When migratr sends other statements, or another version
+    Then exec refuses each with its reason, and the place is as it was
+    When the laptop's ledger has no hash for it
+    Then exec refuses it for that, and the place is as it was
+    When a CHECK there is not the laptop's
+    Then exec refuses it for the shape, and the place is as it was
+    When two of the rows there cannot share the migration's unique index
+    Then exec says what failed, and the place is as it was
+    When migratr sends the way down too soon, or not as it was
+    Then exec refuses each way down, and the place is as it was
+    When migratr asks for a table's rows, or for nothing
+    Then exec says how it is used, and prints no row
+
+    Examples:
+      | place         |
+      | Cloudflare D1 |
+      | a file        |

@@ -32,10 +32,6 @@ pub(crate) struct World {
     /// Each line a watching smugglr printed, with the seconds since it
     /// started.
     pub(crate) lines: Slot<Vec<(f64, String)>>,
-    /// What a `--migratr` run saw of its places before it ran: (local, place).
-    pub(crate) carried: Slot<(String, String)>,
-    /// What the first `--migratr` run said, kept past the runs after it.
-    pub(crate) first_said: Slot<String>,
     /// The table and the query a scenario's new row is read back with.
     pub(crate) new_row: Slot<(String, String)>,
     /// The variables smugglr runs with, beside `XDG_CONFIG_HOME`: a hosted
