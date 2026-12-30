@@ -303,19 +303,26 @@ pub(crate) fn same_ledger(carrying: &Carrying, count: usize, visits: &str) -> Re
     }
 }
 
-/// What smugglr printed, its folder as `.` and the place as `there`.
+/// What smugglr printed, its folder as `.` and the place as `there`. Windows
+/// writes a file's full path with `\\?\` before it, and with backslashes.
 pub(crate) fn printed(world: &World) -> Result<(Option<i32>, String), String> {
     let output = world.output.get().ok_or("smugglr was not run")?;
     let mut said = [&output.stdout, &output.stderr]
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         .concat();
+    let slashed = |text: &str| {
+        // JSON doubles each backslash.
+        let text = text.replace("\\\\", "\\").replace('\\', "/");
+        text.replace("//?/", "").replace("/?/", "")
+    };
+    said = slashed(&said);
     for (long, short) in [
         (world.target.get().ok_or("no target")?, "there"),
         (world.folder()?.display().to_string(), "."),
     ] {
-        said = said.replace(&long, short);
+        said = said.replace(&slashed(&long), short);
     }
-    Ok((output.status.code(), said.replace('\\', "/")))
+    Ok((output.status.code(), said))
 }
 
 /// Fails unless smugglr exited `code` and printed `want` and nothing more, a
