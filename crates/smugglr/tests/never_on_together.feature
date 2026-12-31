@@ -134,8 +134,12 @@ Feature: a phone and a laptop that are never on together are kept in step
     Given her notes on a laptop, a phone and a tablet, in step
     When the tablet adds a note and deletes one, and before it leaves them takes a whole blob with an edit from the laptop
     Then it has the laptop's edit and its own note, and not the one it deleted
-    When the tablet leaves a blob, and the laptop and the phone take what they lack
+    When the tablet leaves a blob, the laptop takes it, and the phone takes it before the whole blob
     Then it holds those two changes alone, and all three have the same notes
+    When the laptop and later the phone leave a whole blob, and the tablet and a new phone take the later one first
+    Then both have the phone's notes, not what was before them
+    When a new tablet takes both from their folder at once, and the laptop takes the phone's
+    Then it is the same there
     When the tablet deletes a note the laptop edits, and takes a whole blob from it
     Then it stops and names the note, which stays deleted
     When the laptop has a table the phone lacks, and the phone takes a blob from it

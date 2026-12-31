@@ -1202,14 +1202,16 @@ fn hers_stay(world: &World, together: &Together) -> Result<(), String> {
     }
 }
 
-#[when("the tablet leaves a blob, and the laptop and the phone take what they lack")]
+#[when(
+    "the tablet leaves a blob, the laptop takes it, and the phone takes it before the whole blob"
+)]
 fn they_take_hers(world: &World, together: &Together) -> Result<(), String> {
     together.leave(world, "tablet", "hers", &[])?;
     together.begin(world)?;
     together.take(world, "laptop", "hers", &[])?;
-    // The whole one first: after the other, it would undo it.
-    together.take(world, "phone", "all", &[])?;
-    together.take(world, "phone", "hers", &[])
+    // The whole one is the older, and must not undo the other (#788).
+    together.take(world, "phone", "hers", &[])?;
+    together.take(world, "phone", "all", &[])
 }
 
 #[then("it holds those two changes alone, and all three have the same notes")]
@@ -1219,6 +1221,68 @@ fn those_two_alone(world: &World, together: &Together) -> Result<(), String> {
         return Err(format!("the blob holds {held:?}"));
     }
     same(world, &ALL)
+}
+
+#[when(
+    "the laptop and later the phone leave a whole blob, and the tablet and a new phone take the later one first"
+)]
+fn the_later_first(world: &World, together: &Together) -> Result<(), String> {
+    let leave = |who: &str, name: &str| {
+        let output = together.stash(world, who, "two", &["--whole"])?;
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        together.keep(name, path, Vec::new());
+        Ok::<_, String>(())
+    };
+    leave("laptop", "older")?;
+    // Which of two is the later is told by the second.
+    std::thread::sleep(Duration::from_millis(1100));
+    on(
+        world,
+        "phone",
+        "INSERT INTO note VALUES ('soap', 'Buy soap', '2026-10-08', NULL);
+         UPDATE note SET body = 'Call Nina first' WHERE id = 'nina';
+         DELETE FROM line WHERE at = 2",
+    )?;
+    leave("phone", "newer")?;
+    together.add(world, "new phone", TABLES, false)?;
+    together.begin(world)?;
+    for name in ["tablet", "new phone"] {
+        together.take(world, name, "newer", &[])?;
+        together.take(world, name, "older", &[])?;
+    }
+    Ok(())
+}
+
+/// Every take of the last step is done.
+fn all_done(together: &Together) -> Result<(), String> {
+    for (output, _) in together.answers.get().unwrap_or_default() {
+        if !output.status.success() {
+            return Err(format!("smugglr answered {output:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[then("both have the phone's notes, not what was before them")]
+fn both_as_the_phone(world: &World, together: &Together) -> Result<(), String> {
+    all_done(together)?;
+    same(world, &["phone", "tablet", "new phone"])
+}
+
+#[when("a new tablet takes both from their folder at once, and the laptop takes the phone's")]
+fn both_at_once(world: &World, together: &Together) -> Result<(), String> {
+    together.add(world, "new place", TABLES, false)?;
+    together.begin(world)?;
+    let folder = world.folder()?.join("two").display().to_string();
+    let output = together.retrieve(world, "new place", &folder, KEY, &[])?;
+    together.answered(output, String::new());
+    together.take(world, "laptop", "newer", &[])
+}
+
+#[then("it is the same there")]
+fn the_same_there(world: &World, together: &Together) -> Result<(), String> {
+    all_done(together)?;
+    same(world, &["phone", "laptop", "new place"])
 }
 
 #[when("the tablet deletes a note the laptop edits, and takes a whole blob from it")]
