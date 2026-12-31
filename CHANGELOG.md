@@ -45,14 +45,42 @@ run said "done" and exited 0.
   with yours between its edits, still stops (#787): take a whole blob from the
   device with the later copy. When a row changes here while smugglr writes it,
   the record says that, and not that something is missing.
-- A `smugglr mesh` node that has just started no longer undoes a delete or an
-  edit made here just before the start or while it was down (#790). From 0.6.1
-  to 0.6.7, a late copy of a change the node had taken before the stop could
-  reach it before it first looked at its rows. A copy of the insert brought a
-  deleted row back, and under `--sync-mode last` a copy could replace a newer
-  edit whose steering value was not further on. The delete or the edit was then
-  sent to nobody and named nowhere. A change to such a row now waits until the
-  node has looked.
+- A whole blob no longer undoes what is newer than it (#788). From 0.6.0 to
+  0.6.7, `smugglr retrieve` of a whole blob (one stashed with `--whole`, or a
+  device's first stash) put every row not changed here since the last stash
+  back to the blob's copy, and deleted every row it did not hold. A note taken
+  from another device since was deleted, a deleted one came back, and the run
+  said "done". Two whole blobs in one folder did it too, when the older was
+  read last, and of two devices that each began with notes of their own, one
+  lost them. A whole blob's rows are now decided as every other change is. A
+  row the blob does not hold stays, unless its graveyard has the delete. A row
+  that was changed here and differs from a copy smugglr cannot place stops and
+  is named, or follows `--sync-mode last`; so does an edit here against a
+  delete in the blob. A whole stash now carries a delete for each row deleted
+  since the last stash, and what each row was before its last change: update
+  every device, or a copy from 0.6.7 or earlier that differs from the row here
+  stops, and a row deleted there can stay here. A device that comes back after
+  longer than the sunset still takes a row a whole blob lacks for one deleted
+  elsewhere, and names it, but not a row that came or changed since it is back,
+  and not from a blob that says of no row what it was before, as a device's
+  first stash does and every one of 0.6.7: deleted rows stay until another
+  whole blob comes. A device that never retrieved keeps all its rows. So take
+  the whole blob of a device that had yours: one that never did, and has
+  stashed more than once, still takes them away. Two cases end "done" with the
+  wrong copy, since nothing kept tells which is the later. A note that a device
+  took from the whole blob of one that had itself been away can go back to an
+  older edit in another device's whole blob. And where devices began as copies
+  of one database, an edit made before a device's first stash gives way to a
+  delete in another's whole blob.
+- An old copy of a row no longer undoes a delete or an edit made here that
+  nobody has been sent yet (#790, #796). From 0.6.0 to 0.6.7, a blob taken
+  again brought back a note deleted here and not yet stashed, in the version it
+  held, and the next stash carried that note to the others. A `smugglr mesh`
+  node from 0.6.1 to 0.6.7 did it with a late copy that came before it had
+  looked at its rows; there an edit could go the same way under `--sync-mode
+  last`. An insert of such a deleted row that is none of the last versions the
+  device knows may be an old copy, or the row made again by another device: it
+  stops and is named.
 - A `smugglr mesh` node no longer reads its whole database when nothing has
   changed in it (#758). Since the first mesh release, 0.6.1, a node read and
   hashed every row again and again, waiting only twice as long as the last

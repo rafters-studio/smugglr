@@ -418,6 +418,9 @@ fn status_done(devices: &Devices) -> Result<(), String> {
 fn offline_past_the_sunset(world: &World, devices: &Devices) -> Result<(), String> {
     config(world, "graveyard = 2\n")?;
     devices.in_step(world, &["a", "b", "c"])?;
+    // A device that never retrieved was never away.
+    let nothing = devices.stash(world, "a", &["c"])?;
+    devices.retrieve(world, "c", &nothing)?;
     devices.change(
         "a",
         "UPDATE notes SET body = 'edited' WHERE id = 'n1'; DELETE FROM notes WHERE id = 'n2'; \

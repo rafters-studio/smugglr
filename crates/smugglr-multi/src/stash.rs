@@ -13,7 +13,7 @@ use crate::{Blob, Error, Settings, hashes, rows, stamp, tables};
 /// Stashes `place`: a blob of one signed envelope per row changed since its
 /// last stash, a delete for each row deleted since, for `settings.targets`.
 /// With `whole`, or when the place never stashed, the blob holds every row
-/// and the graveyard instead. `keep` keeps the blob (writes it where the app
+/// and the graveyard instead, with a delete for each row deleted since. `keep` keeps the blob (writes it where the app
 /// takes it from); only once it has are the device's hashes kept as at this
 /// stash, so a blob that was never kept leaves the next stash carrying every
 /// change since the last blob that was.
@@ -28,6 +28,7 @@ pub fn stash(
     keep: impl FnOnce(&Blob) -> Result<(), String>,
 ) -> Result<Blob, Error> {
     let mut device = Device::open(&*settings.store, place.address())?;
+    let brought = device.back(settings.now, settings.graveyard);
     let whole = whole || !device.stashed;
     let sunset = settings.now.saturating_add(settings.graveyard);
     let (tables, _) = tables(place, settings)?;
@@ -47,12 +48,15 @@ pub fn stash(
         let now = hashes(place, table)?;
         let before = device.baseline.remove(&table.name).unwrap_or_default();
         let mut baseline = now.clone();
-        // A whole stash carries each row as if new: retrieve takes it as it is.
-        let from = |key: &Key| {
-            if whole {
-                None
-            } else {
-                before.get(key).copied()
+        // Of a row not changed since, a whole stash says what the last change
+        // of it known here was made from.
+        // A first stash says it of none: that is how it is told to be one.
+        let from = |key: &Key, to: [u8; 16]| {
+            let row = (table.name.clone(), key.clone());
+            match before.get(key).copied() {
+                _ if !device.stashed => None,
+                Some(before) if before == to => brought.get(&row).copied().flatten(),
+                before => before,
             }
         };
         let keys: Vec<Key> = now
@@ -66,7 +70,8 @@ pub fn stash(
             match values.get(&key) {
                 Some(values) => {
                     let columns: Vec<&str> = values.iter().map(String::as_str).collect();
-                    changes.push((key.clone(), from(&key), Some(row_hash(&columns)), values));
+                    let to = row_hash(&columns);
+                    changes.push((key.clone(), from(&key, to), Some(to), values));
                 }
                 // Deleted while the stash read: the next stash carries it.
                 None => match before.get(&key) {
@@ -76,11 +81,9 @@ pub fn stash(
             }
         }
         let empty = Vec::new();
-        if !whole {
-            for (key, hash) in &before {
-                if !now.contains_key(key) {
-                    changes.push((key.clone(), Some(*hash), None, &empty));
-                }
+        for (key, hash) in &before {
+            if !now.contains_key(key) {
+                changes.push((key.clone(), Some(*hash), None, &empty));
             }
         }
         for (key, from, to, values) in changes {
@@ -104,27 +107,33 @@ pub fn stash(
             };
             envelope.sign(&settings.key);
             let row = (table.name.clone(), key);
-            if !whole {
-                device.last_from.insert(row.clone(), from);
+            let was = before.get(&row.1).copied();
+            if was != to {
+                device.last_from.insert(row.clone(), was);
             }
             if to.is_none() {
                 device.graveyard.insert(row, envelope.clone());
             }
-            blob.changes.push(envelope);
+            // A whole blob's deletes are its graveyard.
+            if !whole || to.is_some() {
+                blob.changes.push(envelope);
+            }
         }
         device.baseline.insert(table.name.clone(), baseline);
     }
     if whole {
-        blob.graveyard = device
-            .graveyard
-            .values()
-            .filter(|tombstone| settings.now <= tombstone.sunset)
-            .cloned()
-            .collect();
+        blob.graveyard = live(&device, settings.now);
     }
     blob.sign(&settings.key);
     keep(&blob).map_err(Error::Keep)?;
     device.stashed = true;
     device.save(&*settings.store, settings.now)?;
     Ok(blob)
+}
+
+/// The device's tombstones still inside their sunset at `now`.
+fn live(device: &Device, now: u64) -> Vec<Envelope> {
+    let tombstones = device.graveyard.values();
+    let live = tombstones.filter(|tombstone| now <= tombstone.sunset);
+    live.cloned().collect()
 }

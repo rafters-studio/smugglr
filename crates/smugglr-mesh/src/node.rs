@@ -33,7 +33,7 @@ use chacha20poly1305::aead::OsRng;
 use chacha20poly1305::aead::rand_core::RngCore;
 use smugglr_core::envelope::Envelope;
 use smugglr_core::hex::{hex, unhex};
-use smugglr_core::record::Status;
+use smugglr_core::record::{self, PAST_SUNSET, REFUSED, Record};
 use smugglr_core::row_hash::row_hash;
 use smugglr_place::Place;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -313,6 +313,43 @@ fn last_ran(settings: &Settings, ran: &str) -> Result<u64, Error> {
         .unwrap_or_default())
 }
 
+/// A line for each row a stash from `peer` left as it is here, though its
+/// copy differs, as `record` has it.
+fn left_as_they_are(record: &Record, peer: &str) -> Vec<String> {
+    let stopped = record
+        .tables
+        .iter()
+        .filter_map(|(name, table)| match table {
+            record::Table::Stopped { rows, .. } => Some(rows.iter().map(move |key| (name, &key.0))),
+            _ => None,
+        });
+    let stopped = stopped.flatten().map(|(name, key)| {
+        format!(
+            "smugglr mesh: stopped {name} {key:?}: changed here and in the stash from {peer}, \
+             each on its own"
+        )
+    });
+    let dropped = record.dropped.iter().map(|dropped| {
+        format!(
+            "smugglr mesh: dropped a change to {} {:?} in the stash from {peer}: {}",
+            dropped.table,
+            dropped.key.0,
+            dropped.reason.words()
+        )
+    });
+    stopped.chain(dropped).collect()
+}
+
+/// Whether nothing of a stash was taken, as `record` has it: its tables have
+/// another shape, or it was refused whole.
+fn refused(record: &Record) -> bool {
+    record.shape.is_some()
+        || record.tables.values().any(|table| {
+            matches!(table, record::Table::Stopped { why, .. }
+                if [REFUSED, PAST_SUNSET].contains(&&**why))
+        })
+}
+
 /// The nodes a person has taken off the mesh.
 fn removed_nodes(settings: &Settings, file: &str) -> Result<BTreeSet<String>, Error> {
     Ok(settings
@@ -343,6 +380,8 @@ fn known_peers(
 struct Stashes {
     /// It needs one, and when it last said so.
     wants: bool,
+    /// It needs one because it came back from past the sunset.
+    away: bool,
     said_wanted: Option<Instant>,
     /// The offer it took up and when, until the stash is ready.
     accepted: Option<(String, u64, Instant)>,
@@ -634,6 +673,7 @@ impl<'a> Node<'a> {
             place_address: place.address().to_owned(),
             stashes: Stashes {
                 wants: past_sunset,
+                away: past_sunset,
                 ..Stashes::default()
             },
             told_too_much: BTreeSet::new(),
@@ -839,9 +879,6 @@ impl Node<'_> {
             self.local.keep(&found)?;
             self.scanned = Some(Instant::now());
             self.scan_took = started.elapsed();
-            if self.local.waited_for_look() {
-                self.apply(place, Vec::new())?;
-            }
         }
         Ok(())
     }
@@ -1189,6 +1226,7 @@ impl Node<'_> {
                  one, and what changed while away may stay different"
             );
             self.stashes.wants = false;
+            self.stashes.away = false;
         }
     }
 
@@ -1222,6 +1260,7 @@ impl Node<'_> {
                  while away may stay different"
             );
             self.stashes.wants = false;
+            self.stashes.away = false;
         }
         let waiting = self.stashes.taking.is_some() || self.stashes.accepted.is_some();
         if !self.stashes.wants
@@ -1265,6 +1304,14 @@ impl Node<'_> {
     /// The text of a whole stash of this node's database.
     fn make_stash(&self, place: &mut dyn Place) -> Result<Vec<u8>, Error> {
         let settings = self.multi_settings(self.sign[0]);
+        // What the node has not looked at yet is a change since what it noted.
+        self.local.note_for_retrieve(
+            &*settings.store,
+            place.address(),
+            settings.now,
+            &[],
+            false,
+        )?;
         let mut blob = smugglr_multi::stash(place, &settings, true, |_| Ok(()))
             .map_err(|err| Error::Shape(err.to_string()))?;
         blob.graveyard.extend(self.local.live_tombstones(now()));
@@ -1327,14 +1374,16 @@ impl Node<'_> {
             return Ok(());
         };
         let owed = self.outbox.owed_changes(None)?;
+        let (store, away) = (&*self.settings.store, self.stashes.away);
         self.local
-            .note_for_retrieve(&*self.settings.store, place.address(), now(), &owed)?;
+            .note_for_retrieve(store, place.address(), now(), &owed, away)?;
         let settings = self.multi_settings(key);
         let record = smugglr_multi::retrieve(place, std::slice::from_ref(&blob), &settings, &[])
             .map_err(|err| Error::Shape(err.to_string()))?;
         // Rows stopped by `--sync-mode` are named by the retrieve and stay as
-        // they are. Anything worse took nothing, so it is asked for again.
-        if !matches!(record.status, Status::Done | Status::StoppedInPart) {
+        // they are, and the others are taken. A stash refused took nothing, so
+        // it is asked for again.
+        if refused(&record) {
             println!(
                 "smugglr mesh: the stash from {peer} was not taken ({:?})",
                 record.status
@@ -1342,8 +1391,12 @@ impl Node<'_> {
             self.stash_not_taken();
             return Ok(());
         }
+        for line in left_as_they_are(&record, peer) {
+            println!("{line}");
+        }
         self.local.took_stash(place, &blob)?;
         self.stashes.wants = false;
+        self.stashes.away = false;
         self.stashes.failed = 0;
         self.since = now();
         println!(
@@ -2429,15 +2482,17 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use smugglr_core::change::{Change, Op};
+    use smugglr_core::change::{Change, Op, op};
     use smugglr_core::envelope::{Envelope, VERSION};
     use smugglr_core::plan::SyncMode;
-    use smugglr_core::shape::Stamp;
+    use smugglr_core::row_hash::row_hash;
+    use smugglr_core::shape::{Column, Stamp};
     use smugglr_core::steering::Steering;
     use smugglr_place::LocalFile;
 
     use super::{
-        LARGEST, Node, SAY_SILENCE, SILENCE, sealing, silence_due, silence_line, span, unicast,
+        LARGEST, Node, Record, SAY_SILENCE, SILENCE, left_as_they_are, sealing, silence_due,
+        silence_line, span, unicast,
     };
     use crate::wire::{Message, open};
     use crate::{K, Settings};
@@ -2913,6 +2968,199 @@ mod tests {
         assert_eq!(held, ["2026-01-02"]);
         let row = vec!["1".to_owned(), "'2026-01-02'".to_owned()];
         assert_eq!(owed, [(Op::Upsert, row)]);
+        Ok(())
+    }
+
+    fn nobody() -> Arc<Mutex<Vec<SocketAddr>>> {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
+    /// Runs `sql` as another program does.
+    fn write(path: &std::path::Path, sql: &str) -> Tried {
+        Ok(rusqlite::Connection::open(path)?.execute_batch(sql)?)
+    }
+
+    /// The notes at `path`, each as `id body`.
+    fn notes(path: &std::path::Path) -> Tried<Vec<String>> {
+        let connection = rusqlite::Connection::open(path)?;
+        let mut rows = connection.prepare("SELECT id || ' ' || body FROM notes ORDER BY id")?;
+        let rows = rows.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn hashed(id: u8, body: &str) -> [u8; 16] {
+        row_hash(&[&id.to_string(), &format!("'{body}'")])
+    }
+
+    /// Note `id` going from one body to another, made by a third node.
+    fn third(node: &Node, id: u8, from: Option<&str>, to: Option<&str>) -> Tried<Envelope> {
+        let mut envelope = change(id);
+        let hash = |body: Option<&str>| body.map(|body| hashed(id, body));
+        envelope.node = "third".to_owned();
+        envelope.change.op = op(hash(from), hash(to));
+        envelope.change.from = hash(from);
+        envelope.change.to = hash(to);
+        envelope.change.values =
+            to.map_or_else(Vec::new, |body| vec![id.to_string(), format!("'{body}'")]);
+        let table = node.local.table("notes").ok_or("no notes")?;
+        let columns = table.columns.iter().zip(&table.types);
+        let columns: Vec<Column> = columns
+            .map(|(name, kind)| Column {
+                name: name.clone(),
+                kind: kind.clone(),
+            })
+            .collect();
+        envelope.stamp = Stamp::of(&columns);
+        envelope.key_id = smugglr_multi::key_id(&node.sign[0]);
+        envelope.sunset = super::now() + 600;
+        envelope.sign(&node.sign[0]);
+        Ok(envelope)
+    }
+
+    /// A stash of a node whose database held the notes `base` writes when it
+    /// started, and that then ran `sql`.
+    fn stash_of(name: &str, base: &str, sql: &str) -> Tried<Vec<u8>> {
+        let (mut place, settings, path) = made(name, 6_000_000)?;
+        write(&path, base)?;
+        let node = Node::new(&mut place, &settings, nobody())?;
+        write(&path, sql)?;
+        Ok(node.make_stash(&mut place)?)
+    }
+
+    /// #788: a stash made before its giver had what a third node wrote took
+    /// it away here, or put back what it deleted.
+    #[test]
+    fn a_stash_takes_nothing_back_to_before_a_change_applied_here() -> Tried {
+        let (mut place, settings, path) = made("behind", 6_000_000)?;
+        let base = "INSERT INTO notes VALUES (1, 'a'), (2, 'a'), (3, 'a')";
+        write(&path, base)?;
+        let mut node = Node::new(&mut place, &settings, nobody())?;
+        for (id, from, to) in [
+            (1, Some("a"), None),
+            (2, Some("a"), Some("b")),
+            (2, Some("b"), Some("c")),
+            (4, None, Some("new")),
+        ] {
+            let change = third(&node, id, from, to)?;
+            node.apply(&mut place, vec![("third".to_owned(), change)])?;
+        }
+        let here = ["2 c", "3 a", "4 new"];
+        assert_eq!(notes(&path)?, here);
+        // Its copy of the second note is itself an edit, of one older still.
+        let older = "INSERT INTO notes VALUES (1, 'a'), (2, 'z'), (3, 'a')";
+        let edit = "UPDATE notes SET body = 'a' WHERE id = 2";
+        let older = stash_of("behind-giver", older, edit)?;
+        node.take_stash(&mut place, &older, "giver")?;
+        assert_eq!(notes(&path)?, here);
+        // One that is ahead of what was applied here is taken.
+        let base = "INSERT INTO notes VALUES (2, 'c'), (3, 'a'), (4, 'new')";
+        let newer = "UPDATE notes SET body = 'd' WHERE id = 2;
+                     UPDATE notes SET body = 'b' WHERE id = 3; INSERT INTO notes VALUES (5, 'x')";
+        let newer = stash_of("ahead-giver", base, newer)?;
+        node.take_stash(&mut place, &newer, "giver")?;
+        assert_eq!(notes(&path)?, ["2 d", "3 b", "4 new", "5 x"]);
+        // A stash made here tells what a copy taken was made from.
+        let next = String::from_utf8(node.make_stash(&mut place)?)?;
+        let next = smugglr_multi::Blob::from_json(&next).ok_or("not a blob")?;
+        let third = next.changes.iter().find(|copy| copy.change.key == ["3"]);
+        assert_eq!(third.ok_or("no 3")?.change.from, Some(hashed(3, "a")));
+        Ok(())
+    }
+
+    /// The giver made its stash, and only then had the node's own change, and
+    /// acknowledged it: nobody is owed it when the stash is taken.
+    #[test]
+    fn a_stash_takes_nothing_back_to_before_a_change_its_giver_has_since_had() -> Tried {
+        let (mut place, settings, path) = made("since", 6_000_000)?;
+        write(&path, "INSERT INTO notes VALUES (1, 'a'), (2, 'a')")?;
+        let mut node = Node::new(&mut place, &settings, nobody())?;
+        node.peers.insert("giver".to_owned());
+        let older = stash_of(
+            "since-giver",
+            "INSERT INTO notes VALUES (1, 'a'), (2, 'a')",
+            "",
+        )?;
+        let sql = "INSERT INTO notes VALUES (3, 'new'); DELETE FROM notes WHERE id = 1;
+                   UPDATE notes SET body = 'b' WHERE id = 2";
+        write(&path, sql)?;
+        node.look(&mut place)?;
+        for envelope in node.outbox.owed_changes(None)? {
+            node.outbox.ack(&envelope.signature, "giver");
+        }
+        node.outbox.prune(0)?;
+        assert_eq!(node.outbox.owed_changes(None)?.len(), 0);
+        node.take_stash(&mut place, &older, "giver")?;
+        assert_eq!(notes(&path)?, ["2 b", "3 new"]);
+        Ok(())
+    }
+
+    /// Only a node back from past the sunset takes a row its stash lacks for
+    /// one deleted elsewhere, and only of its first.
+    #[test]
+    fn a_row_a_stash_lacks_goes_only_from_a_node_that_was_away() -> Tried {
+        let (mut place, settings, path) = made("lacks", 6_000_000)?;
+        write(&path, "INSERT INTO notes VALUES (1, 'a'), (2, 'a')")?;
+        let one = "INSERT INTO notes VALUES (2, 'z')";
+        let lacks = stash_of("lacks-giver", one, "UPDATE notes SET body = 'a'")?;
+        let mut node = Node::new(&mut place, &settings, nobody())?;
+        node.take_stash(&mut place, &lacks, "giver")?;
+        assert_eq!(notes(&path)?, ["1 a", "2 a"]);
+        settings.store.replace(&node.ran, "1")?;
+        drop(node);
+        let mut node = Node::new(&mut place, &settings, nobody())?;
+        node.take_stash(&mut place, &lacks, "giver")?;
+        assert_eq!(notes(&path)?, ["2 a"]);
+        let empty = stash_of("lacks-all", "", "")?;
+        node.take_stash(&mut place, &empty, "giver")?;
+        assert_eq!(notes(&path)?, ["2 a"]);
+        Ok(())
+    }
+
+    #[test]
+    fn each_row_a_stash_left_as_it_is_is_named() {
+        let stopped = smugglr_core::record::Table::Stopped {
+            rows: vec![smugglr_core::record::Key(vec!["'1'".to_owned()])],
+            not_read_back: Vec::new(),
+            moved: None,
+            why: String::new(),
+        };
+        let tables = [("notes".to_owned(), stopped)].into();
+        let mut record = Record::new(tables, BTreeSet::new(), false, None);
+        let reason = smugglr_core::record::Reason::Graveyard;
+        record.dropped = vec![smugglr_core::record::Dropped::new(&change(2), reason)];
+        let named = left_as_they_are(&record, "b");
+        assert!(
+            named[0].starts_with("smugglr mesh: stopped notes [\"'1'\"]: "),
+            "{named:?}"
+        );
+        assert!(
+            named[1].starts_with("smugglr mesh: dropped a change to notes [\"2\"] "),
+            "{named:?}"
+        );
+        assert_eq!(named.len(), 2);
+    }
+
+    /// One row both changed stops, and the others are taken: they are not the
+    /// node's own changes, and it does not ask for another stash.
+    #[test]
+    fn a_stash_with_a_conflict_in_it_is_taken_all_the_same() -> Tried {
+        let (mut place, settings, path) = made("conflict", 6_000_000)?;
+        let base = "INSERT INTO notes VALUES (1, 'a'), (2, 'a')";
+        write(&path, base)?;
+        let mut node = Node::new(&mut place, &settings, nobody())?;
+        node.peers.insert("giver".to_owned());
+        node.stashes.wants = true;
+        write(&path, "UPDATE notes SET body = 'mine' WHERE id = 1")?;
+        let theirs = "UPDATE notes SET body = 'theirs' WHERE id = 1;
+                      UPDATE notes SET body = 'b' WHERE id = 2; INSERT INTO notes VALUES (3, 'new')";
+        let theirs = stash_of("conflict-giver", base, theirs)?;
+        node.take_stash(&mut place, &theirs, "giver")?;
+        assert_eq!(notes(&path)?, ["1 mine", "2 b", "3 new"]);
+        assert!(!node.stashes.wants, "it was taken");
+        node.look(&mut place)?;
+        let made = node.outbox.owed_changes(None)?;
+        let made: Vec<_> = made.iter().map(|e| e.change.key.concat()).collect();
+        assert_eq!(made, ["1"]);
         Ok(())
     }
 }

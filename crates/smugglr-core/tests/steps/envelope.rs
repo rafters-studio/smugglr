@@ -182,6 +182,7 @@ impl Node {
             last_from: row.map(|row| row.last_from),
             steering: values.map(|values| (UPDATED_AT, values[UPDATED_AT].clone(), None)),
             tombstone: self.graveyard.get(&change.key).cloned(),
+            ..Here::default()
         }
     }
 

@@ -30,16 +30,39 @@ pub struct Device {
     /// Each key's hash at the last stash, by table.
     pub baseline: BTreeMap<String, Hashes>,
     /// Each key's last applied `from`: the `from` of the change that brought
-    /// the row to its hash here.
+    /// the row to its hash here. None is kept for a row a whole blob brought
+    /// that says no `from`, nor from before the device was last away.
     pub last_from: BTreeMap<Row, Option<[u8; 16]>>,
     /// The delete envelopes kept until their sunset, one per key.
     pub graveyard: BTreeMap<Row, Envelope>,
     /// The dropped log: each change dropped here, envelope and values, by
     /// which a replay re-sends it.
     pub dropped: Vec<Envelope>,
+    /// When the device last retrieved, in seconds since the Unix epoch; 0 when
+    /// it never has, or not since this was kept.
+    pub retrieved: u64,
+    /// The device was away past the sunset, and has since taken no whole blob
+    /// that says what was deleted.
+    pub away: bool,
 }
 
 impl Device {
+    /// Notes, before a stash or a retrieve, whether the device comes back at
+    /// `now` from longer than the `graveyard` window. All it holds is old then,
+    /// so what brought a row it holds is not worth keeping: a row that came
+    /// since is told by having it. One that never retrieved holds only its own
+    /// rows, and was not away. Returns what brought each row, as it was known.
+    pub fn back(&mut self, now: u64, graveyard: u64) -> BTreeMap<Row, Option<[u8; 16]>> {
+        let brought = self.last_from.clone();
+        if !self.away && self.retrieved > 0 && now > self.retrieved.saturating_add(graveyard) {
+            self.away = true;
+            let held = &self.baseline;
+            self.last_from
+                .retain(|(name, key), _| held.get(name).is_none_or(|rows| !rows.contains_key(key)));
+        }
+        brought
+    }
+
     /// Opens what multi keeps for the place at `address`, in `store`; a
     /// place that never stashed or retrieved has nothing.
     ///
@@ -67,6 +90,8 @@ impl Device {
                 .get("stashed")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            retrieved: json.get("retrieved").and_then(Value::as_u64).unwrap_or(0),
+            away: json.get("away").and_then(Value::as_bool).unwrap_or(false),
             ..Self::default()
         };
         // A hash as the file holds it: hex, or `null` for no row.
@@ -139,6 +164,8 @@ impl Device {
         let dropped: Vec<Value> = self.dropped.iter().map(Envelope::to_json).collect();
         let text = json!({
             "stashed": self.stashed,
+            "retrieved": self.retrieved,
+            "away": self.away,
             "rows": rows,
             "graveyard": graveyard,
             "dropped": dropped,

@@ -134,10 +134,6 @@ pub(crate) struct Local {
     dropped: Vec<Envelope>,
     /// What the place stood at before the last complete look.
     looked: Option<(i64, u64)>,
-    /// A complete look has been made since the node started.
-    has_looked: bool,
-    /// A change waits for the first look ([`Local::until_looked`]).
-    until_look: bool,
     /// The furthest steering values read as of the last complete look on
     /// 2jz-gte; `None` until there is one.
     tops: Option<Tops>,
@@ -171,8 +167,6 @@ impl Local {
             oversized: HashSet::new(),
             dropped: Vec::new(),
             looked: None,
-            has_looked: false,
-            until_look: false,
             tops: None,
             whole_at: 0,
             narrow: false,
@@ -339,7 +333,6 @@ impl Local {
             self.remember_move(envelope);
         }
         self.looked = look.version;
-        self.has_looked |= !look.full;
         if look.tops.is_some() {
             self.tops.clone_from(&look.tops);
             self.whole_at = look.whole_at.unwrap_or(self.whole_at);
@@ -613,11 +606,23 @@ impl Local {
                     row_hash(&columns)
                 });
                 let at = (name.to_owned(), key);
+                // Changed by an app here since the node last noted it, and so
+                // sent to nobody.
+                let noted = self.baseline.get(name).and_then(|rows| rows.get(&at.1));
+                let own = noted.copied() != hash;
+                let before = self.last_from.get(&at).copied();
+                let (last_from, past) = if own {
+                    let past = [noted.copied(), before.flatten()];
+                    (Some(noted.copied()), past.into_iter().flatten().collect())
+                } else {
+                    (before, Vec::new())
+                };
                 here.insert(
                     at.clone(),
                     Here {
                         hash,
-                        last_from: self.last_from.get(&at).copied(),
+                        last_from,
+                        past,
                         steering: steering
                             .and_then(|i| Some((i, row?.get(i)?.clone(), format.cloned()))),
                         tombstone: self.tombstones.get(&at).cloned(),
@@ -634,15 +639,33 @@ impl Local {
     /// come back and a row edited here goes through `--sync-mode`. A row with a
     /// change in `owed`, oldest first, counts as changed here, from before
     /// that change: nobody may have it yet, so a stash must not overwrite it.
+    /// Its tombstones are told too, and what brought each row here, unless the
+    /// node was `away`: a stash is newer then than all it holds.
     pub(crate) fn note_for_retrieve(
         &self,
         store: &dyn Store,
         address: &str,
         now: u64,
         owed: &[Envelope],
+        away: bool,
     ) -> Result<(), Error> {
         let mut device = smugglr_memory::Device::open(store, address)?;
         device.stashed = true;
+        device.away = away;
+        device.retrieved = now;
+        let tombstones = self.live_tombstones(now).into_iter();
+        device.graveyard.extend(tombstones.map(|gone| {
+            let row = (gone.change.table.clone(), gone.change.key.clone());
+            (row, gone)
+        }));
+        device.last_from.clear();
+        if !away {
+            let brought = self
+                .last_from
+                .iter()
+                .map(|(row, from)| (row.clone(), *from));
+            device.last_from.extend(brought);
+        }
         device.baseline.clone_from(&self.baseline);
         let mut seen = HashSet::new();
         for envelope in owed {
@@ -705,6 +728,17 @@ impl Local {
                     None => drop(noted.remove(&key)),
                 }
                 self.last_from.remove(&(table.name.clone(), key));
+            }
+        }
+        // What a copy taken was made from goes on with it, in a stash made
+        // here too.
+        for change in blob.changes.iter().map(|copy| &copy.change) {
+            let noted = self.baseline.get(&change.table);
+            if change.from.is_some()
+                && noted.and_then(|rows| rows.get(&change.key)).copied() == change.to
+            {
+                let row = (change.table.clone(), change.key.clone());
+                self.last_from.insert(row, change.from);
             }
         }
         for tombstone in &blob.graveyard {
@@ -809,16 +843,7 @@ impl Local {
     ) -> Result<Applied, Error> {
         let refs: Vec<&Envelope> = envelopes.iter().collect();
         let here = self.here(place, settings, &refs)?;
-        let later = (!replayed).then(|| self.until_looked(envelopes, &here));
-        let later = later.flatten();
         let mut applied = Applied::default();
-        let envelopes = match &later {
-            Some((waiting, others)) => {
-                applied.waiting.clone_from(waiting);
-                others
-            }
-            None => envelopes,
-        };
         let here = |change: &Change| {
             here.get(&(change.table.clone(), change.key.clone()))
                 .cloned()
@@ -909,39 +934,6 @@ impl Local {
             self.remember_tombstone(envelope);
         }
         Ok(applied)
-    }
-
-    /// Before the node's first look: the changes among `envelopes` to rows
-    /// changed `here` that it has not noticed, and the others; `None` when
-    /// there are none. A node that has just started does not know which copies
-    /// it has heard. Decided now, a late one could take the place of such a
-    /// change, and nobody would hear of it (#790), so they wait for that look.
-    fn until_looked(
-        &mut self,
-        envelopes: &[Envelope],
-        here: &HashMap<Row, Here>,
-    ) -> Option<(Vec<Envelope>, Vec<Envelope>)> {
-        if self.has_looked || !here.iter().any(|(row, here)| self.unnoticed(row, here)) {
-            return None;
-        }
-        self.until_look = true;
-        Some(envelopes.iter().cloned().partition(|envelope| {
-            let row = (envelope.change.table.clone(), envelope.change.key.clone());
-            here.get(&row)
-                .is_some_and(|here| self.unnoticed(&row, here))
-        }))
-    }
-
-    /// Whether `row`, which is as `here` says, was changed here since the node
-    /// last noted it, but for a row it refused to send.
-    fn unnoticed(&self, row: &Row, here: &Here) -> bool {
-        let noted = self.baseline.get(&row.0).and_then(|rows| rows.get(&row.1));
-        noted.copied() != here.hash && !self.oversized.contains(&(row.clone(), here.hash))
-    }
-
-    /// Whether a change has waited for the look just made; asked once.
-    pub(crate) fn waited_for_look(&mut self) -> bool {
-        std::mem::take(&mut self.until_look)
     }
 
     /// Writes `envelopes`, all to the table `name`, in one transaction, each
@@ -1440,26 +1432,44 @@ mod tests {
         Ok(())
     }
 
-    /// Before the first look, a change to a row edited here and not yet noticed
-    /// waits for it, and is not named (#790). One to a row too large to send, which stays
-    /// other than noted, does not wait for ever.
+    /// An edit too large to send is still this node's own: a change made from
+    /// the same row is decided against it, and does not wait for ever.
     #[test]
-    fn a_change_waits_unnamed_for_the_look_but_not_over_a_row_too_large_to_send() -> Tried {
+    fn a_change_is_decided_against_an_edit_too_large_to_send() -> Tried {
+        for looked in [false, true] {
+            let mut node = Node::new()?;
+            node.settings.max_value = 20;
+            let f = hash(&row("f", "2026-01-01"));
+            let theirs = node.signed(Some(f), row("theirs", "2026-01-03"));
+            node.write_outside("mine, and too large to be sent", "2026-01-02")?;
+            if looked {
+                node.local
+                    .changes(&mut node.place, &node.settings, &SIGN, NOW, 9, |_| 1)?;
+            }
+            let applied = node.take(std::slice::from_ref(&theirs))?;
+            assert_eq!(applied.waiting.len(), 0);
+            assert_eq!(node.body()?, "theirs");
+        }
+        Ok(())
+    }
+
+    /// A late insert of a row edited since and then deleted here is one the
+    /// node has moved past, and is not named (#796).
+    #[test]
+    fn a_late_insert_of_a_row_edited_and_then_deleted_here_is_skipped() -> Tried {
         let mut node = Node::new()?;
-        node.settings.max_value = 20;
-        let f = hash(&row("f", "2026-01-01"));
-        let theirs = node.signed(Some(f), row("theirs", "2026-01-03"));
-
-        node.write_outside("mine, and too large to be sent", "2026-01-02")?;
-        let applied = node.take(std::slice::from_ref(&theirs))?;
-        assert_eq!(applied.waiting, std::slice::from_ref(&theirs));
-        assert!(node.local.held.is_empty(), "it is not named");
-        assert!(node.local.waited_for_look());
-
-        node.local
-            .changes(&mut node.place, &node.settings, &SIGN, NOW, 9, |_| 1)?;
-        node.take(std::slice::from_ref(&theirs))?;
-        assert!(!node.local.waited_for_look(), "it is decided");
+        let new = |body: &str| vec!["'2'".to_owned(), format!("'{body}'"), "'2026'".to_owned()];
+        let mut insert = node.signed(None, new("one"));
+        insert.change.key = vec!["'2'".to_owned()];
+        insert.sign(&SIGN);
+        let mut edit = node.signed(insert.change.to, new("two"));
+        edit.change.key = vec!["'2'".to_owned()];
+        edit.sign(&SIGN);
+        node.take(&[insert.clone(), edit])?;
+        Connection::open(&node.path)?.execute_batch("DELETE FROM notes WHERE id = '2'")?;
+        let applied = node.take(std::slice::from_ref(&insert))?;
+        assert_eq!(applied.has, [insert.signature]);
+        assert_eq!(applied.wrote.len(), 0);
         Ok(())
     }
 
@@ -1663,8 +1673,8 @@ mod tests {
         Ok(())
     }
 
-    /// Once a node has looked, a change that meets a row edited here a moment
-    /// ago waits for nothing, and makes no look read every row (#790).
+    /// A change that meets a row edited here a moment ago makes no look read
+    /// every row (#790).
     #[test]
     fn on_2jz_gte_a_running_nodes_look_stays_narrow_when_a_change_meets_an_edit() -> Tried {
         let mut node = Node::new()?;
@@ -1675,7 +1685,6 @@ mod tests {
         let theirs = node.signed(Some(f), row("theirs", "2026-01-03"));
         node.local
             .apply(&mut place, &node.settings, &SIGN, &[theirs], NOW)?;
-        assert!(!node.local.waited_for_look());
         let asked = look_2jz(&mut node, &mut place, 9)?.1;
         assert_eq!(asked, "2025-12-31T23:50:00.000Z");
         Ok(())
