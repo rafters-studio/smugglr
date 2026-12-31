@@ -1,12 +1,11 @@
 //! Retrieve: verify blobs and apply them by the envelope rules, in any
 //! order.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use smugglr_core::change::{Change, op};
 use smugglr_core::envelope::{
-    self, Arrival, Envelope, Here, Steered, receive, receive_replayed, unread_between,
+    self, Arrival, Carried, Envelope, Here, Steered, receive_as, unread_between,
 };
 use smugglr_core::hex::{hex, unhex};
 use smugglr_core::plan::{Hashes, Side, SyncMode};
@@ -15,7 +14,6 @@ use smugglr_core::record::{
     PAST_SUNSET, REFUSED, Record, WAITING, with_unread,
 };
 use smugglr_core::shape::Mismatch;
-use smugglr_core::steering::further_on;
 use smugglr_memory::{Device, Row};
 use smugglr_place::{Key, Place, Table, landed};
 
@@ -23,9 +21,7 @@ use crate::{Blob, Error, Settings, columns, hashes, rows, stamp, tables};
 
 /// Retrieves `blobs` into `place`: each blob's header stamps are checked
 /// against the place's tables first, and any difference stops the run before
-/// a change is applied. Whole blobs are taken first: every row not changed
-/// here since this device's last stash becomes the blob's, and the blob's
-/// graveyard joins the device's. Every other blob's envelopes are then
+/// a change is applied. Whole blobs are taken first, then every other blob's envelopes are then
 /// received together, in turn until no more apply, so blobs apply in any
 /// order. The record is done when every change was applied, skipped or
 /// dropped at its sunset or the graveyard. With one blob, it names the
@@ -69,6 +65,7 @@ pub fn retrieve(
     for (blob, why) in refused {
         run.refuse(blob, why);
     }
+    run.device.back(settings.now, settings.graveyard);
     for blob in blobs.iter().filter(|blob| blob.whole) {
         run.take_whole(place, blob, settings)?;
     }
@@ -80,6 +77,9 @@ pub fn retrieve(
         .cloned()
         .collect();
     run.receive_all(place, envelopes, settings)?;
+    if !blobs.is_empty() && !run.device.away {
+        run.device.retrieved = settings.now;
+    }
     let mut record = run.finish(place, ignored, settings)?;
     record.targets_remaining = remaining;
     Ok(record)
@@ -96,7 +96,7 @@ pub fn retrieve(
 pub fn replay(place: &mut dyn Place, change: &str, settings: &Settings) -> Result<Record, Error> {
     let (tables, ignored) = tables(place, settings)?;
     let mut run = Run::open(place, tables, settings)?;
-    run.replayed = true;
+    run.carried = Carried::Replay;
     let not_dropped = || Error::NotDropped(change.to_owned());
     let hash: [u8; 32] = unhex(change)
         .and_then(|bytes| bytes.try_into().ok())
@@ -249,9 +249,8 @@ struct Run {
     /// Each row written and the hash it must read back with.
     expected: BTreeMap<String, BTreeMap<Key, Option<[u8; 16]>>>,
     dropped: Vec<Dropped>,
-    /// The run replays a change from the dropped log: the graveyard does
-    /// not drop it.
-    replayed: bool,
+    /// How what the run is receiving came.
+    carried: Carried,
 }
 
 impl Run {
@@ -334,160 +333,74 @@ impl Run {
         Ok(landed)
     }
 
-    /// Takes a whole blob: every row not changed here since the last stash
-    /// becomes the blob's, and its graveyard joins the device's. This
-    /// device's own changes since its last stash stay, for its next stash,
-    /// unless the blob's copy also differs from the row at that stash (on a
-    /// first retrieve, any row held here that differs): that row is decided
-    /// by `--sync-mode` and named, overwritten or stopped (FR-SMUGGLR-071).
-    /// An envelope past its own sunset is dead (FR-SMUGGLR-076): its row is
-    /// left as it is here, and a dead tombstone is not kept.
+    /// Takes a whole blob, decided by the one path (FR-SMUGGLR-075): its
+    /// graveyard first, then its copies. A row it does not hold stays, unless
+    /// the device was away past the sunset: then the row was deleted
+    /// elsewhere, and the delete is dead, but for a row changed here since. A
+    /// device's first stash, in which no copy has a `from`, says nothing of a
+    /// row it does not hold, as its maker never had it; a delete in its
+    /// graveyard is one it heard of. An envelope past its own sunset is dead
+    /// (FR-SMUGGLR-076), and its row is left as it is.
     fn take_whole(
         &mut self,
         place: &mut dyn Place,
         blob: &Blob,
         settings: &Settings,
     ) -> Result<(), Error> {
-        let now = settings.now;
-        let mut rows: BTreeMap<&str, BTreeMap<&Key, &Envelope>> = BTreeMap::new();
-        let mut dead: BTreeMap<&str, BTreeSet<&Key>> = BTreeMap::new();
-        for envelope in &blob.changes {
-            let change = &envelope.change;
-            if !self.tables.contains_key(&change.table) {
-                continue;
-            }
-            if now > envelope.sunset {
-                dead.entry(&change.table).or_default().insert(&change.key);
-                continue;
-            }
-            // Every envelope of a whole blob verified before it was taken.
-            rows.entry(&change.table)
-                .or_default()
-                .insert(&change.key, envelope);
+        let old = self.device.away;
+        let tells = |envelope: &Envelope| envelope.change.from.is_some();
+        let tells = blob.changes.iter().any(tells);
+        // Until a blob tells, what comes is new since the device is back.
+        self.device.away = old && !tells;
+        self.carried = Carried::Copy { old };
+        let held = rows_of(blob);
+        for (envelopes, deletes) in [(&blob.graveyard, true), (&blob.changes, false)] {
+            // A row the blob holds beside its delete was made again since.
+            let live = envelopes.iter().filter(|envelope| {
+                let row = (&envelope.change.table, &envelope.change.key);
+                self.tables.contains_key(row.0)
+                    && settings.now <= envelope.sunset
+                    && !(deletes && held.contains(&row))
+            });
+            let live = live.cloned().collect();
+            self.receive_all(place, live, settings)?;
         }
-        let names: Vec<String> = blob
-            .stamps
-            .keys()
-            .filter(|name| self.tables.contains_key(*name))
-            .cloned()
-            .collect();
-        for name in names {
-            self.load(place, &name)?;
-            let here = self.here.get(&name).cloned().unwrap_or_default();
-            let at_stash = self.device.baseline.remove(&name).unwrap_or_default();
-            let mut baseline = at_stash.clone();
-            let dead = dead.remove(name.as_str()).unwrap_or_default();
-            // A row changed here since the last stash, or whose envelope in
-            // the blob is dead, is left as it is here.
-            let own = |key: &Key| here.get(key) != at_stash.get(key) || dead.contains(key);
-            let theirs = rows.remove(name.as_str()).unwrap_or_default();
-            let mut changes = Vec::new();
-            // Changed here and in the blob since the last stash, each to a
-            // different copy: `--sync-mode` decides.
-            let conflicts: Vec<Envelope> = theirs
-                .iter()
-                .filter(|(key, envelope)| {
-                    let to = envelope.change.to;
-                    own(key) && to != at_stash.get(**key).copied() && to != here.get(**key).copied()
-                })
-                .map(|(_, envelope)| (*envelope).clone())
-                .collect();
-            let overwriting = self.overwrites(place, &name, &conflicts, &here, settings)?;
-            for (key, envelope) in &theirs {
-                let (from, to) = (here.get(*key).copied(), envelope.change.to);
-                if (!own(key) || overwriting.contains(*key)) && from != to {
-                    changes.push(Change {
-                        op: op(from, to),
-                        from,
-                        ..envelope.change.clone()
-                    });
-                }
-            }
-            for (key, hash) in &here {
-                if !own(key) && !theirs.contains_key(key) {
-                    changes.push(Change {
-                        op: op(Some(*hash), None),
-                        table: name.clone(),
-                        key: key.clone(),
-                        from: Some(*hash),
-                        to: None,
-                        values: Vec::new(),
-                    });
-                }
-            }
-            let landed = self.write(place, &name, &changes)?;
-            let landed: BTreeSet<Key> = changes
-                .into_iter()
-                .zip(landed)
-                .filter_map(|(change, landed)| landed.then_some(change.key))
-                .collect();
-            for key in overwriting.into_iter().filter(|key| landed.contains(key)) {
-                let moves = self.moves.entry(name.clone()).or_default();
-                moves.overwritten_in_target.push(Named(key));
-            }
-            for key in here.keys().chain(theirs.keys().copied()) {
-                if own(key) {
-                    continue;
-                }
-                let to = theirs.get(key).and_then(|envelope| envelope.change.to);
-                let unchanged = here.get(key).copied() == to;
-                if !unchanged && !landed.contains(key) {
-                    continue;
-                }
-                self.device.last_from.remove(&(name.clone(), key.clone()));
-                set(&mut baseline, key, to);
-            }
-            self.device.baseline.insert(name, baseline);
+        if old && tells {
+            self.delete_missing(place, blob)?;
         }
-        // The graveyard verified before the blob was taken (`refusal`); a
-        // tombstone past its own sunset is dead, and skipped on its own.
-        for tombstone in &blob.graveyard {
-            let change = &tombstone.change;
-            if self.tables.contains_key(&change.table) && now <= tombstone.sunset {
-                self.device
-                    .graveyard
-                    .entry((change.table.clone(), change.key.clone()))
-                    .or_insert_with(|| tombstone.clone());
-            }
-        }
+        self.carried = Carried::Change;
         self.device.stashed = true;
         Ok(())
     }
 
-    /// Decides each of `conflicts`, a whole blob's copies of rows of `name`
-    /// changed here and in the blob, by `--sync-mode`, and returns the keys
-    /// whose copy in the blob overwrites the row here. Under `last` the copy
-    /// whose steering value is further on is kept; every other row is named
-    /// stopped.
-    fn overwrites(
-        &mut self,
-        place: &mut dyn Place,
-        name: &str,
-        conflicts: &[Envelope],
-        here: &Hashes,
-        settings: &Settings,
-    ) -> Result<BTreeSet<Key>, Error> {
-        let steering = self.steering(place, conflicts, settings)?;
-        let mut overwriting = BTreeSet::new();
-        for envelope in conflicts {
-            let change = &envelope.change;
-            let row: Row = (name.to_owned(), change.key.clone());
-            let further = steering.get(&row).and_then(|(at, mine, format)| {
-                further_on(change.values.get(*at)?, mine, format.as_ref())
-            });
-            if further.is_none() {
-                self.note_unread(change, steering.get(&row), settings);
-            }
-            match further {
-                Some(Ordering::Greater) => drop(overwriting.insert(change.key.clone())),
-                Some(Ordering::Less) => {}
-                _ if here.contains_key(&change.key) => {
-                    self.name(name, &change.key, CHANGED_HERE_AND_IN_BLOB);
-                }
-                _ => self.name(name, &change.key, EDIT_VERSUS_DELETE),
+    /// Deletes each row the whole `blob` does not hold, but for one changed
+    /// here, or by a change taken, since the device came back.
+    fn delete_missing(&mut self, place: &mut dyn Place, blob: &Blob) -> Result<(), Error> {
+        let held = rows_of(blob);
+        for name in blob.stamps.keys() {
+            self.load(place, name)?;
+            let here = self.here.get(name).into_iter().flatten();
+            let gone: Vec<Change> = here
+                .filter(|(key, hash)| {
+                    !held.contains(&(name, *key))
+                        && self.brought(name, key, Some(**hash)).last_from.is_none()
+                })
+                .map(|(key, hash)| Change {
+                    op: op(Some(*hash), None),
+                    table: name.clone(),
+                    key: key.clone(),
+                    from: Some(*hash),
+                    to: None,
+                    values: Vec::new(),
+                })
+                .collect();
+            let landed = self.write(place, name, &gone)?;
+            let baseline = self.device.baseline.entry(name.clone()).or_default();
+            for (change, _) in gone.iter().zip(landed).filter(|(_, landed)| *landed) {
+                baseline.remove(&change.key);
             }
         }
-        Ok(overwriting)
+        Ok(())
     }
 
     /// Receives `pending` together, writes what applies, and receives what
@@ -509,11 +422,7 @@ impl Run {
             let steering = self.steering(place, &pending, settings)?;
             let here = |change: &Change| self.arrives_at(change, &steering);
             let (key, mode, now) = (&settings.key, settings.sync_mode, settings.now);
-            let arrivals = if self.replayed {
-                receive_replayed(&pending, key, mode, now, here)
-            } else {
-                receive(&pending, key, mode, now, here)
-            };
+            let arrivals = receive_as(self.carried, &pending, key, mode, now, here);
             let mut applying: BTreeMap<String, Vec<&Envelope>> = BTreeMap::new();
             let mut waiting = Vec::new();
             for (envelope, arrival) in pending.iter().zip(arrivals) {
@@ -577,8 +486,16 @@ impl Run {
                         continue;
                     }
                     applied = true;
+                    // A copy replaces what it was not made from, too; it is
+                    // named when that was changed here.
+                    let mine = !matches!(self.carried, Carried::Copy { .. })
+                        || change.from.is_some()
+                            && self
+                                .brought(&name, &change.key, change.from)
+                                .last_from
+                                .is_some();
                     self.applied(&name, envelope, change.from);
-                    if change.from != envelope.change.from {
+                    if mine && change.from != envelope.change.from {
                         let moves = self.moves.entry(name.clone()).or_default();
                         moves.overwritten_in_target.push(Named(change.key));
                     }
@@ -606,38 +523,48 @@ impl Run {
         if baseline.get(&change.key).copied() == before {
             set(baseline, &change.key, change.to);
         }
-        self.device.last_from.insert(row.clone(), change.from);
+        let copy = matches!(self.carried, Carried::Copy { .. });
+        if copy && change.from.is_none() && !self.device.away {
+            self.device.last_from.remove(&row);
+        } else {
+            self.device.last_from.insert(row.clone(), change.from);
+        }
         if change.to.is_none() {
             self.device.graveyard.insert(row, envelope.clone());
         }
     }
 
-    /// The row a change arrives at: its hash here; the `from` of this
-    /// device's own change since its last stash, or else of the last change
-    /// applied here; its steering value; and its tombstone.
-    fn arrives_at(&self, change: &Change, steering: &BTreeMap<Row, Steered>) -> Here {
-        let row: Row = (change.table.clone(), change.key.clone());
-        let hash = self
-            .here
-            .get(&change.table)
-            .and_then(|here| here.get(&change.key))
-            .copied();
-        let at_stash = self
-            .device
-            .baseline
-            .get(&change.table)
-            .and_then(|baseline| baseline.get(&change.key))
-            .copied();
-        let last_from = if self.device.stashed && hash != at_stash {
-            Some(at_stash)
-        } else {
-            self.device.last_from.get(&row).copied()
-        };
+    /// The row `key` of `name`, which is at `hash`, as the decision path reads
+    /// it: the `from` of the change that brought it there, as far as it is
+    /// known, this device's own since its last stash or else the last applied;
+    /// and, for its own, what the row was before.
+    fn brought(&self, name: &str, key: &Key, hash: Option<[u8; 16]>) -> Here {
+        let baseline = self.device.baseline.get(name);
+        let at_stash = baseline.and_then(|rows| rows.get(key)).copied();
+        let row = (name.to_owned(), key.clone());
+        let before = self.device.last_from.get(&row).copied();
+        // Before a first stash, a row here is the device's own to a whole
+        // blob, whose copies wait for nothing.
+        let copies = matches!(self.carried, Carried::Copy { .. });
+        let own = (self.device.stashed || copies) && hash != at_stash;
+        let past = [at_stash, before.flatten()].into_iter().flatten();
         Here {
             hash,
-            last_from,
+            last_from: if own { Some(at_stash) } else { before },
+            past: past.filter(|_| own).collect(),
+            ..Here::default()
+        }
+    }
+
+    /// The row a change arrives at, with its steering value and its tombstone.
+    fn arrives_at(&self, change: &Change, steering: &BTreeMap<Row, Steered>) -> Here {
+        let row: Row = (change.table.clone(), change.key.clone());
+        let here = self.here.get(&change.table);
+        let hash = here.and_then(|here| here.get(&change.key)).copied();
+        Here {
             steering: steering.get(&row).cloned(),
             tombstone: self.device.graveyard.get(&row).cloned(),
+            ..self.brought(&row.0, &row.1, hash)
         }
     }
 
@@ -679,6 +606,12 @@ impl Run {
         }
         Ok(steering)
     }
+}
+
+/// The rows a whole blob holds, by table and key.
+fn rows_of(blob: &Blob) -> BTreeSet<(&String, &Key)> {
+    let copies = blob.changes.iter().map(|envelope| &envelope.change);
+    copies.map(|copy| (&copy.table, &copy.key)).collect()
 }
 
 /// Sets `key`'s hash in `hashes` to `to`, or removes it when `to` is `None`.

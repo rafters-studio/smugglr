@@ -99,8 +99,10 @@ fn retrieve_on_b(
 #[test]
 fn a_whole_blob_whose_tombstone_died_after_the_stash_is_still_taken() -> Result<(), String> {
     let (folder, settings) = devices()?;
-    stash(&mut place(&folder, "a")?, &settings, false, |_| Ok(()))
+    let blob = stash(&mut place(&folder, "a")?, &settings, false, |_| Ok(()))
         .map_err(|err| err.to_string())?;
+    // b retrieves now, and then not until n2's delete is dead.
+    retrieve_on_b(&folder, &settings, &blob)?;
     // a deletes n2 at NOW: its tombstone's sunset is NOW + 600.
     sql(&folder, "a", "DELETE FROM notes WHERE id = 'n2'")?;
     stash(&mut place(&folder, "a")?, &settings, false, |_| Ok(()))
