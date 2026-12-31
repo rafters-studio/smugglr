@@ -6,12 +6,64 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-In 0.6.7 and earlier, a sync could delete a row it had just refused to carry,
-in the only place that had it. It took a new row with a value over `max_value`
-(2 MB when unset) or a place's own limit, which references another row by a
-foreign key with `ON DELETE CASCADE`, and that other row deleted in the other
-place. The run carried the delete, the cascade took the refused row, and the
-run said "done" and exited 0.
+## [0.7.0] - 2026-12-31
+
+libSQL, at Turso, at Bunny or on a server of your own, and rqlite are places
+now. A D1 table over 50 MB syncs. An idle `smugglr mesh` node on a local file
+costs next to nothing, and the mesh can run on the 2jz-gte engine.
+
+0.6.7 and earlier can lose rows in ways this release mends, so upgrade:
+
+- A sync could delete a row it had just refused to carry, in the only place
+  that had it (#755). It took a new row with a value over `max_value` (2 MB
+  when unset) or a place's own limit, which references another row by a foreign
+  key with `ON DELETE CASCADE`, and that other row deleted in the other place.
+  The run carried the delete, the cascade took the refused row, and the run
+  said "done" and exited 0.
+- `smugglr sync --migratr` could empty tables below the one it rebuilt (#783).
+- `smugglr retrieve` of a whole blob could undo newer changes and delete rows
+  that nobody had deleted (#788), and a blob taken again could bring back a row
+  deleted here (#796).
+- A mesh node started again forgot a machine that was asleep (#772), and could
+  bring back a row deleted just before (#790).
+- A hosted place could keep the older of two changes to one row (#778).
+
+Known issues:
+
+- A device that has retrieved nothing for longer than the sunset, 12 hours when
+  unset, can still lose rows to a whole blob whose maker never had them (#788).
+  They are named, and the run says done. It can happen after one night: a note
+  stashed in the evening is past its sunset the next noon, so the other device
+  drops it, and its whole blob lacks it. If you pass blobs between devices, set
+  `graveyard` to more than you are ever away, such as 1209600 for 14 days, on
+  every device, and keep the blobs that long (#801). A browser tab takes it as
+  `graveyard` in what is passed to `stash` and `retrieve`. Do it while the
+  devices are in step. A row made again under a key deleted in that time is
+  dropped, and named, until the 14 days are up. For a mesh of three or more,
+  see #773 first.
+- Two cases can still end "done" with the wrong copy of a row (#788). A new
+  device takes the whole blob of a device that had been away, and then an older
+  one from another device: an edit can go back to the one before it. And where
+  devices began as copies of one database, an edit made before a device's first
+  stash gives way to a delete in another's whole blob.
+- A mesh node that gives a stash before it has looked at its own latest changes
+  can leave one of them different on the node that takes it (#780). A database
+  file over `stash_max`, 64 MB when unset, is never sent as a stash. On a very
+  busy machine, our tests with a 30-second sunset also left rows different that
+  no node named, and the cause is not known.
+- In a mesh, what is owed to a machine that is asleep, or gone and not removed,
+  can fill a node's outbox. The node then sends new changes to nobody until the
+  sunset (#773). `smugglr mesh remove` takes a machine off for good.
+- A mesh change that passes its sunset, 12 hours when unset, before a machine
+  has acknowledged it is let go, and the node that made it does not say so
+  (#779). Nor does a row reach a machine that its writer had not yet met when
+  the others took it: bring that machine up to date with stash and retrieve.
+- A device that already held the same rows before its first `retrieve` does not
+  send a delete it makes before its next stash (#795).
+- With `--sync-mode last`, a row edited more than once on another device, with
+  yours between its edits, stops in `retrieve` (#787).
+- A row added in the other place during a sync, beneath a row the sync deletes
+  there, goes with an `ON DELETE CASCADE` and is not named (#792).
 
 ### Fixed
 
@@ -47,31 +99,17 @@ run said "done" and exited 0.
   the record says that, and not that something is missing.
 - A whole blob no longer undoes what is newer than it (#788). From 0.6.0 to
   0.6.7, `smugglr retrieve` of a whole blob (one stashed with `--whole`, or a
-  device's first stash) put every row not changed here since the last stash
-  back to the blob's copy, and deleted every row it did not hold. A note taken
-  from another device since was deleted, a deleted one came back, and the run
-  said "done". Two whole blobs in one folder did it too, when the older was
-  read last, and of two devices that each began with notes of their own, one
-  lost them. A whole blob's rows are now decided as every other change is. A
-  row the blob does not hold stays, unless its graveyard has the delete. A row
-  that was changed here and differs from a copy smugglr cannot place stops and
-  is named, or follows `--sync-mode last`; so does an edit here against a
-  delete in the blob. A whole stash now carries a delete for each row deleted
-  since the last stash, and what each row was before its last change: update
-  every device, or a copy from 0.6.7 or earlier that differs from the row here
-  stops, and a row deleted there can stay here. A device that comes back after
-  longer than the sunset still takes a row a whole blob lacks for one deleted
-  elsewhere, and names it, but not a row that came or changed since it is back,
-  and not from a blob that says of no row what it was before, as a device's
-  first stash does and every one of 0.6.7: deleted rows stay until another
-  whole blob comes. A device that never retrieved keeps all its rows. So take
-  the whole blob of a device that had yours: one that never did, and has
-  stashed more than once, still takes them away. Two cases end "done" with the
-  wrong copy, since nothing kept tells which is the later. A note that a device
-  took from the whole blob of one that had itself been away can go back to an
-  older edit in another device's whole blob. And where devices began as copies
-  of one database, an edit made before a device's first stash gives way to a
-  delete in another's whole blob.
+  device's first stash) put back every row not changed here since the last
+  stash, and deleted every row it did not hold. Newer notes went, deleted ones
+  came back, and the run said "done". Its rows are now decided as every other
+  change is. One that was changed here, and differs from a copy smugglr cannot
+  place, stops and is named, or follows `--sync-mode last`. A row the blob does
+  not hold stays, unless the blob has its delete, or this device was away past
+  the sunset: then it goes, and is named. A device's first stash never takes a
+  row away for lacking it.
+
+  Update every device. A copy from 0.6.7 or earlier that differs from the row
+  here stops, and a row deleted there can stay here.
 - An old copy of a row no longer undoes a delete or an edit made here that
   nobody has been sent yet (#790, #796). From 0.6.0 to 0.6.7, a blob taken
   again brought back a note deleted here and not yet stashed, in the version it
@@ -86,8 +124,9 @@ run said "done" and exited 0.
   hashed every row again and again, waiting only twice as long as the last
   read took: on a large database about a third of a core, for as long as it
   ran. Two nodes on a database of 1.2 GB used 436 and 490 minutes of CPU in
-  about 25 hours. A node now asks SQLite whether anything was committed since
-  it last looked, and reads the tables only then. When something did change,
+  about 25 hours. A node on a local file now asks SQLite whether anything was
+  committed since it last looked, and reads the tables only then. A node on a
+  service, such as D1, still reads them again and again. When something did change,
   a look still reads every table.
 - A first sync of a large D1 table is no longer refused as overloading D1
   (#763). The rows to copy were read with one statement for each; they are now
@@ -99,7 +138,6 @@ run said "done" and exited 0.
   shared one name, so one could take the other's for its own. Finish a carry
   begun with an earlier release before you upgrade: its snapshot has the old
   name, so the second run stops for want of one.
-
 - A `smugglr mesh` node that is started again still owes its changes to a
   machine that is asleep (#772). From 0.6.1 to 0.6.7 it forgot the peers it had
   heard, so in a mesh of three or more, what it wrote before the sleeping one
@@ -126,7 +164,6 @@ run said "done" and exited 0.
 - `max_answer` in the config sets the most one answer of a service may carry when rows are read,
   written as `max_wire` is, for every service or for one under
   `[places."<address>"]`, in place of the limit smugglr knows for it (#750).
-
 - `libsql://<host>` is a place in every command that takes one: Turso, Bunny
   Database, or a libSQL server of your own, which is
   `libsql://<host>:<port>?tls=0` when it has no TLS (#751). The token comes from

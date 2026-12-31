@@ -1,6 +1,6 @@
 {
   "name": "smugglr",
-  "version": "0.6.7",
+  "version": "0.7.0",
   "type": "module",
   "description": "The smugglr engine in a browser tab.",
   "license": "MIT",
