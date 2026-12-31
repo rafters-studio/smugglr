@@ -1022,6 +1022,14 @@ fn no_such_change(world: &World, together: &Together) -> Result<(), String> {
     "the tablet goes away with two edits, one it leaves in a blob that lasts a second, as do all the others leave meanwhile"
 )]
 fn the_tablet_goes_away(world: &World, together: &Together) -> Result<(), String> {
+    on(
+        world,
+        "laptop",
+        "INSERT INTO note VALUES ('kite', 'Buy a kite', '2026-10-05', NULL)",
+    )?;
+    together.leave(world, "laptop", "kite", &[])?;
+    together.take(world, "phone", "kite", &[])?;
+    together.take(world, "tablet", "kite", &[])?;
     config(world, "graveyard = 1\n")?;
     edit(world, "tablet", "rain", "It''s pouring")?;
     together.leave(world, "tablet", "pouring", &[])?;
@@ -1036,13 +1044,13 @@ fn the_tablet_goes_away(world: &World, together: &Together) -> Result<(), String
     on(
         world,
         "phone",
-        "DELETE FROM note WHERE id IN ('rain', 'bike')",
+        "DELETE FROM note WHERE id IN ('rain', 'bike', 'kite')",
     )?;
     together.leave(world, "phone", "delete", &[])?;
     together.add(world, "bare", TABLES, false)?;
     together.leave(world, "bare", "old bare", &["--whole"])?;
     wait();
-    config(world, "")
+    Ok(())
 }
 
 #[when("the tablet takes an edit whose first half it missed")]
@@ -1073,7 +1081,7 @@ fn each_is_past(world: &World, together: &Together) -> Result<(), String> {
     let rows = "shop, 1; shop, 2";
     let (line, note) = (
         stopped("line", rows, PAST),
-        stopped("note", "bike; milk; nina; rain", PAST),
+        stopped("note", "bike; kite; milk; nina; rain", PAST),
     );
     let bare = format!("stopped\n  line: stopped\n    {PAST}\n  note: stopped\n    {PAST}\n");
     together.said(&[(3, &format!("stopped\n{line}{note}")), (3, &bare)])?;
@@ -1104,12 +1112,17 @@ fn it_stops_as_an_edit(world: &World, together: &Together) -> Result<(), String>
 /// The phone's own delete of it is past its sunset, and so is its tombstone.
 #[when("the laptop makes a note again that the phone deleted meanwhile, and the phone takes it")]
 fn that_note_again(world: &World, together: &Together) -> Result<(), String> {
-    on(world, "laptop", "DELETE FROM note WHERE id = 'bike'")?;
+    // The bike stays gone: the tablet knows that it was deleted.
+    on(
+        world,
+        "laptop",
+        "DELETE FROM note WHERE id IN ('bike', 'kite')",
+    )?;
     together.leave(world, "laptop", "gone", &[])?;
     on(
         world,
         "laptop",
-        "INSERT INTO note VALUES ('bike', 'Ride the bike', '2026-10-06', NULL)",
+        "INSERT INTO note VALUES ('kite', 'Fly the kite', '2026-10-06', NULL)",
     )?;
     together.leave(world, "laptop", "sun", &[])?;
     together.begin(world)?;
@@ -1119,7 +1132,7 @@ fn that_note_again(world: &World, together: &Together) -> Result<(), String> {
 #[then("the phone has that note again")]
 fn the_phone_has_it_again(world: &World, together: &Together) -> Result<(), String> {
     together.said(&[(0, &format!("done\n{}", moved("note", [1, 0, 0, 0, 0, 0])))])?;
-    if state(world, "phone")?.contains("Ride the bike") {
+    if state(world, "phone")?.contains("Fly the kite") {
         Ok(())
     } else {
         Err(format!("the phone has {}", state(world, "phone")?))
@@ -1128,6 +1141,8 @@ fn the_phone_has_it_again(world: &World, together: &Together) -> Result<(), Stri
 
 #[when("the laptop leaves a whole blob, and the phone and the tablet take it")]
 fn a_fresh_whole(world: &World, together: &Together) -> Result<(), String> {
+    // Until here a device is away once it has taken nothing for a second.
+    config(world, "")?;
     together.leave(world, "laptop", "all", &["--whole"])?;
     together.begin(world)?;
     together.take(world, "phone", "all", &[])?;
@@ -1371,6 +1386,34 @@ fn nothing_ignored(together: &Together) -> Result<(), String> {
     } else {
         Err(format!("the blob is {blob:#}"))
     }
+}
+
+#[when(
+    "a desktop and a new phone each leave a first blob of notes of their own, and each takes the other's"
+)]
+fn each_with_its_own(world: &World, together: &Together) -> Result<(), String> {
+    for (name, note) in [("desktop", "desk"), ("second phone", "pocket")] {
+        let note =
+            format!("INSERT INTO note VALUES ('{note}', 'On the {note}', '2026-10-09', NULL)");
+        together.add(world, name, &format!("{TABLES} {note}"), false)?;
+        together.leave(world, name, name, &[])?;
+    }
+    together.add(world, "third phone", TABLES, false)?;
+    together.begin(world)?;
+    together.take(world, "desktop", "second phone", &[])?;
+    together.take(world, "second phone", "desktop", &[])?;
+    together.take(world, "third phone", "second phone", &[])?;
+    together.take(world, "third phone", "desktop", &[])
+}
+
+#[then("both have the notes of both, and so has a third that takes the two")]
+fn notes_of_both(world: &World, together: &Together) -> Result<(), String> {
+    all_done(together)?;
+    let notes = rows_of(&file(world, "desktop")?, "SELECT id FROM note ORDER BY id")?;
+    if notes != [["Text(\"desk\")"], ["Text(\"pocket\")"]] {
+        return Err(format!("the desktop has {notes:?}"));
+    }
+    same(world, &["desktop", "second phone", "third phone"])
 }
 
 /// The phone takes every blob in a folder, with the key file `key`.

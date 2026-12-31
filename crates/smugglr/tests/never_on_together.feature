@@ -148,6 +148,8 @@ Feature: a phone and a laptop that are never on together are kept in step
     Then it is taken but for that table, which stays empty
     When the laptop leaves another blob
     Then it holds nothing of the ignored table
+    When a desktop and a new phone each leave a first blob of notes of their own, and each takes the other's
+    Then both have the notes of both, and so has a third that takes the two
     When there is a file in the folder that is not a blob, and one that only looks like one
     Then the first is passed over, and the second is refused by its name
     When the key file holds the key as 32 bytes, and then a byte less
