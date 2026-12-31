@@ -45,6 +45,28 @@ run said "done" and exited 0.
   with yours between its edits, still stops (#787): take a whole blob from the
   device with the later copy. When a row changes here while smugglr writes it,
   the record says that, and not that something is missing.
+- A whole blob no longer undoes what is newer than it (#788). From 0.6.0 to
+  0.6.7, `smugglr retrieve` of a whole blob (one stashed with `--whole`, or a
+  device's first stash) put every row not changed here since the last stash
+  back to the blob's copy, and deleted every row it did not hold. A note taken
+  from another device since was deleted, a deleted one came back, and the run
+  said "done". Two whole blobs in one folder did it too, when the older was
+  read last, and of two devices that each began with notes of their own, one
+  lost them. A whole blob's rows are now decided as every other change is. A
+  row the blob does not hold stays, unless its graveyard has the delete. A row
+  that was changed here and differs from a copy smugglr cannot place stops and
+  is named, or follows `--sync-mode last`; so does an edit here against a
+  delete in the blob. A whole stash now carries a delete for each row deleted
+  since the last stash, and what each row was before its last change: update
+  every device, or a copy from 0.6.7 or earlier that differs from the row here
+  stops, and a row deleted there can stay here. A device that comes back after
+  longer than the sunset still takes a row a whole blob lacks for one deleted
+  elsewhere, and names it, but not a row that came or changed since it is back,
+  and not from a blob that says of no row what it was before, as a device's
+  first stash does, and a whole one of 0.6.7 with no delete in it: deleted rows
+  stay until another whole blob comes. A device that never retrieved keeps all
+  its rows. So take the whole blob of a device that had yours: one that never
+  did, and has stashed more than once, still takes them away.
 - An old copy of a row no longer undoes a delete or an edit made here that
   nobody has been sent yet (#790, #796). From 0.6.0 to 0.6.7, a blob taken
   again brought back a note deleted here and not yet stashed, in the version it

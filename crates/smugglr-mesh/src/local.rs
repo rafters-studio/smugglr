@@ -639,15 +639,33 @@ impl Local {
     /// come back and a row edited here goes through `--sync-mode`. A row with a
     /// change in `owed`, oldest first, counts as changed here, from before
     /// that change: nobody may have it yet, so a stash must not overwrite it.
+    /// Its tombstones are told too, and what brought each row here, unless the
+    /// node was `away`: a stash is newer then than all it holds.
     pub(crate) fn note_for_retrieve(
         &self,
         store: &dyn Store,
         address: &str,
         now: u64,
         owed: &[Envelope],
+        away: bool,
     ) -> Result<(), Error> {
         let mut device = smugglr_memory::Device::open(store, address)?;
         device.stashed = true;
+        device.away = away;
+        device.retrieved = now;
+        let tombstones = self.live_tombstones(now).into_iter();
+        device.graveyard.extend(tombstones.map(|gone| {
+            let row = (gone.change.table.clone(), gone.change.key.clone());
+            (row, gone)
+        }));
+        device.last_from.clear();
+        if !away {
+            let brought = self
+                .last_from
+                .iter()
+                .map(|(row, from)| (row.clone(), *from));
+            device.last_from.extend(brought);
+        }
         device.baseline.clone_from(&self.baseline);
         let mut seen = HashSet::new();
         for envelope in owed {
@@ -710,6 +728,17 @@ impl Local {
                     None => drop(noted.remove(&key)),
                 }
                 self.last_from.remove(&(table.name.clone(), key));
+            }
+        }
+        // What a copy taken was made from goes on with it, in a stash made
+        // here too.
+        for change in blob.changes.iter().map(|copy| &copy.change) {
+            let noted = self.baseline.get(&change.table);
+            if change.from.is_some()
+                && noted.and_then(|rows| rows.get(&change.key)).copied() == change.to
+            {
+                let row = (change.table.clone(), change.key.clone());
+                self.last_from.insert(row, change.from);
             }
         }
         for tombstone in &blob.graveyard {

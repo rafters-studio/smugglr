@@ -279,6 +279,19 @@ pub struct Here {
     pub tombstone: Option<Envelope>,
 }
 
+impl Here {
+    /// Whether nothing here can be newer than `copy`, a copy of a row that
+    /// differs from the one here. Two rows made each on their own, of which
+    /// neither says what it was before, are not told apart, unless what is
+    /// here is `old`.
+    fn takes(&self, copy: &Change, old: bool) -> bool {
+        match self.hash {
+            None => self.past.is_empty(),
+            Some(_) => self.last_from.is_none() && (old || copy.from.is_some()),
+        }
+    }
+}
+
 /// What a place does with an envelope that arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrival {
@@ -307,6 +320,24 @@ pub enum Arrival {
     Refused,
 }
 
+/// How an envelope comes to a place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Carried {
+    /// As a change its maker sent.
+    #[default]
+    Change,
+    /// Out of the dropped log, asked for by a person.
+    Replay,
+    /// As a copy in a whole blob: the row as its maker held it, or a delete it
+    /// knew of. What came before is not in the blob, so a copy waits for
+    /// nothing. With `old`, all the place holds is older than any live blob,
+    /// but for what [`Here::last_from`] speaks of.
+    Copy {
+        /// The place was away past the sunset.
+        old: bool,
+    },
+}
+
 /// Decides each of `envelopes` arriving together, in order, at `now`
 /// (seconds since the Unix epoch), verified with `key`. The first envelope of
 /// a row is decided against the row `here` gives for its change, and each
@@ -327,7 +358,7 @@ pub fn receive(
     now: u64,
     here: impl Fn(&Change) -> Here,
 ) -> Vec<Arrival> {
-    decide_all(envelopes, key, mode, now, here, false)
+    receive_as(Carried::Change, envelopes, key, mode, now, here)
 }
 
 /// Decides `envelopes` the place replays ([`replay`]) as [`receive`] does,
@@ -340,22 +371,27 @@ pub fn receive_replayed(
     now: u64,
     here: impl Fn(&Change) -> Here,
 ) -> Vec<Arrival> {
-    decide_all(envelopes, key, mode, now, here, true)
+    receive_as(Carried::Replay, envelopes, key, mode, now, here)
 }
 
-fn decide_all(
+/// Decides `envelopes` as [`receive`] does, each come as `carried` says. A copy
+/// ([`Carried::Copy`]) of a row that differs from the row here, and that the
+/// rules for a change would have wait, is taken when no change of the row is
+/// known here; else, and when it says nothing of what it was made from, it is
+/// a conflict.
+pub fn receive_as(
+    carried: Carried,
     envelopes: &[Envelope],
     key: &[u8; 32],
     mode: SyncMode,
     now: u64,
     here: impl Fn(&Change) -> Here,
-    replayed: bool,
 ) -> Vec<Arrival> {
     // Holding a member can change what follows it, so decide again until no
     // further member is held.
     let mut held = BTreeSet::new();
     loop {
-        let arrivals = in_order(envelopes, key, (mode, now, replayed), &here, &held);
+        let arrivals = in_order(envelopes, key, (mode, now, carried), &here, &held);
         let broken = broken(envelopes, &arrivals);
         let before = held.len();
         for (index, (envelope, arrival)) in envelopes.iter().zip(&arrivals).enumerate() {
@@ -378,7 +414,7 @@ fn decide_all(
 fn in_order(
     envelopes: &[Envelope],
     key: &[u8; 32],
-    (mode, now, replayed): (SyncMode, u64, bool),
+    (mode, now, carried): (SyncMode, u64, Carried),
     here: impl Fn(&Change) -> Here,
     held: &BTreeSet<usize>,
 ) -> Vec<Arrival> {
@@ -389,7 +425,7 @@ fn in_order(
         let row = rows
             .entry((change.table.as_str(), change.key.as_slice()))
             .or_insert_with(|| here(change));
-        let mut arrival = arrive(envelope, key, mode, now, row, replayed);
+        let mut arrival = arrive(envelope, key, mode, now, row, carried);
         if arrival == Arrival::Apply && held.contains(&index) {
             arrival = Arrival::Hold;
         }
@@ -444,7 +480,7 @@ fn arrive(
     mode: SyncMode,
     now: u64,
     here: &Here,
-    replayed: bool,
+    carried: Carried,
 ) -> Arrival {
     if !envelope.verify(key) {
         return Arrival::Refused;
@@ -474,6 +510,13 @@ fn arrive(
     };
     let decision = decide(change, here.hash, last.as_ref());
     let insert = decision == Decision::Apply && change.from.is_none();
+    let replayed = carried == Carried::Replay;
+    if matches!(carried, Carried::Copy { .. })
+        && tombstone.is_some_and(|tombstone| change.to == tombstone.change.from)
+    {
+        // The very copy that was deleted.
+        return Arrival::Skip;
+    }
     if !replayed && tombstone.is_some() && (insert || decision == Decision::Hold) {
         return Arrival::Dropped(Reason::Graveyard);
     }
@@ -495,8 +538,11 @@ fn arrive(
         // (docs/mesh-protocol.md: "a peer whose last applied from equals
         // the change's to built on it").
         Decision::Hold if change.to.is_some() && here.last_from == Some(change.to) => Arrival::Skip,
-        Decision::Hold => Arrival::Hold,
-        Decision::Conflict => match (mode, &here.steering) {
+        Decision::Hold if matches!(carried, Carried::Copy { old } if here.takes(change, old)) => {
+            Arrival::Apply
+        }
+        Decision::Hold if !matches!(carried, Carried::Copy { .. }) => Arrival::Hold,
+        Decision::Hold | Decision::Conflict => match (mode, &here.steering) {
             (SyncMode::Last, Some((at, mine, format))) => {
                 match change
                     .values
@@ -530,7 +576,9 @@ pub fn replay(log: &[Envelope], hash: &[u8; 32], sunset: u64, key: &[u8; 32]) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{Arrival, Envelope, Here, Txn, VERSION, receive, receive_replayed};
+    use super::{
+        Arrival, Carried, Envelope, Here, Txn, VERSION, receive, receive_as, receive_replayed,
+    };
     use crate::change::{Change, Op};
     use crate::plan::SyncMode;
     use crate::record::Reason;
@@ -844,5 +892,54 @@ mod tests {
         let insert = [signed(None, &["1", "'a'"])];
         let replayed = receive_replayed(&insert, &KEY, SyncMode::Stop, 0, |_| here.clone());
         assert_eq!(replayed, [Arrival::Apply]);
+    }
+
+    /// #788: a copy in a whole blob, where nothing says what came before it.
+    #[test]
+    fn a_copy_is_taken_only_where_nothing_here_can_be_newer() {
+        let [a, b, c] = ["'a'", "'b'", "'c'"].map(|body| row_hash(&["1", body]));
+        let arrives = |here: &Here, old, from, body| {
+            let copy = [signed(from, &["1", body])];
+            let carried = Carried::Copy { old };
+            receive_as(carried, &copy, &KEY, SyncMode::Stop, 0, |_| here.clone())[0]
+        };
+        // Nothing is known to have changed the row here, which is at `c`.
+        let here = Here {
+            hash: Some(c),
+            ..Here::default()
+        };
+        assert_eq!(arrives(&here, false, Some(a), "'b'"), Arrival::Apply);
+        // Two copies made each on its own, but for a device that was away.
+        assert_eq!(arrives(&here, false, None, "'b'"), Arrival::Stop);
+        assert_eq!(arrives(&here, true, None, "'b'"), Arrival::Apply);
+        // The row came to `c` from `b`.
+        let here = Here {
+            last_from: Some(Some(b)),
+            ..here
+        };
+        assert_eq!(arrives(&here, false, Some(a), "'b'"), Arrival::Skip);
+        assert_eq!(arrives(&here, true, None, "'a'"), Arrival::Stop);
+        // No row here: it is new, or this place deleted it and told nobody.
+        let gone = Here::default();
+        assert_eq!(arrives(&gone, false, Some(a), "'b'"), Arrival::Apply);
+        let gone = Here {
+            last_from: Some(Some(c)),
+            past: vec![c, b],
+            ..gone
+        };
+        assert_eq!(arrives(&gone, false, Some(a), "'b'"), Arrival::Skip);
+        assert_eq!(arrives(&gone, false, Some(b), "'a'"), Arrival::Stop);
+        // Deleted elsewhere: the copy that was deleted, and another.
+        let mut delete = signed(Some(c), &["1", "'c'"]);
+        (delete.change.op, delete.change.to) = (Op::Down, None);
+        let gone = Here {
+            tombstone: Some(delete),
+            ..Here::default()
+        };
+        assert_eq!(arrives(&gone, false, Some(b), "'c'"), Arrival::Skip);
+        assert_eq!(
+            arrives(&gone, false, Some(a), "'b'"),
+            Arrival::Dropped(Reason::Graveyard)
+        );
     }
 }
