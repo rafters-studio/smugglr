@@ -1041,6 +1041,8 @@ fn the_tablet_goes_away(world: &World, together: &Together) -> Result<(), String
     together.leave(world, "laptop", "twice", &[])?;
     together.leave(world, "laptop", "old whole", &["--whole"])?;
     on(world, "laptop", "DELETE FROM line WHERE at = 2")?;
+    // Nobody takes this one: only the missing line will tell of it.
+    together.leave(world, "laptop", "line", &[])?;
     on(
         world,
         "phone",
@@ -1143,6 +1145,9 @@ fn the_phone_has_it_again(world: &World, together: &Together) -> Result<(), Stri
 fn a_fresh_whole(world: &World, together: &Together) -> Result<(), String> {
     // Until here a device is away once it has taken nothing for a second.
     config(world, "")?;
+    // With no edit of its own since it last took anything, the laptop's blob
+    // would not say that it speaks of rows the others had.
+    edit(world, "laptop", "milk", "Buy oat milk, and bread")?;
     together.leave(world, "laptop", "all", &["--whole"])?;
     together.begin(world)?;
     together.take(world, "phone", "all", &[])?;
