@@ -63,10 +63,15 @@ run said "done" and exited 0.
   longer than the sunset still takes a row a whole blob lacks for one deleted
   elsewhere, and names it, but not a row that came or changed since it is back,
   and not from a blob that says of no row what it was before, as a device's
-  first stash does, and a whole one of 0.6.7 with no delete in it: deleted rows
-  stay until another whole blob comes. A device that never retrieved keeps all
-  its rows. So take the whole blob of a device that had yours: one that never
-  did, and has stashed more than once, still takes them away.
+  first stash does and every one of 0.6.7: deleted rows stay until another
+  whole blob comes. A device that never retrieved keeps all its rows. So take
+  the whole blob of a device that had yours: one that never did, and has
+  stashed more than once, still takes them away. Two cases end "done" with the
+  wrong copy, since nothing kept tells which is the later. A note that a device
+  took from the whole blob of one that had itself been away can go back to an
+  older edit in another device's whole blob. And where devices began as copies
+  of one database, an edit made before a device's first stash gives way to a
+  delete in another's whole blob.
 - An old copy of a row no longer undoes a delete or an edit made here that
   nobody has been sent yet (#790, #796). From 0.6.0 to 0.6.7, a blob taken
   again brought back a note deleted here and not yet stashed, in the version it

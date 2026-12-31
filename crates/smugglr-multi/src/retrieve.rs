@@ -337,10 +337,10 @@ impl Run {
     /// graveyard first, then its copies. A row it does not hold stays, unless
     /// the device was away past the sunset: then the row was deleted
     /// elsewhere, and the delete is dead, but for a row changed here since. A
-    /// device's first stash, in which no envelope has a `from`, says nothing of
-    /// a row it does not hold, as its maker never had it. An
-    /// envelope past its own sunset is dead (FR-SMUGGLR-076), and its row is
-    /// left as it is.
+    /// device's first stash, in which no copy has a `from`, says nothing of a
+    /// row it does not hold, as its maker never had it; a delete in its
+    /// graveyard is one it heard of. An envelope past its own sunset is dead
+    /// (FR-SMUGGLR-076), and its row is left as it is.
     fn take_whole(
         &mut self,
         place: &mut dyn Place,
@@ -349,7 +349,7 @@ impl Run {
     ) -> Result<(), Error> {
         let old = self.device.away;
         let tells = |envelope: &Envelope| envelope.change.from.is_some();
-        let tells = blob.changes.iter().chain(&blob.graveyard).any(tells);
+        let tells = blob.changes.iter().any(tells);
         // Until a blob tells, what comes is new since the device is back.
         self.device.away = old && !tells;
         self.carried = Carried::Copy { old };

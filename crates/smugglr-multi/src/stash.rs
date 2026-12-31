@@ -50,9 +50,11 @@ pub fn stash(
         let mut baseline = now.clone();
         // Of a row not changed since, a whole stash says what the last change
         // of it known here was made from.
+        // A first stash says it of none: that is how it is told to be one.
         let from = |key: &Key, to: [u8; 16]| {
             let row = (table.name.clone(), key.clone());
             match before.get(key).copied() {
+                _ if !device.stashed => None,
                 Some(before) if before == to => brought.get(&row).copied().flatten(),
                 before => before,
             }
@@ -105,8 +107,9 @@ pub fn stash(
             };
             envelope.sign(&settings.key);
             let row = (table.name.clone(), key);
-            if before.get(&row.1).copied() != to {
-                device.last_from.insert(row.clone(), from);
+            let was = before.get(&row.1).copied();
+            if was != to {
+                device.last_from.insert(row.clone(), was);
             }
             if to.is_none() {
                 device.graveyard.insert(row, envelope.clone());
@@ -119,16 +122,18 @@ pub fn stash(
         device.baseline.insert(table.name.clone(), baseline);
     }
     if whole {
-        blob.graveyard = device
-            .graveyard
-            .values()
-            .filter(|tombstone| settings.now <= tombstone.sunset)
-            .cloned()
-            .collect();
+        blob.graveyard = live(&device, settings.now);
     }
     blob.sign(&settings.key);
     keep(&blob).map_err(Error::Keep)?;
     device.stashed = true;
     device.save(&*settings.store, settings.now)?;
     Ok(blob)
+}
+
+/// The device's tombstones still inside their sunset at `now`.
+fn live(device: &Device, now: u64) -> Vec<Envelope> {
+    let tombstones = device.graveyard.values();
+    let live = tombstones.filter(|tombstone| now <= tombstone.sunset);
+    live.cloned().collect()
 }

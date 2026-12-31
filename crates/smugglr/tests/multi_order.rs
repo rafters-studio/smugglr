@@ -471,6 +471,50 @@ fn what_a_device_takes_or_makes_once_it_is_back_is_not_taken_for_old() -> Tried 
     Ok(())
 }
 
+/// A new device may take blobs of changes before it leaves its first stash:
+/// it has then heard of an edit, or of a delete, and still never had the rest.
+#[test]
+fn a_first_stash_takes_no_note_away_whatever_its_maker_took_before() -> Tried {
+    let edited = "UPDATE notes SET body = 'peg' WHERE id = 'n4'";
+    for next in [edited, "DELETE FROM notes WHERE id = 'n4'"] {
+        let bag = in_step(&["phone"])?;
+        let back = NOON + 72 * HOUR;
+        bag.sql("laptop", "INSERT INTO notes VALUES ('n4', 'tent')")?;
+        let added = bag.leave("laptop", back, false)?;
+        bag.sql("laptop", next)?;
+        let changed = bag.leave("laptop", back, false)?;
+        bag.sql("desk", "INSERT INTO notes VALUES ('d', 'desk')")?;
+        bag.done("desk", back, &[&added])?;
+        bag.done("desk", back, &[&changed])?;
+        let first = bag.leave("desk", back, false)?;
+        assert!(first.changes.iter().all(|copy| copy.change.from.is_none()));
+
+        bag.done("phone", back, &[&first])?;
+        let has = bag.notes("phone")?;
+        for id in ["n1", "n2", "n3", "d"] {
+            assert!(has.contains_key(id), "{next}: {id} went");
+        }
+    }
+    Ok(())
+}
+
+/// Its first stash does not say so, but the device knows what it edited.
+#[test]
+fn an_edit_left_in_a_first_stash_is_kept_from_the_copy_it_was_made_on() -> Tried {
+    let bag = Bag::new(&["laptop", "desk"])?;
+    bag.sql("laptop", "INSERT INTO notes VALUES ('n1', 'rain')")?;
+    bag.leave("laptop", NOON, false)?;
+    bag.sql("laptop", "INSERT INTO notes VALUES ('n2', 'milk')")?;
+    let added = bag.leave("laptop", NOON, false)?;
+    bag.done("desk", NOON, &[&added])?;
+    bag.sql("desk", "UPDATE notes SET body = 'oats' WHERE id = 'n2'")?;
+    bag.leave("desk", NOON + HOUR, false)?;
+    bag.done("desk", NOON + HOUR, &[&bag.leave("laptop", NOON, true)?])?;
+    let meant = notes(&[("n1", "rain"), ("n2", "oats")]);
+    assert_eq!(bag.notes("desk")?, meant);
+    Ok(())
+}
+
 /// It holds only its own notes, and nobody can have deleted one.
 #[test]
 fn a_device_that_never_retrieved_was_not_away() -> Tried {
@@ -627,7 +671,8 @@ struct Harm {
 /// Three devices keep in step for ten days, each taking every blob left since
 /// it last did, in any order and old ones again. Now and then one is off for
 /// longer than the sunset, and changes notes meanwhile; two more come with
-/// notes of their own. A device back, or new, takes a whole blob another has
+/// notes of their own, and take blobs of changes before they leave their first
+/// stash. A device back, or new, takes a whole blob another has
 /// left for it when it comes to it, among the rest. The last days are quiet.
 fn with_absences(seed: u64, mode: SyncMode) -> Result<Harm, String> {
     let devices = ["laptop", "tablet", "phone", "desk", "car"];
@@ -637,7 +682,7 @@ fn with_absences(seed: u64, mode: SyncMode) -> Result<Harm, String> {
     let (mut n, mut meant) = (0, Notes::new());
     let mut blobs: Vec<(u64, &str, Blob)> = Vec::new();
     // When each began, until when it is off, and the blobs it has taken.
-    let begins = [0, 0, 0, 12, 24];
+    let mut begins = [0, 0, 0, u64::MAX, u64::MAX];
     let mut off = [0; 5];
     let mut taken = [0; 5];
     let mut harm = Harm::default();
@@ -660,7 +705,16 @@ fn with_absences(seed: u64, mode: SyncMode) -> Result<Harm, String> {
                 && random.below(8) == 0
             {
                 off[at] = turn + 4 + random.below(4) as u64;
+                // A new one comes just before it is back.
+                if let Some(new) = begins.iter_mut().find(|begins| **begins == u64::MAX) {
+                    *new = off[at] - 1;
+                }
                 continue;
+            }
+            if turn > 0 && turn == begins[at] {
+                for (_, _, blob) in blobs.iter().filter(|(_, _, blob)| !blob.whole) {
+                    bag.take(device, now, &[blob])?;
+                }
             }
             blobs.push((now, device, bag.leave(device, now, false)?));
             // Back, or new: any other that is there leaves everything for it.
@@ -711,10 +765,15 @@ fn with_absences(seed: u64, mode: SyncMode) -> Result<Harm, String> {
 /// delete, once that is dead.
 #[test]
 fn no_note_goes_that_nobody_deleted_though_devices_go_away_and_join() -> Tried {
+    // In the eighth, a new device's first stash is the first blob that one
+    // back from away takes.
     let seeds = std::env::var("SEEDS").ok().and_then(|n| n.parse().ok());
-    let modes = [SyncMode::Stop, SyncMode::Last];
-    for mode in &modes[..if seeds.is_some() { 2 } else { 1 }] {
-        for seed in 1..=seeds.unwrap_or(1) {
+    let (modes, seeds) = match seeds {
+        Some(seeds) => (&[SyncMode::Stop, SyncMode::Last][..], 1..=seeds),
+        None => (&[SyncMode::Stop][..], 8..=8),
+    };
+    for mode in modes {
+        for seed in seeds.clone() {
             let harm = with_absences(seed, *mode)?;
             assert_eq!(harm.gone, [""; 0], "{mode:?}");
             println!("{mode:?} {seed}: deleted and still there: {:?}", harm.back);
