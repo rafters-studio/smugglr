@@ -881,19 +881,20 @@ impl Place for HttpSql {
                 }
             }
         }
-        let mut read = self.read(table, &conditional)?.into_iter();
+        let read = self.read(table, &conditional)?;
+        let mut here: HashMap<&Key, Option<Vec<String>>> =
+            conditional.into_iter().zip(read).collect();
         let mut statements = Vec::new();
         let mut keys = Vec::new();
         for change in changes {
-            let here = if change.from.is_some() {
-                read.next().flatten()
-            } else {
-                None
-            };
-            let statement = statement(table, change, here.as_ref(), self.reals.is_some())?;
+            let row = here.get(&change.key).and_then(Option::as_ref);
+            let statement = statement(table, change, row, self.reals.is_some())?;
             if let Some((sql, params)) = statement {
                 statements.push((self.asked(table, sql), params));
                 keys.push(change.key.clone());
+                // What this one leaves is what the row's next change is
+                // compared with, inside the same batch.
+                here.insert(&change.key, change.to.map(|_| change.values.clone()));
             }
         }
         // Asked only where rows of one table may be written or deleted before
@@ -916,11 +917,11 @@ impl Place for HttpSql {
 
 #[cfg(all(test, feature = "native"))]
 mod tests {
-    use smugglr_core::change::{Change, Op};
+    use smugglr_core::change::{Change, Op, op};
     use smugglr_core::row_hash::row_hash;
 
     use super::{Json, Transport, json, params, queries, statement};
-    use crate::{Error, HttpSql, Place, Table};
+    use crate::{Error, HttpSql, Place, Table, landed};
 
     /// An HTTP-SQL service over a `SQLite` database in memory that enforces
     /// foreign keys, answering text parameters and text columns; `pragmas`
@@ -1079,6 +1080,71 @@ mod tests {
             .collect();
         assert_eq!(place.write(&table, &changes)?.len(), 3);
         assert_eq!(place.hashes(&table)?.len(), 3);
+        Ok(())
+    }
+
+    /// A second change to a row is written over what the first leaves, all in
+    /// one batch, and one whose row is not where it says is not (#778).
+    #[test]
+    fn changes_to_one_row_in_one_write_follow_each_other() -> Result<(), Error> {
+        let sqlite = |source| Error::Sqlite {
+            address: "memory".to_owned(),
+            source,
+        };
+        let connection = rusqlite::Connection::open_in_memory().map_err(sqlite)?;
+        connection
+            .execute_batch(
+                "CREATE TABLE note (id TEXT PRIMARY KEY, body TEXT);
+                 INSERT INTO note VALUES
+                     ('old', 'a'), ('gone', 'a'), ('moved', 'elsewhere'), ('part', 'a');",
+            )
+            .map_err(sqlite)?;
+        let service = Service {
+            connection,
+            pragmas: true,
+        };
+        let mut place = HttpSql::through("memory", Box::new(service));
+        let Some(table) = place.tables()?.into_iter().next() else {
+            return Err(Error::Adapter("no table".to_owned()));
+        };
+        let change = |id: &str, from: Option<&str>, to: Option<&str>| {
+            let row = |body: &str| vec![format!("'{id}'"), format!("'{body}'")];
+            let hash = |body| row_hash(&row(body).iter().map(String::as_str).collect::<Vec<_>>());
+            Change {
+                op: op(from.map(hash), to.map(hash)),
+                table: "note".to_owned(),
+                key: vec![format!("'{id}'")],
+                from: from.map(hash),
+                to: to.map(hash),
+                values: to.map(row).unwrap_or_default(),
+            }
+        };
+        let changes = [
+            change("new", None, Some("a")),
+            change("new", Some("a"), Some("b")),
+            change("old", Some("a"), Some("b")),
+            change("moved", Some("a"), Some("b")),
+            change("moved", Some("b"), Some("c")),
+            change("new", Some("b"), Some("c")),
+            change("gone", Some("a"), None),
+            change("gone", None, Some("back")),
+            change("old", Some("b"), None),
+            // The first lands, and the second does not build on it.
+            change("part", Some("a"), Some("b")),
+            change("part", Some("a"), Some("c")),
+        ];
+        let written = place.write(&table, &changes)?;
+        let made = [
+            true, true, true, false, false, true, true, true, true, true, false,
+        ];
+        assert_eq!(landed(&changes, &written), made);
+        let mut held = place.hashes(&table)?;
+        held.sort();
+        let after = |i: usize| (changes[i].key.clone(), changes[i].to.unwrap_or_default());
+        assert_eq!(held[0], after(7));
+        assert_eq!(held[2], after(5));
+        assert_eq!(held[3], after(9));
+        assert_eq!(held.len(), 4);
         Ok(())
     }
 

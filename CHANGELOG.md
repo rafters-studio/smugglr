@@ -27,6 +27,24 @@ run said "done" and exited 0.
   through others, are held and named, and the run is not done, as when a table
   is left out of a run. Delete the row, or raise `max_value` and point the row
   at a parent both places hold, and the next run makes them.
+- Several changes to one row that reach a hosted place together are all
+  written (#778). From 0.6.0 to 0.6.7 only the first of them was: a second was
+  compared with the row as it was before the batch. It happened to a D1 or
+  HTTP-SQL database and to a browser tab's own, never to a local file, in two
+  ways. A retrieve of several blobs with two or more changes to one row could
+  leave an older version there, exit 4, and say that something in the place
+  changes rows; retrieving again did not help. And from 0.6.1 a `smugglr mesh`
+  node on a service took a second change as written when it was not, and then
+  offered the old row to its peers as its own edit, over the newer one.
+  `smugglr sync` writes each row once, so it does not do this.
+- `smugglr retrieve --sync-mode last` takes a later copy from a blob of changes too (#619).
+  From 0.6.0 to 0.6.7 it never did from a blob of changes, only, since 0.6.2,
+  from a whole one: it kept the older row here and said that the row waits for
+  an earlier change, when none was missing. The row it replaces is now counted
+  and named as overwritten. A row the other device edited more than once,
+  with yours between its edits, still stops (#787): take a whole blob from the
+  device with the later copy. When a row changes here while smugglr writes it,
+  the record says that, and not that something is missing.
 - A `smugglr mesh` node that has just started no longer undoes a delete or an
   edit made here just before the start or while it was down (#790). From 0.6.1
   to 0.6.7, a late copy of a change the node had taken before the stop could
