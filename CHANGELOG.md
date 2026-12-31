@@ -66,20 +66,6 @@ run said "done" and exited 0.
   read up to 100 to a statement, on every service. A read that D1 still
   refuses as overloaded is asked again after 10 seconds, three times, and then
   the run stops with D1's own words.
-- `smugglr sync --migratr` checks what a migration did before it is carried
-  (#776). migratr 0.3.0 can empty a table two levels below the one it rebuilds,
-  such as `sale` in `artist` <- `album` <- `sale` (migratr #108), and smugglr
-  0.6.4 to 0.6.7 then emptied it in the other place too, said in step, and
-  removed the snapshot. Now, when a migration changes rows of a table it does
-  not name, the first run names the table and exits 4 with nothing carried. The
-  snapshot is kept as `.migratr/snapshots/<database>.smugglr-before.db`, and
-  `--migratr`, a plain `smugglr sync` of that database and a `smugglr stash`
-  from it go on once it is put back, as the message says how to. Tables you
-  `ignore` are looked at too, since nothing else may hold their rows. A run
-  killed before the check is held back as well, and the next `--migratr` run
-  makes the check and goes on when no such row changed. A migration with raw
-  SQL cannot be checked, and the run says so. `safe = false` skips it all, for
-  a migration that is meant to change such rows.
 - The snapshot of `--migratr` is named by the database's whole file name,
   `laptop.db.smugglr.db` (#776). `laptop.db` and a `laptop.sqlite` beside it
   shared one name, so one could take the other's for its own. Finish a carry
