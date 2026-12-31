@@ -1,28 +1,13 @@
 # smugglr
 
-## Tests
-
-- **A story for each behaviour.** A `.feature` file tells one whole story of
-  someone using smugglr, step by step, through the binary or the package they
-  use. It may cover many acceptance criteria, and carries the tag
-  `@criterion-<id>` of each.
-- **A unit only for logic no story can show**, such as the row hash, reading
-  dates or the order of pages.
-- **A new test belongs to a story, or it is not written.** What a change adds
-  is a step of the story it belongs to.
-- **Break it before deleting a test.** What the test guards is broken on
-  purpose, and a story or a unit that stays must fail. If none does, the story
-  gains the step.
-
-The stories are those of #764. Scenarios cut smaller are from before them, and
-go as each story replaces them.
+## Acceptance scenarios
 
 - **Generated, never hand-edited.** Every `.feature` file is generated from
   the legion requirement and starts with a comment saying so. To change a
   scenario, change the requirement and regenerate.
-- **Where they live.** In the `tests/` of the crate the story is told through,
-  in a file named for the story, such as `tests/week_of_selling.feature`, with
-  its steps in `tests/steps/week_of_selling.rs`.
+- **Where they live.** In the crate's `tests/`, mirroring `src/`: the scenario
+  for behaviour whose entry point is `src/a/b.rs` lives at `tests/a/b.feature`,
+  beside any `tests/a/b.rs`.
 - **Runner.** rstest-bdd (`rstest-bdd`, `rstest-bdd-macros`, and their
   required peer `rstest`, all workspace dev-dependencies), so scenarios run as
   ordinary tests under `cargo test` with no separate runner or CI workflow.
@@ -42,6 +27,8 @@ go as each story replaces them.
 ## Merging
 
 The merge queue does not wait for the test jobs: its required checks are only the fast ones, so a PR can merge with its tests still running, and main goes red after. Before `legion pr merge`, run `gh pr checks <n>` and enqueue only when `test (ubuntu-latest)`, `test (macos-latest)` and `test (windows-latest)` have passed on the PR's head.
+
+The scenario `the mesh port is a setting` runs a node on the real default port, so it fails on a machine where another program holds UDP 31415. Puck and rzr run the live legion mesh on that port, so it fails on both while the mesh runs. That is not your change; CI runs it clean.
 
 ## Traces
 
