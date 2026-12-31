@@ -267,6 +267,10 @@ pub struct Here {
     /// The `from` of the change that brought the row to `hash` (the last
     /// change applied here, or the place's own change), when there was one.
     pub last_from: Option<Option<[u8; 16]>>,
+    /// The hashes the row was at here before a change of the place's own that
+    /// it has sent nobody: the one it changed, and the one before that when
+    /// it is known. Empty when the place has no such change.
+    pub past: Vec<[u8; 16]>,
     /// The row's steering value here; for [`SyncMode::Last`].
     pub steering: Option<Steered>,
     /// The key's tombstone: the delete envelope the place keeps for it until
@@ -282,7 +286,8 @@ pub enum Arrival {
     /// last applied `from`.
     Apply,
     /// Leave the row: it is already at the change's `to`, the last change
-    /// applied here was built on its `to`, or under `--sync-mode last` the
+    /// applied here was built on its `to`, the place has itself changed the
+    /// row since it was at that `to`, or under `--sync-mode last` the
     /// copy here is further on.
     Skip,
     /// The change waits: its `from` matches nothing here, or another change
@@ -290,7 +295,8 @@ pub enum Arrival {
     Hold,
     /// The row changed here and in the change from the same `from`, and
     /// `--sync-mode` stops the row: name it. Against a key that holds no row
-    /// here, it is an edit versus a delete.
+    /// here, it is an edit versus a delete: so is an insert of a row deleted
+    /// here and sent to nobody, which may be an old copy or a row made again.
     Stop,
     /// The change is past its sunset, or an insert or waiting change for a
     /// key in the graveyard: keep it in the dropped log and name it in the
@@ -471,7 +477,17 @@ fn arrive(
     if !replayed && tombstone.is_some() && (insert || decision == Decision::Hold) {
         return Arrival::Dropped(Reason::Graveyard);
     }
+    // An insert finds no row here, but the place deleted it and has told
+    // nobody: the delete is newer than any copy it was made on (#796).
+    let undoes = insert && !replayed && !here.past.is_empty();
     match decision {
+        Decision::Apply | Decision::Hold
+            if (undoes || decision == Decision::Hold)
+                && change.to.is_some_and(|to| here.past.contains(&to)) =>
+        {
+            Arrival::Skip
+        }
+        Decision::Apply if undoes => Arrival::Stop,
         Decision::Apply => Arrival::Apply,
         Decision::Skip => Arrival::Skip,
         // The last change applied here was built on this one's `to`: the
@@ -514,7 +530,7 @@ pub fn replay(log: &[Envelope], hash: &[u8; 32], sunset: u64, key: &[u8; 32]) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{Arrival, Envelope, Here, Txn, VERSION, receive};
+    use super::{Arrival, Envelope, Here, Txn, VERSION, receive, receive_replayed};
     use crate::change::{Change, Op};
     use crate::plan::SyncMode;
     use crate::record::Reason;
@@ -553,7 +569,7 @@ mod tests {
             hash: Some(a),
             last_from: Some(Some(f)),
             steering: None,
-            tombstone: None,
+            ..Here::default()
         };
         let b = signed(Some(f), &["1", "'b'"]);
         assert_eq!(
@@ -569,7 +585,7 @@ mod tests {
             hash: Some(a),
             last_from: Some(Some(f)),
             steering: None,
-            tombstone: None,
+            ..Here::default()
         };
         let c = signed(Some(a), &["1", "'c'"]);
         assert_eq!(
@@ -594,7 +610,7 @@ mod tests {
             hash: Some(f),
             last_from: None,
             steering: None,
-            tombstone: None,
+            ..Here::default()
         };
         let member = in_txn(signed(Some(f), &["1", "'a'"]), 2);
         assert_eq!(
@@ -611,7 +627,7 @@ mod tests {
             hash: Some(f),
             last_from: None,
             steering: None,
-            tombstone: None,
+            ..Here::default()
         };
         let mine = in_txn(signed(Some(f), &["1", "'a'"]), 2);
         let mut theirs = signed(Some(f), &["1", "'b'"]);
@@ -630,7 +646,7 @@ mod tests {
             hash: Some(a),
             last_from: Some(Some(f)),
             steering: None,
-            tombstone: None,
+            ..Here::default()
         };
         let replay = signed(Some(f), &["1", "'a'"]);
         assert_eq!(
@@ -650,7 +666,7 @@ mod tests {
             hash: Some(b),
             last_from: Some(Some(a)),
             steering: None,
-            tombstone: None,
+            ..Here::default()
         };
         let late = signed(Some(f), &["1", "'a'"]);
         assert_eq!(
@@ -666,7 +682,7 @@ mod tests {
             hash: Some(a),
             last_from: Some(Some(f)),
             steering: Some((9, "'2026-01-01'".to_owned(), None)),
-            tombstone: None,
+            ..Here::default()
         };
         let b = signed(Some(f), &["1", "'b'"]);
         assert_eq!(
@@ -688,7 +704,7 @@ mod tests {
             hash: Some(f),
             last_from: None,
             steering: None,
-            tombstone: None,
+            ..Here::default()
         };
         let a = signed(Some(f), &["1", "'a'"]);
         let b = from_node(signed(Some(f), &["1", "'b'"]), "b");
@@ -705,7 +721,7 @@ mod tests {
             hash: Some(f),
             last_from: None,
             steering: Some((1, "'2026-01-01'".to_owned(), None)),
-            tombstone: None,
+            ..Here::default()
         };
         let a = signed(Some(f), &["1", "'2026-01-03 09:00:00'"]);
         let b = from_node(signed(Some(f), &["1", "'2026-01-02T09:00:00Z'"]), "b");
@@ -719,7 +735,7 @@ mod tests {
             hash: a.change.to,
             last_from: Some(a.change.from),
             steering: Some((1, "'2026-01-03 09:00:00'".to_owned(), None)),
-            tombstone: None,
+            ..Here::default()
         };
         let second = receive(&[b], &KEY, SyncMode::Last, 0, |_| after.clone());
         assert_eq!(batch, [Arrival::Apply, Arrival::Skip]);
@@ -733,7 +749,7 @@ mod tests {
             hash: Some(f),
             last_from: None,
             steering: None,
-            tombstone: None,
+            ..Here::default()
         };
         let first = in_txn(signed(Some(f), &["1", "'a'"]), 2);
         let second = in_txn(signed(Some(a), &["1", "'b'"]), 2);
@@ -750,7 +766,7 @@ mod tests {
             hash: Some(f),
             last_from: None,
             steering: None,
-            tombstone: None,
+            ..Here::default()
         };
         let member = in_txn(signed(Some(f), &["1", "'a'"]), 1);
         let mut forged = in_txn(signed(Some(f), &["1", "'b'"]), 1);
@@ -775,7 +791,7 @@ mod tests {
             hash: Some(f),
             last_from: None,
             steering: None,
-            tombstone: None,
+            ..Here::default()
         };
         let mut delete = signed(Some(f), &["1", "'f'"]);
         delete.change.op = Op::Down;
@@ -790,5 +806,43 @@ mod tests {
             receive(&[delete, insert], &KEY, SyncMode::Stop, 0, |_| here.clone()),
             [Arrival::Apply, Arrival::Dropped(Reason::Graveyard)]
         );
+    }
+
+    /// #796: a row this place has changed itself, and sent nobody the change.
+    /// It was at `a`, then `b`, and the place edited or deleted that.
+    #[test]
+    fn a_copy_older_than_a_change_sent_to_nobody_never_undoes_it() {
+        let [a, b, mine] = ["'a'", "'b'", "'mine'"].map(|body| row_hash(&["1", body]));
+        let arrives = |hash: Option<[u8; 16]>, past: &[[u8; 16]], from, body| {
+            let here = Here {
+                hash,
+                last_from: Some(Some(b)),
+                past: past.to_vec(),
+                ..Here::default()
+            };
+            let change = [signed(from, &["1", body])];
+            receive(&change, &KEY, SyncMode::Stop, 0, |_| here.clone())[0]
+        };
+        for hash in [None, Some(mine)] {
+            // The insert that began it, and the edit it was made on.
+            assert_eq!(arrives(hash, &[b, a], None, "'a'"), Arrival::Skip);
+            assert_eq!(arrives(hash, &[b, a], Some(a), "'b'"), Arrival::Skip);
+            // Another's change of the same row is a conflict still, though it
+            // brings back what the row was before.
+            assert_eq!(arrives(hash, &[b, a], Some(b), "'a'"), Arrival::Stop);
+        }
+        // An insert not known: an old copy, or the row made again. Not told.
+        assert_eq!(arrives(None, &[b, a], None, "'c'"), Arrival::Stop);
+        // Nothing was changed here since: an ordinary insert.
+        assert_eq!(arrives(None, &[], None, "'a'"), Arrival::Apply);
+        // A replay asks for the row back.
+        let here = Here {
+            last_from: Some(Some(b)),
+            past: vec![b, a],
+            ..Here::default()
+        };
+        let insert = [signed(None, &["1", "'a'"])];
+        let replayed = receive_replayed(&insert, &KEY, SyncMode::Stop, 0, |_| here.clone());
+        assert_eq!(replayed, [Arrival::Apply]);
     }
 }

@@ -628,14 +628,17 @@ impl Run {
             .get(&change.table)
             .and_then(|baseline| baseline.get(&change.key))
             .copied();
-        let last_from = if self.device.stashed && hash != at_stash {
-            Some(at_stash)
+        let before = self.device.last_from.get(&row).copied();
+        let (last_from, past) = if self.device.stashed && hash != at_stash {
+            let past = [at_stash, before.flatten()];
+            (Some(at_stash), past.into_iter().flatten().collect())
         } else {
-            self.device.last_from.get(&row).copied()
+            (before, Vec::new())
         };
         Here {
             hash,
             last_from,
+            past,
             steering: steering.get(&row).cloned(),
             tombstone: self.device.graveyard.get(&row).cloned(),
         }

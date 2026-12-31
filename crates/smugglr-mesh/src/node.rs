@@ -839,9 +839,6 @@ impl Node<'_> {
             self.local.keep(&found)?;
             self.scanned = Some(Instant::now());
             self.scan_took = started.elapsed();
-            if self.local.waited_for_look() {
-                self.apply(place, Vec::new())?;
-            }
         }
         Ok(())
     }
