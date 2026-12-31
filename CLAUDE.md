@@ -2,9 +2,6 @@
 
 ## Acceptance scenarios
 
-Acceptance criteria are Gherkin scenarios, one per criterion, tagged
-`@criterion-<id>`.
-
 - **Generated, never hand-edited.** Every `.feature` file is generated from
   the legion requirement and starts with a comment saying so. To change a
   scenario, change the requirement and regenerate.
