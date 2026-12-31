@@ -1,12 +1,12 @@
 # smugglr
 
-smugglr keeps SQLite databases in step. One Rust binary, five kinds of place: a local file, a service that speaks HTTP-SQL, Cloudflare D1, a libSQL database at Turso, at Bunny or on a server of your own, and rqlite. On a local network where nobody is in charge, `smugglr mesh` keeps the nodes in step as changes happen. Each row is compared by a 16-byte BLAKE3 hash of its contents, so only rows that changed cross the wire. A row changed in both places stops and is named; nothing is overwritten unless you say so.
+smugglr keeps SQLite databases in step. One Rust binary, five kinds of place: a local file, a libSQL database at Turso, at Bunny or on a server of your own, Cloudflare D1, rqlite, and a service that speaks HTTP-SQL. On a local network where nobody is in charge, `smugglr mesh` keeps the nodes in step as changes happen. Each row is compared by a 16-byte BLAKE3 hash of its contents, so only rows that changed cross the wire. A row changed in both places stops and is named; nothing is overwritten unless you say so.
 
 smugglr is not a database. It moves rows between databases and keeps its own memory in files in its config directory.
 
 ## Install
 
-The GitHub release for tag v0.6.7 (https://github.com/rafters-studio/smugglr/releases) carries one archive per target: `smugglr-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, and `smugglr-x86_64-pc-windows-msvc.zip` for Windows. smugglr publishes no checksum file.
+The GitHub release for tag v0.7.0 (https://github.com/rafters-studio/smugglr/releases) carries one archive per target: `smugglr-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, and `smugglr-x86_64-pc-windows-msvc.zip` for Windows. smugglr publishes no checksum file.
 
 With `install.sh`, on Linux and macOS, x86_64 or aarch64:
 
@@ -14,7 +14,7 @@ With `install.sh`, on Linux and macOS, x86_64 or aarch64:
 curl -fsSL https://raw.githubusercontent.com/rafters-studio/smugglr/main/install.sh | bash
 ```
 
-It installs the latest release's binary to `~/.local/bin/smugglr`, and says how to add that directory to `PATH` when it is not on it. `SMUGGLR_VERSION=v0.6.7 bash install.sh` installs that tag.
+It installs the latest release's binary to `~/.local/bin/smugglr`, and says how to add that directory to `PATH` when it is not on it. `SMUGGLR_VERSION=v0.7.0 bash install.sh` installs that tag.
 
 With `install.ps1`, on Windows x86_64, in Windows PowerShell 5.1 and PowerShell 7:
 
@@ -25,7 +25,7 @@ irm https://raw.githubusercontent.com/rafters-studio/smugglr/main/install.ps1 | 
 It downloads the latest release's `smugglr-x86_64-pc-windows-msvc.zip` and installs `smugglr.exe` to `$HOME\.local\bin\smugglr.exe`. It runs the new binary with `--version` from that folder first, so a failure leaves an earlier install as it was. When the folder is not on `PATH` it prints the one command that adds it and changes nothing. `$env:SMUGGLR_VERSION` installs a tag, with or without the `v`:
 
 ```
-$env:SMUGGLR_VERSION = 'v0.6.7'; irm https://raw.githubusercontent.com/rafters-studio/smugglr/main/install.ps1 | iex
+$env:SMUGGLR_VERSION = 'v0.7.0'; irm https://raw.githubusercontent.com/rafters-studio/smugglr/main/install.ps1 | iex
 ```
 
 Any other architecture is refused by name, and nothing is installed. The installer's output is not shown here: the README's blocks are pasted from runs of the binary, and `install.ps1` runs only on Windows.
@@ -33,7 +33,7 @@ Any other architecture is refused by name, and nothing is installed. The install
 From source:
 
 ```
-cargo install --git https://github.com/rafters-studio/smugglr --tag v0.6.7 smugglr
+cargo install --git https://github.com/rafters-studio/smugglr --tag v0.7.0 smugglr
 ```
 
 ## First sync
@@ -126,12 +126,12 @@ smugglr sync: done
 | address | place | credentials |
 | --- | --- | --- |
 | `./shop.db` | a local SQLite file | none |
-| `https://...` | a service that speaks HTTP-SQL | none sent |
-| `d1://<database-name>` | a Cloudflare D1 database | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
 | `libsql://<host>` | a libSQL database: Turso, Bunny Database or a server of your own | `LIBSQL_AUTH_TOKEN` |
 | `libsql://<host>:<port>?tls=0` | a libSQL server without TLS | `LIBSQL_AUTH_TOKEN`, when it is set |
+| `d1://<database-name>` | a Cloudflare D1 database | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
 | `rqlite://<host>:<port>` | an rqlite database, by one of its nodes, the same one every time | `RQLITE_AUTH`, as `name:password`, when it is set |
 | `rqlite://<host>:<port>?tls=0` | an rqlite node without TLS | the same |
+| `https://...` | a service that speaks HTTP-SQL | none sent |
 
 The D1 token needs D1 edit permission. A missing variable is refused by name, exit 2.
 
@@ -553,7 +553,7 @@ smugglr mesh: reads notes whole: a row has no steering value
 
 Designed and tested for up to 50 nodes. Clocks should agree to within one twelfth of the sunset.
 
-### Not in 0.6.7
+### Not in 0.7.0
 
 - Retiring the previous key. A node accepts the key before the newest with no end date; nothing removes it but taking it out of the key file.
 
