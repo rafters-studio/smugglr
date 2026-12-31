@@ -5,7 +5,11 @@
 //! Each segment file holds up to [`SEGMENT`] changes, one per line with the
 //! targets it was made for (the peers heard by then), and is written once;
 //! an acknowledgement is one line appended to the acks file. A peer heard
-//! later becomes a target of every change still owed.
+//! later becomes a target of every change still owed, and is one line there
+//! too: read back in order, the lines say what was still owed when it was
+//! heard, so a change settled before that is never sent to it. A peer taken
+//! off the mesh is a line there likewise. An acknowledgement stays as long as
+//! its change is in a segment on disk, settled or not.
 //! A segment is removed once none of its changes is still owed, and the
 //! acks file once the outbox is empty. What the outbox weighs is the bytes
 //! of its files.
@@ -111,6 +115,26 @@ struct Entry {
     guesses: HashMap<String, (u32, Instant)>,
 }
 
+impl Entry {
+    /// Every peer it was owed to has acknowledged it, or been taken off.
+    fn done(&self) -> bool {
+        self.owes_nobody || !self.targets.is_empty() && self.targets.is_subset(&self.acked)
+    }
+
+    /// `peer` is taken off the mesh; whether the change was owed to it.
+    fn let_go(&mut self, peer: &str) -> bool {
+        let held = self.targets.remove(peer);
+        self.unsent_to.remove(peer);
+        self.acked.remove(peer);
+        self.guesses.remove(peer);
+        self.resent_by.remove(peer);
+        // Only a change it was owed: one made before any peer was heard still
+        // waits for its first target.
+        self.owes_nobody |= held && self.targets.is_empty();
+        held
+    }
+}
+
 /// How a peer has been acknowledging this node's changes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timing {
@@ -169,10 +193,16 @@ pub(crate) struct Outbox {
     seq: u64,
     /// Each live segment's bytes and how many of its changes are still owed.
     segments: BTreeMap<u64, (u64, usize)>,
+    /// The segment of each change on disk, those already let go among them.
+    on_disk: HashMap<[u8; 32], u64>,
     cache: HashMap<u64, HashMap<[u8; 32], Envelope>>,
     acks_bytes: u64,
+    /// What the acks file weighed when it was last rewritten.
+    rewritten: u64,
     acks: String,
     index_bytes: u64,
+    /// The acks file is rewritten only once it holds this many bytes.
+    rewrite_from: u64,
     /// A change has been acknowledged by every target since the last prune.
     settled: bool,
     /// The changes found past their sunset at the start, not acknowledged by
@@ -194,15 +224,18 @@ impl Outbox {
             unsent: VecDeque::new(),
             seq: 0,
             segments: BTreeMap::new(),
+            on_disk: HashMap::new(),
             cache: HashMap::new(),
             acks_bytes: 0,
+            rewritten: 0,
             acks: String::new(),
             index_bytes: 0,
+            rewrite_from: COMPACT,
             settled: false,
             expired: BTreeMap::new(),
             made: HashMap::new(),
         };
-        let mut expired: HashMap<[u8; 32], (BTreeSet<String>, String)> = HashMap::new();
+        let mut expired: HashMap<[u8; 32], Expired> = HashMap::new();
         let index: Vec<u64> = outbox
             .store
             .read(&outbox.index())?
@@ -217,6 +250,7 @@ impl Outbox {
                 let Some((envelope, targets)) = read_line(line) else {
                     continue;
                 };
+                outbox.on_disk.insert(envelope.signature, segment);
                 if now > envelope.sunset {
                     let said = format!(
                         "{} {:?} (change {})",
@@ -224,7 +258,7 @@ impl Outbox {
                         envelope.change.key,
                         hex(&envelope.signature)
                     );
-                    expired.insert(envelope.signature, (targets, said));
+                    expired.insert(envelope.signature, (segment, targets, said));
                     continue;
                 }
                 live += 1;
@@ -237,37 +271,68 @@ impl Outbox {
             outbox.next = outbox.next.max(segment + 1);
         }
         let acks = outbox.store.read(&outbox.acks_file())?.unwrap_or_default();
-        let mut kept = String::new();
-        for line in acks.lines() {
-            let parsed = serde_json::from_str::<Value>(line).ok().and_then(|value| {
-                let change: [u8; 32] = unhex(value.get("c")?.as_str()?)?.try_into().ok()?;
-                Some((change, value.get("n")?.as_str()?.to_owned()))
-            });
-            if let Some((change, node)) = parsed {
-                if let Some((targets, _)) = expired.get_mut(&change) {
-                    // Kept while its segment is on disk, so the next start
-                    // does not name a peer that did acknowledge it.
-                    targets.remove(&node);
-                    kept.push_str(line);
-                    kept.push('\n');
-                }
-                if let Some(entry) = outbox.entries.get_mut(&change) {
-                    entry.acked.insert(node);
-                    kept.push_str(line);
-                    kept.push('\n');
-                }
-            }
-        }
-        for (targets, said) in expired.into_values() {
+        let kept = outbox.read_acks(&acks, &mut expired);
+        for (_, targets, said) in expired.into_values() {
             for peer in targets {
                 outbox.expired.entry(peer).or_default().push(said.clone());
             }
         }
         outbox.store.replace(&outbox.acks_file(), &kept)?;
         outbox.acks_bytes = kept.len() as u64;
+        outbox.rewritten = outbox.acks_bytes;
         outbox.prune(now)?;
         outbox.save_index()?;
         Ok(outbox)
+    }
+
+    /// Takes in the lines of the acks file, in order, and gives back those to
+    /// keep.
+    fn read_acks(&mut self, acks: &str, expired: &mut HashMap<[u8; 32], Expired>) -> String {
+        let mut kept = String::new();
+        for line in acks.lines() {
+            match read_noted(line) {
+                // Only the changes there were when the line was written.
+                Some(Noted::Heard(peer, before)) => {
+                    let there = |entry: &&mut Entry| entry.segment < before && !entry.done();
+                    for entry in self.entries.values_mut().filter(there) {
+                        entry.targets.insert(peer.clone());
+                    }
+                    for (segment, targets, _) in expired.values_mut() {
+                        if *segment < before && !targets.is_empty() {
+                            targets.insert(peer.clone());
+                        }
+                    }
+                    // A later segment never takes a number this line covers.
+                    self.next = self.next.max(before);
+                }
+                Some(Noted::Removed(peer, before)) => {
+                    let there = |entry: &&mut Entry| entry.segment < before;
+                    for entry in self.entries.values_mut().filter(there) {
+                        entry.let_go(&peer);
+                    }
+                    for (segment, targets, _) in expired.values_mut() {
+                        if *segment < before {
+                            targets.remove(&peer);
+                        }
+                    }
+                    self.next = self.next.max(before);
+                }
+                // Kept while its segment is on disk, so the next start does
+                // not take a peer that did acknowledge it for one that did not.
+                Some(Noted::Acked(change, node)) if self.on_disk.contains_key(&change) => {
+                    if let Some((_, targets, _)) = expired.get_mut(&change) {
+                        targets.remove(&node);
+                    }
+                    if let Some(entry) = self.entries.get_mut(&change) {
+                        entry.acked.insert(node);
+                    }
+                }
+                _ => continue,
+            }
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        kept
     }
 
     fn index(&self) -> String {
@@ -345,15 +410,12 @@ impl Outbox {
 
     /// `peer` is gone for good: nothing is owed to it any more.
     pub(crate) fn remove_target(&mut self, peer: &str) {
+        let mut held = false;
         for entry in self.entries.values_mut() {
-            let held = entry.targets.remove(peer);
-            entry.unsent_to.remove(peer);
-            entry.acked.remove(peer);
-            entry.guesses.remove(peer);
-            entry.resent_by.remove(peer);
-            // Only a change it was owed: one made before any peer was heard
-            // still waits for its first target.
-            entry.owes_nobody |= held && entry.targets.is_empty();
+            held |= entry.let_go(peer);
+        }
+        if held {
+            self.note(&json!({"r": peer, "s": self.next}));
         }
         self.settled = true;
     }
@@ -429,6 +491,7 @@ impl Outbox {
             let mut cached = HashMap::new();
             for envelope in chunk {
                 self.unsent.push_back(envelope.signature);
+                self.on_disk.insert(envelope.signature, segment);
                 self.entries.insert(
                     envelope.signature,
                     entry(segment, envelope, targets.clone()),
@@ -553,11 +616,24 @@ impl Outbox {
 
     /// A peer heard for the first time: a target of every change still owed.
     pub(crate) fn heard(&mut self, peer: &str) {
-        for entry in self.entries.values_mut() {
-            if entry.targets.insert(peer.to_owned()) && entry.sent {
-                entry.unsent_to.insert(peer.to_owned());
+        let mut owed = false;
+        for entry in self.entries.values_mut().filter(|entry| !entry.done()) {
+            if entry.targets.insert(peer.to_owned()) {
+                owed = true;
+                if entry.sent {
+                    entry.unsent_to.insert(peer.to_owned());
+                }
             }
         }
+        if owed {
+            self.note(&json!({"h": peer, "s": self.next}));
+        }
+    }
+
+    /// Adds `line` to the acks file, at the next prune.
+    fn note(&mut self, line: &Value) {
+        self.acks.push_str(&line.to_string());
+        self.acks.push('\n');
     }
 
     /// Up to `limit` changes due a resend at `now`, each with the targets
@@ -687,15 +763,14 @@ impl Outbox {
         if !entry.acked.insert(peer.to_owned()) {
             return None;
         }
-        self.acks
-            .push_str(&json!({"c": hex(change), "n": peer}).to_string());
-        self.acks.push('\n');
         self.settled |= entry.targets.is_subset(&entry.acked);
-        Some(Acked {
+        let acked = Acked {
             first: entry.acked.len() == 1,
             seq: entry.seq,
             round_trip: (!entry.resent).then(|| entry.sent_at.elapsed()),
-        })
+        };
+        self.note(&json!({"c": hex(change), "n": peer}));
+        Some(acked)
     }
 
     /// Whether a change has been acknowledged by every target since the last
@@ -712,11 +787,7 @@ impl Outbox {
         let done: Vec<[u8; 32]> = self
             .entries
             .iter()
-            .filter(|(_, entry)| {
-                now > entry.sunset
-                    || entry.owes_nobody
-                    || (!entry.targets.is_empty() && entry.targets.is_subset(&entry.acked))
-            })
+            .filter(|(_, entry)| now > entry.sunset || entry.done())
             .map(|(change, _)| *change)
             .collect();
         for change in done {
@@ -738,6 +809,9 @@ impl Outbox {
             self.store.remove(&self.segment(*segment))?;
         }
         if !empty.is_empty() {
+            let segments = &self.segments;
+            self.on_disk
+                .retain(|_, segment| segments.contains_key(segment));
             self.save_index()?;
         }
         if self.entries.is_empty() {
@@ -747,6 +821,7 @@ impl Outbox {
                 self.store.replace(&self.acks_file(), "")?;
                 self.acks_bytes = 0;
             }
+            self.rewritten = 0;
         } else if !self.acks.is_empty() {
             self.store.append(&self.acks_file(), &self.acks)?;
             self.acks_bytes += self.acks.len() as u64;
@@ -756,26 +831,63 @@ impl Outbox {
         Ok(())
     }
 
-    /// Rewrites the acks file with only the acknowledgements of changes
-    /// still owed, once most of it names changes already gone, so a steady
-    /// flow never grows it past the backpressure line.
+    /// Rewrites the acks file without the acknowledgements of changes no
+    /// longer on disk, once it has doubled since it was last rewritten, so a
+    /// steady flow never grows it past the backpressure line. One of a change
+    /// let go stays while its segment does: without it, the next start would
+    /// take the change for one never acknowledged.
     fn compact_acks(&mut self) -> Result<(), Error> {
-        let live: usize = self.entries.values().map(|entry| entry.acked.len()).sum();
-        // An acknowledgement line is about 90 bytes.
-        if self.acks_bytes < COMPACT || self.acks_bytes < (live as u64) * 90 * 2 {
+        if self.acks_bytes < self.rewrite_from.max(self.rewritten * 2) {
             return Ok(());
         }
+        // In the order they are in: what a peer first heard is owed hangs on
+        // what was acknowledged before it.
         let mut text = String::new();
-        for (change, entry) in &self.entries {
-            for peer in &entry.acked {
-                text.push_str(&json!({"c": hex(change), "n": peer}).to_string());
+        let acks = self.store.read(&self.acks_file())?.unwrap_or_default();
+        for line in acks.lines() {
+            let keep = match read_noted(line) {
+                Some(Noted::Acked(change, _)) => self.on_disk.contains_key(&change),
+                Some(Noted::Heard(..) | Noted::Removed(..)) => true,
+                None => false,
+            };
+            if keep {
+                text.push_str(line);
                 text.push('\n');
             }
         }
         self.store.replace(&self.acks_file(), &text)?;
         self.acks_bytes = text.len() as u64;
+        self.rewritten = self.acks_bytes;
         Ok(())
     }
+}
+
+/// A change past its sunset at the start: its segment, the peers that never
+/// acknowledged it, and what the record says of it.
+type Expired = (u64, BTreeSet<String>, String);
+
+/// A line of the acks file.
+enum Noted {
+    /// The peer acknowledged the change.
+    Acked([u8; 32], String),
+    /// The peer was heard for the first time, or again after it was taken
+    /// off, when the segments below this number were there.
+    Heard(String, u64),
+    /// The peer was taken off the mesh, likewise.
+    Removed(String, u64),
+}
+
+fn read_noted(line: &str) -> Option<Noted> {
+    let value = serde_json::from_str::<Value>(line).ok()?;
+    let named = |field: &str| value.get(field)?.as_str().map(str::to_owned);
+    if let Some(peer) = named("h") {
+        return Some(Noted::Heard(peer, value.get("s")?.as_u64()?));
+    }
+    if let Some(peer) = named("r") {
+        return Some(Noted::Removed(peer, value.get("s")?.as_u64()?));
+    }
+    let change: [u8; 32] = unhex(value.get("c")?.as_str()?)?.try_into().ok()?;
+    Some(Noted::Acked(change, value.get("n")?.as_str()?.to_owned()))
 }
 
 /// The segment line for `envelope`, owed to `targets`.
@@ -826,14 +938,15 @@ fn backed_off(wait: Duration, guesses: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashMap};
-    use std::sync::Arc;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::fmt::Write as _;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use smugglr_core::change::{Change, op};
     use smugglr_core::envelope::{Envelope, VERSION};
     use smugglr_core::shape::Stamp;
-    use smugglr_memory::Files;
+    use smugglr_memory::{Files, Store};
 
     use super::{HELD_PAST, LAST_RESEND, LONGEST, MADE_FOR, Outbox, Timing};
 
@@ -1054,6 +1167,168 @@ mod tests {
         let now = Instant::now() + Duration::from_secs(1);
         let timing = acknowledging(now, 0);
         assert_eq!(outbox.resends(now, &timing, 10, |_, _| false)?.len(), 1);
+        Ok(())
+    }
+
+    /// A steady flow: the acknowledgements of changes gone from disk go too,
+    /// though the first change is never acknowledged.
+    #[test]
+    fn the_acks_file_does_not_grow_with_what_has_been_let_go()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut outbox = Outbox::open(Arc::new(Held::default()), "outbox", 0)?;
+        let peers = BTreeSet::from([PEER.to_owned()]);
+        for n in 0..4_000_u64 {
+            let mut signature = [0; 32];
+            signature[..8].copy_from_slice(&n.to_be_bytes());
+            let change = Envelope {
+                signature,
+                ..envelope(1)
+            };
+            outbox.add(&[change], &peers)?;
+            if n > 0 {
+                outbox.ack(&signature, PEER);
+            }
+            outbox.prune(0)?;
+        }
+        assert!(outbox.acks_bytes <= super::COMPACT, "{}", outbox.acks_bytes);
+        Ok(())
+    }
+
+    /// Files in memory, so many histories run fast.
+    #[derive(Debug, Default)]
+    struct Held(Mutex<BTreeMap<String, String>>);
+
+    impl Held {
+        fn files(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    impl Store for Held {
+        fn read(&self, name: &str) -> Result<Option<String>, smugglr_memory::Error> {
+            Ok(self.files().get(name).cloned())
+        }
+
+        fn replace(&self, name: &str, text: &str) -> Result<(), smugglr_memory::Error> {
+            self.files().insert(name.to_owned(), text.to_owned());
+            Ok(())
+        }
+
+        fn append(&self, name: &str, text: &str) -> Result<(), smugglr_memory::Error> {
+            self.files()
+                .entry(name.to_owned())
+                .or_default()
+                .push_str(text);
+            Ok(())
+        }
+
+        fn remove(&self, name: &str) -> Result<(), smugglr_memory::Error> {
+            self.files().remove(name);
+            Ok(())
+        }
+    }
+
+    /// The next number of a xorshift sequence, below `most`.
+    fn pick(state: &mut u64, most: u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state % most
+    }
+
+    /// However its changes were acknowledged, its peers first heard, taken
+    /// off and heard again, and its files rewritten, an outbox opened from
+    /// them owes each peer what the one still running does.
+    #[test]
+    fn an_outbox_opened_again_owes_what_the_one_kept_running_owes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for seed in 1..=2_000_u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let running = Arc::new(Held::default());
+            let mut outbox = Outbox::open(running.clone(), "outbox", 0)?;
+            outbox.rewrite_from = 300;
+            let (mut peers, mut removed) = (BTreeSet::new(), BTreeSet::new());
+            let (mut made, mut said) = (Vec::new(), String::new());
+            for _ in 0..40 {
+                let peer = ["a", "b", "c"][usize::try_from(pick(&mut state, 3))?].to_owned();
+                match pick(&mut state, 10) {
+                    0..3 => {
+                        let changes: Vec<Envelope> = (0..=pick(&mut state, 4))
+                            .map(|n| {
+                                let mut signature = [0; 32];
+                                signature[..8]
+                                    .copy_from_slice(&(made.len() as u64 + n).to_be_bytes());
+                                Envelope {
+                                    signature,
+                                    ..envelope(1)
+                                }
+                            })
+                            .collect();
+                        made.extend(changes.iter().map(|change| change.signature));
+                        let _ = write!(said, "{} made for {peers:?}; ", changes.len());
+                        outbox.add(&changes, &peers)?;
+                        outbox.first_sends(usize::MAX)?;
+                    }
+                    3..7 if peers.contains(&peer) => {
+                        let from = usize::try_from(pick(&mut state, made.len() as u64 + 1))?;
+                        let _ = write!(said, "{peer} acknowledged from {from}; ");
+                        for change in made.iter().skip(from).take(6) {
+                            if outbox.owes(change, &peer) {
+                                outbox.ack(change, &peer);
+                            }
+                        }
+                    }
+                    7 | 8 if !peers.contains(&peer) => {
+                        let _ = write!(said, "{peer} heard; ");
+                        removed.remove(&peer);
+                        outbox.heard(&peer);
+                        peers.insert(peer);
+                    }
+                    9 if peers.remove(&peer) => {
+                        let _ = write!(said, "{peer} removed; ");
+                        outbox.remove_target(&peer);
+                        removed.insert(peer);
+                    }
+                    _ => continue,
+                }
+                outbox.prune(0)?;
+                // As a node opens it.
+                let copy = Held(Mutex::new(running.files().clone()));
+                let mut again = Outbox::open(Arc::new(copy), "outbox", 0)?;
+                for peer in &removed {
+                    again.remove_target(peer);
+                }
+                for peer in &peers {
+                    again.heard(peer);
+                }
+                again.prune(0)?;
+                for (n, change) in made.iter().enumerate() {
+                    assert_eq!(
+                        again.holds(change),
+                        outbox.holds(change),
+                        "{seed}: {n} after {said}"
+                    );
+                    for peer in ["a", "b", "c"] {
+                        let owes = [again.owes(change, peer), outbox.owes(change, peer)];
+                        assert_eq!(owes[0], owes[1], "{seed}: {n} to {peer} after {said}");
+                    }
+                }
+                if pick(&mut state, 5) == 0 {
+                    said += "started again; ";
+                    outbox = Outbox::open(running.clone(), "outbox", 0)?;
+                    outbox.rewrite_from = 300;
+                    for peer in &removed {
+                        outbox.remove_target(peer);
+                    }
+                    for peer in &peers {
+                        outbox.heard(peer);
+                    }
+                    outbox.first_sends(usize::MAX)?;
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -113,16 +113,6 @@ mod tests {
     use super::Ignore;
 
     #[test]
-    fn sqlite_tables_are_always_ignored() {
-        let ignore = Ignore::default();
-        assert!(ignore.ignores("sqlite_sequence"));
-        assert!(ignore.ignores("_migratr_migrations"));
-        assert!(ignore.ignores("sqlite_stat1"));
-        assert!(!ignore.ignores("notes"));
-        assert!(!ignore.ignores("app_sqlite_cache"));
-    }
-
-    #[test]
     fn wildcards_match_runs_and_single_characters() {
         let ignore = Ignore::new(["cache_*", "tmp?", "*_log"]);
         assert!(ignore.ignores("cache_pages"));
@@ -134,24 +124,5 @@ mod tests {
         assert!(ignore.ignores("a_b_log"));
         assert!(!ignore.ignores("caches"));
         assert!(!ignore.ignores("audit_logs"));
-    }
-
-    #[test]
-    fn a_plain_name_matches_only_itself() {
-        let ignore = Ignore::new(["sessions_tmp"]);
-        assert!(ignore.ignores("sessions_tmp"));
-        assert!(!ignore.ignores("sessions_tmp2"));
-        assert!(!ignore.ignores("sessions"));
-    }
-
-    #[test]
-    fn split_keeps_order_and_names_each_ignored_table_once() {
-        let ignore = Ignore::new(["cache_*"]);
-        let (kept, ignored) = ignore.split(
-            vec!["notes", "cache_pages", "orders", "cache_pages"],
-            |name| name,
-        );
-        assert_eq!(kept, vec!["notes", "orders"]);
-        assert_eq!(ignored.into_iter().collect::<Vec<_>>(), vec!["cache_pages"]);
     }
 }

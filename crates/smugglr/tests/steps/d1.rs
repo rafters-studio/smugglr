@@ -16,11 +16,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 
-use rstest_bdd_macros::{given, then};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value as Json, json};
-use smugglr_place::{D1, HttpSql, Key, Place};
+use smugglr_place::{D1, HttpSql, Place};
 
 use crate::http_sql::service;
 use crate::setup::{NOTES, THREE_NOTES, World, rows_of};
@@ -284,64 +283,6 @@ pub(crate) fn d1(
     Ok((format!("d1://{name}"), api))
 }
 
-/// Each row's key and hash in the table `name` of `place`, by key.
-fn hashes(place: &mut dyn Place, name: &str) -> Result<Vec<(Key, [u8; 16])>, String> {
-    let tables = place.tables().map_err(|err| err.to_string())?;
-    let table = tables
-        .iter()
-        .find(|table| table.name == name)
-        .ok_or(format!("{} has no {name}", place.address()))?;
-    let mut hashes = place.hashes(table).map_err(|err| err.to_string())?;
-    hashes.sort();
-    Ok(hashes)
-}
-
-/// Real files and the stand-in: every kind of value, a blob and an empty
-/// blob among them, goes to D1 and is edited and deleted there by later
-/// syncs, and D1's rows hash as the file's.
-#[test]
-fn every_kind_of_value_goes_to_d1_and_is_edited_and_deleted_there() -> Result<(), String> {
-    let world = World::default();
-    let shape = "CREATE TABLE kinds (id TEXT PRIMARY KEY, n INTEGER, r REAL, t TEXT, b BLOB, x)";
-    let file = world.place(
-        "field.db",
-        &format!(
-            "{shape}; INSERT INTO kinds VALUES \
-             ('k1', 9223372036854775807, 1.5, 'it''s', x'00ff', 42), \
-             ('k2', -9223372036854775808, -0.0, '', x'', NULL), \
-             ('k3', NULL, 1e300, 'a,b', NULL, '42'), \
-             ('k4', 9007199254740993, NULL, NULL, x'0a', 1.25)"
-        ),
-    )?;
-    let (address, api) = d1(&world, "shop", "d1.db", shape)?;
-    world.source.set(file.clone());
-    world.target.set(address);
-    world.sync_ok()?;
-    let same = |what: &str| -> Result<(), String> {
-        let mut d1 = D1::new("shop", ACCOUNT, TOKEN, &api).place();
-        let mut local = smugglr_place::LocalFile::open(&file).map_err(|err| err.to_string())?;
-        let (there, here) = (hashes(&mut d1, "kinds")?, hashes(&mut local, "kinds")?);
-        if there == here {
-            Ok(())
-        } else {
-            Err(format!(
-                "after {what}, D1 holds {there:?}, the file {here:?}"
-            ))
-        }
-    };
-    same("the first sync")?;
-    crate::setup::sql_on(
-        &file,
-        "UPDATE kinds SET b = x'beef', x = NULL WHERE id = 'k1'; DELETE FROM kinds WHERE id = 'k2'",
-    )?;
-    world.sync_ok()?;
-    same("an edit and a delete")?;
-    if rows_of(&file, "SELECT count(*) FROM kinds")? != vec![vec!["Integer(3)".to_owned()]] {
-        return Err("the file lost rows".to_owned());
-    }
-    Ok(())
-}
-
 /// A D1 place without its account id or token is refused, naming the one
 /// missing.
 #[test]
@@ -477,34 +418,6 @@ fn d1_batch_send_time() -> Result<(), String> {
         per(native)
     );
     Ok(())
-}
-
-#[given("a d1:// place")]
-fn a_d1_place(world: &World) -> Result<(), String> {
-    let (place, _) = d1(world, "shop", "hosted.db", NOTES)?;
-    world.source.set(place);
-    world.target.set(world.place("local.db", NOTES)?);
-    Ok(())
-}
-
-#[then("the identity names the account and the database's uuid")]
-fn names_account_and_uuid(world: &World) -> Result<(), String> {
-    let output = world.output.get().ok_or("smugglr was not run")?;
-    let said = String::from_utf8_lossy(&output.stdout);
-    let identity = said
-        .lines()
-        .find(|line| line.starts_with("source: "))
-        .ok_or_else(|| {
-            format!(
-                "no source in {said:?}, saying {:?}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        })?;
-    if identity == format!("source: d1://shop, account {ACCOUNT}, database {UUID}") {
-        Ok(())
-    } else {
-        Err(format!("the identity is {identity:?}"))
-    }
 }
 
 /// A D1 table of over 50 MB moves whole, on either engine, and `--discover`

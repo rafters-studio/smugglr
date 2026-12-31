@@ -42,14 +42,14 @@ pub(crate) fn shops() -> Shops {
 
 /// Every row of a shop, each value as its type and what it holds.
 #[derive(Debug, Clone, PartialEq)]
-struct Shop {
-    artist: Vec<Vec<String>>,
-    album: Vec<Vec<String>>,
-    orders: Vec<Vec<String>>,
+pub(crate) struct Shop {
+    pub(crate) artist: Vec<Vec<String>>,
+    pub(crate) album: Vec<Vec<String>>,
+    pub(crate) orders: Vec<Vec<String>>,
 }
 
 impl Shop {
-    fn at(path: &str) -> Result<Self, String> {
+    pub(crate) fn at(path: &str) -> Result<Self, String> {
         let rows = |table| rows_of(path, &format!("SELECT * FROM {table} ORDER BY id"));
         Ok(Self {
             artist: rows("artist")?,
@@ -59,7 +59,7 @@ impl Shop {
     }
 }
 
-fn text(value: &str) -> String {
+pub(crate) fn text(value: &str) -> String {
     format!("Text({value:?})")
 }
 
@@ -211,7 +211,7 @@ fn both_have_the_shop(world: &World, shops: &Shops) -> Result<(), String> {
 }
 
 /// The value `column` holds in the row `id` of `rows`; none without the row.
-fn value(rows: &[Vec<String>], id: &str, column: usize) -> Option<String> {
+pub(crate) fn value(rows: &[Vec<String>], id: &str, column: usize) -> Option<String> {
     let row = rows.iter().find(|row| row[0] == text(id))?;
     row.get(column).cloned()
 }

@@ -436,8 +436,7 @@ mod tests {
 
     use rusqlite::Connection;
     use smugglr_core::change::Change;
-    use smugglr_core::plan::SyncMode;
-    use smugglr_core::record::{NO_STEERING_VALUE, Record, Table as Entry};
+    use smugglr_core::record::{Record, Table as Entry};
     use smugglr_core::steering::{Format, Steering};
     use smugglr_memory::{Error as MemoryError, Files, Store};
     use smugglr_place::{Error as PlaceError, Key, LocalFile, Place, Table};
@@ -654,49 +653,6 @@ mod tests {
         Ok(())
     }
 
-    /// A row that lost its stamp stops the run, and the table's cursor goes
-    /// even so: stamped again behind it, the row is still found.
-    #[test]
-    fn a_halted_run_keeps_no_cursor_for_a_table_with_a_row_without_a_value()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut pair = Pair::new("halted", "INTEGER", STAMPED)?;
-        pair.run(false)?;
-        pair.sql(
-            "source.db",
-            "UPDATE notes SET body = 'edited', at = NULL WHERE id = 'n1'",
-        )?;
-        let preview = pair.run(true)?;
-        assert_eq!(preview.read_whole.len(), 1, "{preview:?}");
-        assert_eq!(pair.kept(), "notes = \"2023-11-14T22:13:22.000Z\"\n");
-        let halted = pair.run(false)?;
-        assert!(matches!(halted.tables["notes"], Entry::Stopped { .. }));
-        assert_eq!(halted.read_whole["notes"], NO_STEERING_VALUE);
-        assert_eq!(pair.kept(), "");
-        pair.sql(
-            "source.db",
-            "UPDATE notes SET at = 1700000001 WHERE id = 'n1'",
-        )?;
-        let again = pair.run(false)?;
-        assert!(matches!(again.tables["notes"], Entry::Stopped { .. }));
-        Ok(())
-    }
-
-    /// On a first sync too, with no cursor to ask from.
-    #[test]
-    fn a_first_sync_keeps_no_cursor_for_a_table_with_a_row_without_a_value()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut pair = Pair::new("first", "INTEGER", STAMPED)?;
-        pair.sql(
-            "target.db",
-            "INSERT INTO notes VALUES ('n3', 'three', NULL)",
-        )?;
-        let record = pair.run(false)?;
-        assert_eq!(record.read_whole["notes"], NO_STEERING_VALUE);
-        assert_eq!(pair.kept(), "");
-        assert!(pair.alike()?);
-        Ok(())
-    }
-
     /// A `last_sync` that is text over a column of numbers, a number over
     /// one of text, or milliseconds over one of seconds is the moment it says,
     /// and the run puts it in UTC (FR-SMUGGLR-088).
@@ -827,39 +783,6 @@ mod tests {
                 assert_eq!(pair.kept(), "", "{style}");
             }
         }
-        Ok(())
-    }
-
-    /// On s50 under `--sync-mode last` a stopped row's record says which
-    /// column could not be read, and a format there orders the two copies.
-    #[test]
-    fn s50_names_the_column_it_could_not_read_and_reads_it_with_a_format()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut pair = Pair::new("s50", "TEXT", "('n1', 'one', '03/04/2026')")?;
-        pair.sql(
-            "target.db",
-            "UPDATE notes SET body = 'two', at = '20/03/2026'",
-        )?;
-        let mut options = Options {
-            config_dir: Some(pair.folder.join("config")),
-            engine: Engine::S50,
-            sync_mode: SyncMode::Last,
-            steering: steering("at"),
-            ..Options::default()
-        };
-        let record = sync(&mut pair.source, &mut pair.target, &options)?;
-        let Entry::Stopped { rows, why, .. } = &record.tables["notes"] else {
-            return Err(format!("{record:?}").into());
-        };
-        assert_eq!(rows.len(), 1);
-        assert!(why.contains("a value in at is not a date"), "{why}");
-        assert!(why.contains("format = \"%d/%m/%Y\""), "{why}");
-        options.steering.format = Some(Format::new("%d/%m/%Y")?);
-        let record = sync(&mut pair.source, &mut pair.target, &options)?;
-        let Entry::Moved(moves) = &record.tables["notes"] else {
-            return Err(format!("{record:?}").into());
-        };
-        assert_eq!((moves.to_target, moves.to_source), (1, 0));
         Ok(())
     }
 

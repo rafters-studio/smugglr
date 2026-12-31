@@ -285,16 +285,21 @@ fn say_if_past_sunset(settings: &Settings, ran: &str, place: &str) -> Result<boo
     Ok(true)
 }
 
-/// The node's outbox, owing nothing to a node taken off the mesh: each
-/// segment keeps the targets it was written with.
+/// The node's outbox, owing nothing to a node taken off the mesh, and what it
+/// holds to each of `peers`: each segment keeps the targets it was written
+/// with.
 fn open_outbox(
     settings: &Settings,
     folder: &str,
     removed: &BTreeSet<String>,
+    peers: &BTreeSet<String>,
 ) -> Result<Outbox, Error> {
     let mut outbox = Outbox::open(settings.store.clone(), &format!("{folder}/outbox"), now())?;
     for node in removed {
         outbox.remove_target(node);
+    }
+    for peer in peers {
+        outbox.heard(peer);
     }
     Ok(outbox)
 }
@@ -315,6 +320,22 @@ fn removed_nodes(settings: &Settings, file: &str) -> Result<BTreeSet<String>, Er
         .read(file)?
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default())
+}
+
+/// The peers the node had heard when it last ran, each with its last address,
+/// less those a person has taken off the mesh.
+fn known_peers(
+    settings: &Settings,
+    file: &str,
+    removed: &BTreeSet<String>,
+) -> Result<HashMap<String, SocketAddr>, Error> {
+    let mut known: HashMap<String, SocketAddr> = settings
+        .store
+        .read(file)?
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    known.retain(|peer, _| !removed.contains(peer) && *peer != settings.node);
+    Ok(known)
 }
 
 /// What a node is doing about stashes.
@@ -467,8 +488,13 @@ struct Node<'a> {
     sending: Sending,
     /// The changes it assembles from their parts.
     receiving: Receiving,
-    /// The nodes it has heard.
+    /// The nodes it has heard, now or before it was started again, less those
+    /// taken off the mesh: each is owed its changes, asleep or not.
     peers: BTreeSet<String>,
+    /// Where it keeps them, with their addresses, and whether they have
+    /// changed since.
+    peers_file: String,
+    peers_unsaved: bool,
     /// How each peer has been acknowledging this node's changes.
     timing: HashMap<String, Timing>,
     /// Datagrams sent lately, and of them resends.
@@ -570,7 +596,10 @@ impl<'a> Node<'a> {
         let removed_file = format!("{folder}/removed.json");
         let removed = removed_nodes(settings, &removed_file)?;
         let local = Local::open(place, settings, &folder, now())?;
-        let outbox = open_outbox(settings, &folder, &removed)?;
+        let peers_file = format!("{folder}/peers.json");
+        let addresses = known_peers(settings, &peers_file, &removed)?;
+        let peers = addresses.keys().cloned().collect();
+        let outbox = open_outbox(settings, &folder, &removed, &peers)?;
         Ok(Self {
             settings,
             socket,
@@ -581,12 +610,14 @@ impl<'a> Node<'a> {
             outbox,
             sending: Sending::default(),
             receiving: Receiving::new(limit(place, settings).0),
-            peers: BTreeSet::new(),
+            peers,
+            peers_file,
+            peers_unsaved: false,
             timing: HashMap::new(),
             sent: std::cell::Cell::new(0),
             resent: std::cell::Cell::new(0),
             counted: Instant::now(),
-            addresses: HashMap::new(),
+            addresses,
             heard_at: HashMap::new(),
             start: OsRng.next_u64(),
             joining_until: Instant::now() + JOIN,
@@ -672,6 +703,13 @@ impl Node<'_> {
             self.arrived_joining.append(&mut batch);
             self.say_wazzup();
             return Ok(());
+        }
+        // Before a change is owed or let go: a peer not kept here would never
+        // be owed what is written after the node is next started.
+        if self.peers_unsaved {
+            let peers = serde_json::json!(self.addresses).to_string();
+            self.settings.store.replace(&self.peers_file, &peers)?;
+            self.peers_unsaved = false;
         }
         batch.append(&mut self.arrived_joining);
         if self.stashes.on_its_way() {
@@ -801,6 +839,9 @@ impl Node<'_> {
             self.local.keep(&found)?;
             self.scanned = Some(Instant::now());
             self.scan_took = started.elapsed();
+            if self.local.waited_for_look() {
+                self.apply(place, Vec::new())?;
+            }
         }
         Ok(())
     }
@@ -1525,6 +1566,8 @@ impl Node<'_> {
         }
         self.outbox.remove_target(node);
         self.peers.remove(node);
+        self.addresses.remove(node);
+        self.peers_unsaved = true;
         self.silent.remove(node);
         self.save_removed();
         println!("smugglr mesh: {node} is taken off the mesh; nothing more is owed to it");
@@ -1600,9 +1643,14 @@ impl Node<'_> {
             self.removed.remove(sender);
             self.save_removed();
         }
-        self.heard_at.insert(sender.to_owned(), Instant::now());
+        let first = self
+            .heard_at
+            .insert(sender.to_owned(), Instant::now())
+            .is_none();
         let moved = self.addresses.insert(sender.to_owned(), from) != Some(from);
-        if moved && matches!(message, Message::Announce { .. } | Message::Wazzup { .. }) {
+        self.peers_unsaved |= moved;
+        if (first || moved) && matches!(message, Message::Announce { .. } | Message::Wazzup { .. })
+        {
             // A peer heard for the first time, or at a new address, hears
             // this node back, so each knows the other.
             let _ = self.send(
@@ -1963,10 +2011,12 @@ impl Node<'_> {
                 count: piece.count,
                 data: piece.data,
             };
-            if self.send(&part, self.address(&piece.peer)).is_err() {
-                return (sent, true);
+            match self.send(&part, self.address(&piece.peer)) {
+                Ok(()) => sent += 1,
+                Err(err) if full(&err) => return (sent, true),
+                // Not acknowledged, so it is resent.
+                Err(_) => {}
             }
-            sent += 1;
         }
         (sent, false)
     }
@@ -2066,6 +2116,7 @@ impl Node<'_> {
                 );
                 continue;
             }
+            let before = sent;
             for to in &to {
                 match self.change(envelope, false, *to) {
                     Ok(()) => sent += 1,
@@ -2073,12 +2124,20 @@ impl Node<'_> {
                         self.refuse_too_large(envelope);
                         continue 'firsts;
                     }
-                    Err(_) => {
+                    Err(err) if full(&err) => {
                         self.window.congested(FULL);
                         self.outbox.unsend(&firsts[at..]);
                         return Ok(None);
                     }
+                    // One address refused keeps nothing from the others: the
+                    // change stays owed to its peer, and is resent.
+                    Err(_) => {}
                 }
+            }
+            if sent == before {
+                // Refused by all, as with no network: it still waits to go.
+                self.outbox.unsend(&firsts[at..]);
+                return Ok(Some((at, sent)));
             }
         }
         Ok(Some((firsts.len(), sent)))
@@ -2123,6 +2182,7 @@ impl Node<'_> {
             if to.is_empty() {
                 to.insert((self.to, 0));
             }
+            let before = resent;
             for to in to {
                 if resent >= room {
                     break 'resends;
@@ -2133,15 +2193,16 @@ impl Node<'_> {
                         self.refuse_too_large(envelope);
                         continue 'resends;
                     }
-                    Err(_) => {
+                    Err(err) if full(&err) => {
                         self.window.congested(FULL);
                         return Ok(None);
                     }
+                    Err(_) => continue,
                 }
                 self.resent.set(self.resent.get() + 1);
                 resent += 1;
             }
-            changes += 1;
+            changes += usize::from(resent > before);
         }
         // The parts a peer misses, within what is left of the quarter.
         let timing = &self.timing;
@@ -2242,12 +2303,12 @@ impl Node<'_> {
             if copies < self.settings.k && !self.message(&envelope, false).1 {
                 match self.change(&envelope, false, (self.to, 0)) {
                     Ok(()) => {}
-                    // Its maker refuses it too; an echo just lets it go.
-                    Err(err) if too_large(&err) => continue,
-                    Err(_) => {
+                    // An echo is redundancy: one refused is let go.
+                    Err(err) if full(&err) => {
                         self.window.congested(FULL);
                         return;
                     }
+                    Err(_) => continue,
                 }
                 sent += 1;
                 echoed += 1;
@@ -2276,6 +2337,20 @@ fn too_large(err: &std::io::Error) -> bool {
     } else {
         code == Some(40)
     }
+}
+
+/// Whether the system had no room for a datagram just now (ENOBUFS): the one
+/// refusal that says to slow down. Any other is of the address or the network.
+fn full(err: &std::io::Error) -> bool {
+    let code = err.raw_os_error();
+    err.kind() == std::io::ErrorKind::WouldBlock
+        || if cfg!(any(target_os = "linux", target_os = "android")) {
+            code == Some(105)
+        } else if cfg!(windows) {
+            code == Some(10_055)
+        } else {
+            code == Some(55)
+        }
 }
 
 /// How long the node was away, when its last run, kept at `ran` in
@@ -2634,6 +2709,210 @@ mod tests {
         assert!(node.outbox.bytes() > settings.backpressure / 2);
         node.look(&mut place)?;
         assert!(node.outbox.unsent() > 900, "{}", node.outbox.unsent());
+        Ok(())
+    }
+
+    /// One turn of `node`, past the wait for its name.
+    fn turn(node: &mut Node, place: &mut LocalFile) -> Tried {
+        node.joining_until = Instant::now();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        Ok(node.turn(place, &rx)?)
+    }
+
+    /// #772: it forgot who slept while it was started again, and never owed
+    /// them what it wrote next.
+    #[test]
+    fn a_node_started_again_owes_its_changes_to_a_peer_not_heard_since() -> Tried {
+        let (mut place, settings, _) = made("started-again", 6_000_000)?;
+        let named = || Arc::new(Mutex::new(Vec::new()));
+        let mut node = Node::new(&mut place, &settings, named())?;
+        assert!(node.peers.is_empty(), "nobody is known at first");
+        let awake = Peer::heard(&mut node, "a")?;
+        node.outbox.add(&[change(1)], &node.peers)?;
+        let asleep = Peer::heard(&mut node, "b")?;
+        turn(&mut node, &mut place)?;
+        asleep.got(1)?;
+        drop(node);
+
+        let mut node = Node::new(&mut place, &settings, named())?;
+        node.outbox.add(&[change(2)], &node.peers)?;
+        node.send_due()?;
+        // At its own address: a network may refuse a broadcast.
+        assert_eq!(asleep.got(2)?, [(1, false), (2, false)]);
+        awake.acks(&mut node, 1..=2)?;
+        node.outbox.prune(0)?;
+        assert!(node.outbox.owes(&[1; 32], "b") && node.outbox.owes(&[2; 32], "b"));
+
+        // Taken off the mesh, it stays off when the node starts again.
+        let remove = Message::Remove {
+            sender: "smugglr mesh remove".to_owned(),
+            node: "b".to_owned(),
+        };
+        node.hear(remove, awake.1.local_addr()?, &mut Vec::new());
+        turn(&mut node, &mut place)?;
+        drop(node);
+        let node = Node::new(&mut place, &settings, named())?;
+        assert_eq!(node.peers, BTreeSet::from(["a".to_owned()]));
+        Ok(())
+    }
+
+    /// A peer heard for the first time is owed what is still owed then, and
+    /// is so when the node starts again, though every other has it by now;
+    /// and not what was settled before, which may be a row since deleted.
+    #[test]
+    fn a_peer_first_heard_late_is_owed_after_a_restart_what_it_was_before() -> Tried {
+        let (mut place, settings, _) = made("late", 6_000_000)?;
+        let named = || Arc::new(Mutex::new(Vec::new()));
+        let mut node = Node::new(&mut place, &settings, named())?;
+        let awake = Peer::heard(&mut node, "a")?;
+        node.outbox.add(&[change(1), change(2)], &node.peers)?;
+        node.send_due()?;
+        awake.acks(&mut node, [1])?;
+        Peer::heard(&mut node, "b")?;
+        turn(&mut node, &mut place)?;
+        awake.acks(&mut node, [2])?;
+        node.outbox.prune(0)?;
+        assert!(node.outbox.owes(&[2; 32], "b"));
+        for again in 1..=2 {
+            drop(node);
+            node = Node::new(&mut place, &settings, named())?;
+            assert!(node.outbox.owes(&[2; 32], "b"), "start {again}");
+            assert!(!node.outbox.owes(&[1; 32], "b"), "start {again}");
+        }
+        Ok(())
+    }
+
+    /// An IPv6 address is refused by every system to a node's IPv4 socket,
+    /// before anything is sent. Port 0 is not, by Windows.
+    #[test]
+    fn a_peer_whose_address_is_refused_keeps_nothing_from_the_others() -> Tried {
+        let (mut place, settings, _) = made("refused", 6_000_000)?;
+        let mut node = Node::new(&mut place, &settings, Arc::new(Mutex::new(Vec::new())))?;
+        let nowhere = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 9));
+        assert!(node.socket.send_to(b"x", nowhere).is_err());
+        let awake = Peer::heard(&mut node, "b")?;
+        node.addresses.insert("a".to_owned(), nowhere);
+        node.peers.insert("a".to_owned());
+        node.outbox.add(&[change(1), change(2)], &node.peers)?;
+        let sent = Instant::now();
+        node.send_due()?;
+        assert_eq!(awake.got(2)?, [(1, false), (2, false)]);
+        assert!(node.outbox.owes(&[1; 32], "a") && node.outbox.owes(&[2; 32], "a"));
+        // So with a resend that is due to both.
+        let due = sent + Duration::from_secs(3_600);
+        node.resend_due(due, 10)?;
+        assert_eq!(awake.got(2)?, [(1, true), (2, true)]);
+        assert!(node.window.cut.is_none(), "no buffer was full");
+        // Refused by all, as with no network, a change waits to go first.
+        node.peers.remove("b");
+        node.outbox.add(&[change(3)], &node.peers)?;
+        node.send_due()?;
+        assert_eq!(node.outbox.unsent(), 1);
+        assert!(node.window.cut.is_none(), "no buffer was full");
+        Ok(())
+    }
+
+    /// A signed change of note 1 from `from` to `to`, made on another node.
+    fn theirs(node: &Node, from: Option<&str>, to: Option<&str>) -> Envelope {
+        let row = |body: &str| vec!["1".to_owned(), format!("'{body}'")];
+        let hash = |body: &str| {
+            let row = row(body);
+            smugglr_core::row_hash::row_hash(&[&row[0], &row[1]])
+        };
+        let (from, to, values) = (from.map(hash), to.map(hash), to.map(row));
+        let mut envelope = change(1);
+        envelope.node = "a".to_owned();
+        envelope.key_id = smugglr_multi::key_id(&node.sign[0]);
+        envelope.stamp = node
+            .local
+            .table("notes")
+            .map_or(Stamp([0; 16]), crate::local::stamp);
+        envelope.change.op = smugglr_core::change::op(from, to);
+        (envelope.change.from, envelope.change.to) = (from, to);
+        envelope.change.values = values.unwrap_or_default();
+        envelope.sign(&node.sign[0]);
+        envelope
+    }
+
+    /// `node` hears `envelopes` from their maker, and applies what joins.
+    fn hears(node: &mut Node, place: &mut LocalFile, envelopes: &[&Envelope]) -> Tried {
+        let mut batch = Vec::new();
+        for envelope in envelopes {
+            let message = Message::Change {
+                sender: "a".to_owned(),
+                envelope: Box::new((*envelope).clone()),
+                resend: true,
+            };
+            node.hear(message, "127.0.0.1:9".parse()?, &mut batch);
+        }
+        if !batch.is_empty() {
+            node.apply(place, batch)?;
+        }
+        Ok(())
+    }
+
+    /// The bodies of the rows a node holds, and the changes it owes.
+    type HeldAndOwed = (Vec<String>, Vec<(Op, Vec<String>)>);
+
+    /// What a late copy finds: a note another node added, which that node then
+    /// edited, or the app here when the edit is `own`; the app changed it with
+    /// `sql` since; and the node was started again, so it has not looked and no
+    /// longer knows what it has heard. The rows, and the changes owed, after
+    /// `late`, one of the two, arrives and the node looks.
+    fn after_a_late_copy(name: &str, (sql, own): (&str, bool), late: usize) -> Tried<HeldAndOwed> {
+        let (mut place, mut settings, path) = made(name, 6_000_000)?;
+        // The body says which copy is further on.
+        settings.sync_mode = SyncMode::Last;
+        settings.steering.all = Some("body".to_owned());
+        let named = || Arc::new(Mutex::new(Vec::new()));
+        let mut node = Node::new(&mut place, &settings, named())?;
+        let copies = [
+            theirs(&node, None, Some("2026-01-01")),
+            theirs(&node, Some("2026-01-01"), Some("2026-01-03")),
+        ];
+        let app = rusqlite::Connection::open(&path)?;
+        hears(&mut node, &mut place, &[&copies[0]])?;
+        if own {
+            app.execute_batch("UPDATE notes SET body = '2026-01-03'")?;
+            node.look(&mut place)?;
+        } else {
+            hears(&mut node, &mut place, &[&copies[1]])?;
+        }
+        app.execute_batch(sql)?;
+        drop(node);
+        let mut node = Node::new(&mut place, &settings, named())?;
+        hears(&mut node, &mut place, &[&copies[late]])?;
+        node.look(&mut place)?;
+        assert_eq!(node.waiting.len(), 0, "decided right after the look");
+        let held = app
+            .prepare("SELECT body FROM notes")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let owed = node.outbox.owed_changes(None)?;
+        let owed = owed.into_iter().map(|e| (e.change.op, e.change.values));
+        Ok((held, owed.collect()))
+    }
+
+    /// The five steps of #790.
+    #[test]
+    fn a_late_insert_does_not_bring_back_a_row_deleted_and_not_yet_noticed() -> Tried {
+        for own in [false, true] {
+            let deleted = ("DELETE FROM notes", own);
+            let (held, owed) = after_a_late_copy(&format!("late-insert-{own}"), deleted, 0)?;
+            assert_eq!(held, Vec::<String>::new(), "its own edit: {own}");
+            // Its own edit is still owed too, as nobody has acknowledged it.
+            assert!(owed.contains(&(Op::Down, Vec::new())), "{owed:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_copy_does_not_take_the_place_of_an_edit_not_yet_noticed() -> Tried {
+        let edit = "UPDATE notes SET body = '2026-01-02'";
+        let (held, owed) = after_a_late_copy("late-edit", (edit, false), 1)?;
+        assert_eq!(held, ["2026-01-02"]);
+        let row = vec!["1".to_owned(), "'2026-01-02'".to_owned()];
+        assert_eq!(owed, [(Op::Upsert, row)]);
         Ok(())
     }
 }

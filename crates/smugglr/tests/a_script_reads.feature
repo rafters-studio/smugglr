@@ -25,16 +25,20 @@ Feature: a script keeps two shops in step, and reads what smugglr says
   @criterion-01a14bed-75a7-7210-9d31-04b1d70b0df4
   @criterion-01a14bed-7cc2-7a31-be37-60b3a9434e90
   @criterion-01a15b12-a0e0-7dd3-8347-571eaf2eeb32
+  @criterion-01a162d4-3aff-71a3-84cf-2dacd71e9f50
   @criterion-01a1ad0f-dce5-76f6-ae88-71a8d81cf1ba
-  @module-front-ends @module-smugglr-core
+  @criterion-01a1b3a8-880c-7682-8bd1-4d139fa2e95e
+  @module-front-ends @module-memory @module-smugglr @module-smugglr-core
   Scenario: a script runs smugglr and reads the record
     Given a script with a shop and one that has only visits, and a program with the same two
+    When the script asks what the two shops are
+    Then it reads what each holds, and that nothing is in the way
     When the script asks what a sync would do
     Then it reads a preview of each table, and nothing has moved
     When it syncs
     Then it reads what moved, and that visits stopped on a number both gave out, each keeping its own
     When the second shop gives its visitor another number, and it syncs
-    Then it reads that the visits moved both ways
+    Then it reads that the visits moved both ways, and that it could not see a delete
     When it syncs only the albums and the artists, and each shop has an order too
     Then it reads of those two and no other, and neither order has moved
     When both shops change one price and give one visit number to two people, and it syncs
