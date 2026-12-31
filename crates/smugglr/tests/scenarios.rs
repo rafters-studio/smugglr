@@ -14,6 +14,8 @@ mod a_migration_carried;
 mod a_migration_goes_wrong;
 #[path = "steps/a_script_reads.rs"]
 mod a_script_reads;
+#[path = "steps/an_adapter_somebody_wrote.rs"]
+mod an_adapter_somebody_wrote;
 #[path = "steps/cli.rs"]
 mod cli;
 #[path = "steps/d1.rs"]
@@ -26,8 +28,8 @@ mod http_sql;
 mod mesh;
 #[path = "steps/migratr.rs"]
 mod migratr;
-#[path = "steps/multi.rs"]
-mod multi;
+#[path = "steps/never_on_together.rs"]
+mod never_on_together;
 #[path = "steps/newest_date_wins.rs"]
 mod newest_date_wins;
 #[path = "steps/odd_values.rs"]
@@ -47,9 +49,10 @@ use std::process::{Command, Output};
 
 use a_migration_carried::{Carrying, carrying};
 use a_script_reads::{Script, script};
+use an_adapter_somebody_wrote::{Adapted, adapted};
 use first_day::{Day, day};
 use mesh::{Front, front};
-use multi::{Devices, devices};
+use never_on_together::{Together, together};
 use newest_date_wins::{Dates, dates};
 use odd_values::{Odd, odd};
 use power_goes_out::{Night, night};
@@ -100,11 +103,12 @@ scenarios!(
         run: Run,
         world: World,
         soak: Soak,
-        devices: Devices,
         front: Front,
         shops: Shops,
         script: Script,
         carrying: Carrying,
+        together: Together,
+        adapted: Adapted,
         night: Night,
         day: Day,
         dates: Dates,

@@ -50,9 +50,6 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 pub(crate) const THREE_NOTES: &str = "INSERT INTO notes VALUES ('n1', 'first', 1), ('n2', 'second', 2), \
      ('n3', 'third', 3)";
 
-/// The orders table some scenarios' places hold.
-pub(crate) const ORDERS: &str = "CREATE TABLE orders (id TEXT PRIMARY KEY, item TEXT)";
-
 /// The notes table every scenario's places hold.
 pub(crate) const NOTES: &str =
     "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT, created_at INTEGER)";

@@ -1,7 +1,7 @@
-//! A blob's copy of a row changed here is taken under `--sync-mode last` when
-//! it is further on (#619), and a row that moves while smugglr writes is told
-//! as that, with nothing said to be missing. The second needs a place that
-//! changes between a read and a write, which no story can time.
+//! A row that moves while smugglr writes a blob's copy over it is kept, and
+//! told as that, with nothing said to be missing (#619). It needs a place that
+//! changes between a read and a write, which no story can time; the rest is in
+//! `never_on_together.feature`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,7 +38,7 @@ fn body(folder: &Path) -> Result<String, String> {
 /// blob.
 fn both_edited() -> Result<(PathBuf, Settings, Blob), String> {
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "multi-last-{}-{}",
+        "multi-moved-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -80,28 +80,6 @@ fn both_edited() -> Result<(PathBuf, Settings, Blob), String> {
     let blob = leave("a")?;
     leave("b")?;
     Ok((folder.clone(), settings("b"), blob))
-}
-
-#[test]
-fn a_later_copy_in_a_blob_replaces_the_row_changed_here_and_is_named() -> Result<(), String> {
-    let (folder, settings, blob) = both_edited()?;
-    let mut b = place(&folder, "b")?;
-    let blobs = std::slice::from_ref(&blob);
-    let mut record = retrieve(&mut b, blobs, &settings, &[]).map_err(|err| err.to_string())?;
-    assert_eq!(body(&folder)?, "later");
-    let Some(record::Table::Moved(moves)) = record.tables.remove("notes") else {
-        return Err(format!("not moved: {record}"));
-    };
-    let n1 = Named(vec!["'n1'".to_owned()]);
-    assert_eq!(
-        (moves.to_target, moves.overwritten_in_target),
-        (1, vec![n1])
-    );
-
-    // It is not this device's own change, so the next stash holds nothing.
-    let next = stash(&mut b, &settings, false, |_| Ok(())).map_err(|err| err.to_string())?;
-    assert_eq!(next.changes.len(), 0);
-    Ok(())
 }
 
 /// A device whose app edits the note between smugglr's read and its write.

@@ -1,5 +1,6 @@
-//! A blob's header is signed, a whole take needs every envelope it lists,
-//! and a whole blob past its sunset is dead (issue #519, note 7).
+//! A tombstone in a live whole blob may die before the blob does, and the blob
+//! is still taken. Only a clock set by hand shows it: the story is
+//! `never_on_together.feature`.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,7 +19,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// with; `b` holds three notes, `a` the same three.
 fn devices() -> Result<(PathBuf, Settings), String> {
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "multi-header-{}-{}",
+        "multi-tombstone-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -96,92 +97,6 @@ fn retrieve_on_b(
 }
 
 #[test]
-fn a_blob_whose_header_was_changed_is_refused_whole() -> Result<(), String> {
-    let (folder, settings) = devices()?;
-    stash(&mut place(&folder, "a")?, &settings, false, |_| Ok(()))
-        .map_err(|err| err.to_string())?;
-    sql(
-        &folder,
-        "a",
-        "UPDATE notes SET body = 'edited' WHERE id = 'n1'",
-    )?;
-    let mut blob = stash(&mut place(&folder, "a")?, &settings, false, |_| Ok(()))
-        .map_err(|e| e.to_string())?;
-    // Marked whole after signing, the one-change blob would delete n2 and n3.
-    blob.whole = true;
-    let before = notes(&folder, "b")?;
-    assert_eq!(retrieve_on_b(&folder, &settings, &blob)?, before);
-    Ok(())
-}
-
-#[test]
-fn a_whole_blob_with_an_envelope_that_fails_applies_nothing() -> Result<(), String> {
-    let (folder, settings) = devices()?;
-    sql(
-        &folder,
-        "a",
-        "UPDATE notes SET body = 'edited' WHERE id = 'n1'",
-    )?;
-    let mut blob =
-        stash(&mut place(&folder, "a")?, &settings, true, |_| Ok(())).map_err(|e| e.to_string())?;
-    // Values that no longer hash to the envelope's to; the header, which
-    // lists the envelope's hash, still verifies.
-    let n2 = blob
-        .changes
-        .iter_mut()
-        .find(|envelope| envelope.change.key == ["'n2'"])
-        .ok_or("no n2")?;
-    n2.change.values[1] = "'forged'".to_owned();
-    assert!(blob.verify(&settings.key));
-    let before = notes(&folder, "b")?;
-    assert_eq!(retrieve_on_b(&folder, &settings, &blob)?, before);
-    Ok(())
-}
-
-#[test]
-fn a_whole_blob_past_its_sunset_is_refused() -> Result<(), String> {
-    let (folder, settings) = devices()?;
-    let blob =
-        stash(&mut place(&folder, "a")?, &settings, true, |_| Ok(())).map_err(|e| e.to_string())?;
-    // b moved on after the whole stash was made; taking it would roll b back.
-    sql(
-        &folder,
-        "b",
-        "UPDATE notes SET body = 'newer' WHERE id = 'n3'",
-    )?;
-    let later = Settings {
-        now: NOW + 601,
-        ..settings.clone()
-    };
-    let b = Settings {
-        node: "b".to_owned(),
-        ..later.clone()
-    };
-    stash(&mut place(&folder, "b")?, &b, false, |_| Ok(())).map_err(|err| err.to_string())?;
-    let before = notes(&folder, "b")?;
-    assert_eq!(retrieve_on_b(&folder, &later, &blob)?, before);
-    Ok(())
-}
-
-#[test]
-fn an_empty_whole_blob_past_its_sunset_is_refused() -> Result<(), String> {
-    let (folder, settings) = devices()?;
-    // A place with no rows stashes a whole blob that holds no envelopes;
-    // taken, it would delete every row of b's.
-    sql(&folder, "a", "DELETE FROM notes")?;
-    let blob =
-        stash(&mut place(&folder, "a")?, &settings, true, |_| Ok(())).map_err(|e| e.to_string())?;
-    assert!(blob.changes.is_empty() && blob.graveyard.is_empty());
-    let later = Settings {
-        now: NOW + 601,
-        ..settings.clone()
-    };
-    let before = notes(&folder, "b")?;
-    assert_eq!(retrieve_on_b(&folder, &later, &blob)?, before);
-    Ok(())
-}
-
-#[test]
 fn a_whole_blob_whose_tombstone_died_after_the_stash_is_still_taken() -> Result<(), String> {
     let (folder, settings) = devices()?;
     let blob = stash(&mut place(&folder, "a")?, &settings, false, |_| Ok(()))
@@ -210,31 +125,5 @@ fn a_whole_blob_whose_tombstone_died_after_the_stash_is_still_taken() -> Result<
         retrieve_on_b(&folder, &at(NOW + 700), &blob)?,
         notes(&folder, "a")?
     );
-    Ok(())
-}
-
-#[test]
-fn a_stash_whose_blob_was_not_kept_leaves_the_baseline() -> Result<(), String> {
-    let (folder, settings) = devices()?;
-    stash(&mut place(&folder, "a")?, &settings, false, |_| Ok(())).map_err(|e| e.to_string())?;
-    sql(
-        &folder,
-        "a",
-        "UPDATE notes SET body = 'edited' WHERE id = 'n1'; DELETE FROM notes WHERE id = 'n2'",
-    )?;
-    // The blob could not be written: the device's stash stays where it was.
-    let failed = stash(&mut place(&folder, "a")?, &settings, false, |_| {
-        Err("the bucket is a file".to_owned())
-    });
-    assert!(failed.is_err());
-    let blob = stash(&mut place(&folder, "a")?, &settings, false, |_| Ok(()))
-        .map_err(|e| e.to_string())?;
-    let mut keys: Vec<&str> = blob
-        .changes
-        .iter()
-        .map(|envelope| envelope.change.key[0].as_str())
-        .collect();
-    keys.sort_unstable();
-    assert_eq!(keys, ["'n1'", "'n2'"]);
     Ok(())
 }
